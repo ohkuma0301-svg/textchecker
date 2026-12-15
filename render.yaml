@@ -3,7 +3,7 @@ services:
     name: textchecker
     runtime: docker
     dockerfilePath: ./Dockerfile
-    plan: standard
+    plan: free
     healthCheckPath: /api/health
     envVars:
       - key: BASIC_AUTH_USER
