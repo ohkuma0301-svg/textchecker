@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: textchecker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: standard
+    healthCheckPath: /api/health
+    envVars:
+      - key: BASIC_AUTH_USER
+        value: demo
+      - key: BASIC_AUTH_PASS
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false

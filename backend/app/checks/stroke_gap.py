@@ -1,0 +1,340 @@
+"""チェック③: 文字内の最小線幅・白場（隙間）判定（mm）。
+
+- 文字候補（記号・横棒も含む）ごとに 2400dpi 相当（1画素 ≒ 0.010583mm）でラスター化
+- インク部の距離変換＋骨格（メディアルアクシス）から最細線幅（mm）と最細点座標を算出
+- 文字内部（凸包内の白場、画と画に挟まれた隙間および閉じた穴）の距離変換＋骨格から最狭白場（mm）と座標を算出
+- NG / 要注意の 2 段階閾値（画面から mm 単位で変更可能）
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from ..model import DocumentModel, Finding, PathObj
+from ..text_layout import GlyphCandidate, TextLine, extract_text_lines
+from .base import CheckContext, CheckPlugin, ParamSpec
+
+DPI = 3600.0
+PX_PER_MM = DPI / 25.4  # 約 141.73 px/mm
+MM_PER_PX = 25.4 / DPI  # 約 0.007056 mm/px
+# 1文字あたりの最大ラスター辺長（巨大な見出し文字でメモリ爆発を防ぐ）
+MAX_RASTER_DIM = 1600
+_SUBPIXEL_SHIFT = 4
+_SUBPIXEL_MUL = 1 << _SUBPIXEL_SHIFT
+
+
+@dataclass
+class StrokeGapMetrics:
+    min_stroke_mm: float | None
+    stroke_point_mm: tuple[float, float] | None
+    min_gap_mm: float | None
+    gap_point_mm: tuple[float, float] | None
+
+
+def _skeletonize(binary_01: np.ndarray) -> np.ndarray:
+    """モルフォロジー細線化（Zhang-Suen 相当の軽量版）。入力は uint8 (0 or 1)。"""
+    img = (binary_01 > 0).astype(np.uint8) * 255
+    skel = np.zeros_like(img)
+    kernel = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+    while True:
+        eroded = cv2.erode(img, kernel)
+        opened = cv2.dilate(eroded, kernel)
+        temp = cv2.subtract(img, opened)
+        skel = cv2.bitwise_or(skel, temp)
+        img = eroded
+        if cv2.countNonZero(img) == 0:
+            break
+    return (skel > 0).astype(np.uint8)
+
+
+def _local_ridge_mask(dist: np.ndarray, binary_01: np.ndarray, max_slope: float = 0.55) -> np.ndarray:
+    """距離変換の尾根（メディアルアクシス）から角・線端のヒゲを除去した真の中心線を抽出する。
+
+    - 90° コーナーや線端・鋭角 V 字交点のヒゲ上では、内側へ 1px 進むと距離が急増する。
+    - 真のストローク中心線・白場中心線では距離がほぼ一定（3x3 最大値との差 < max_slope）。
+    """
+    if dist.size == 0:
+        return np.zeros_like(binary_01, dtype=bool)
+    d = dist
+    # 3x3 近傍の最大値との差で「角・線端の急勾配ヒゲ」を除去
+    dil = cv2.dilate(d, np.ones((3, 3), dtype=np.uint8))
+    not_spur = (dil - d) < max_slope
+
+    p = np.pad(d, 1, mode="constant", constant_values=0.0)
+    c = p[1:-1, 1:-1]
+    max_h = (c >= p[1:-1, :-2]) & (c >= p[1:-1, 2:]) & ((c > p[1:-1, :-2]) | (c > p[1:-1, 2:]))
+    max_v = (c >= p[:-2, 1:-1]) & (c >= p[2:, 1:-1]) & ((c > p[:-2, 1:-1]) | (c > p[2:, 1:-1]))
+    max_d1 = (c >= p[:-2, :-2]) & (c >= p[2:, 2:]) & ((c > p[:-2, :-2]) | (c > p[2:, 2:]))
+    max_d2 = (c >= p[:-2, 2:]) & (c >= p[2:, :-2]) & ((c > p[:-2, 2:]) | (c > p[2:, :-2]))
+    ridge = (binary_01 > 0) & not_spur & (max_h | max_v | max_d1 | max_d2)
+    return ridge
+
+
+def _prune_ridge_tips(ridge: np.ndarray, dist: np.ndarray) -> np.ndarray:
+    """線端・角のテーパーによる極小誤検出を抑えるため、境界に近すぎる孤立先端を除外する。"""
+    ys, xs = np.nonzero(ridge)
+    if len(ys) == 0:
+        return ridge
+    # 8近傍の尾根画素数を数える
+    r_u8 = ridge.astype(np.uint8)
+    neigh = cv2.filter2D(r_u8, cv2.CV_16S, np.ones((3, 3), dtype=np.uint8), borderType=cv2.BORDER_CONSTANT) - r_u8
+    # 端点（近傍 <= 1）を2回だけ削る（角の尖り先端を落とす。短いセグメント全滅を防ぐため元点数が少ない場合は残す）
+    pruned = ridge.copy()
+    for _ in range(2):
+        cand = pruned & (neigh >= 2)
+        if np.count_nonzero(cand) >= max(3, int(len(ys) * 0.25)):
+            pruned = cand
+            r_u8 = pruned.astype(np.uint8)
+            neigh = cv2.filter2D(r_u8, cv2.CV_16S, np.ones((3, 3), dtype=np.uint8), borderType=cv2.BORDER_CONSTANT) - r_u8
+        else:
+            break
+    return pruned
+
+
+def measure_glyph_stroke_and_gap(
+    objs: list[PathObj],
+    glyph_bbox: tuple[float, float, float, float],
+) -> StrokeGapMetrics:
+    """1文字候補を構成する PathObj 群を 2400dpi 相当でラスター化し、最小線幅と最小白場を計測する。"""
+    x0, y0, x1, y1 = glyph_bbox
+    w_mm = x1 - x0
+    h_mm = y1 - y0
+    if w_mm <= 0 or h_mm <= 0:
+        return StrokeGapMetrics(None, None, None, None)
+
+    scale = PX_PER_MM
+    max_dim_mm = max(w_mm, h_mm)
+    if max_dim_mm * scale > MAX_RASTER_DIM:
+        scale = MAX_RASTER_DIM / max_dim_mm
+    mm_per_px = 1.0 / scale
+
+    pad_px = 6
+    w_px = int(math.ceil(w_mm * scale)) + pad_px * 2
+    h_px = int(math.ceil(h_mm * scale)) + pad_px * 2
+    if w_px < 5 or h_px < 5:
+        return StrokeGapMetrics(None, None, None, None)
+
+    mask = np.zeros((h_px, w_px), dtype=np.uint8)
+    for obj in objs:
+        polys = []
+        for ring in obj.rings:
+            if len(ring) < 2:
+                continue
+            pts = np.empty((len(ring), 2), dtype=np.int32)
+            pts[:, 0] = np.rint(((ring[:, 0] - x0) * scale + pad_px) * _SUBPIXEL_MUL).astype(np.int32)
+            pts[:, 1] = np.rint(((ring[:, 1] - y0) * scale + pad_px) * _SUBPIXEL_MUL).astype(np.int32)
+            polys.append(pts)
+        if not polys:
+            continue
+        if obj.fill is not None:
+            cv2.fillPoly(mask, polys, 255, shift=_SUBPIXEL_SHIFT)
+        if obj.stroke is not None and obj.stroke_width_mm > 0:
+            thick = max(1, int(round(obj.stroke_width_mm * scale)))
+            cv2.polylines(mask, polys, isClosed=False, color=255, thickness=thick, shift=_SUBPIXEL_SHIFT)
+
+    ink_px = int(cv2.countNonZero(mask))
+    if ink_px < 4:
+        return StrokeGapMetrics(None, None, None, None)
+
+    # --- 1. 最小線幅（Stroke width） ---
+    ink_01 = (mask > 0).astype(np.uint8)
+    dist_ink = cv2.distanceTransform(ink_01, cv2.DIST_L2, 5)
+    ridge_ink = _local_ridge_mask(dist_ink, ink_01)
+    ridge_ink = _prune_ridge_tips(ridge_ink, dist_ink)
+
+    min_stroke_mm: float | None = None
+    stroke_pt: tuple[float, float] | None = None
+    ry, rx = np.nonzero(ridge_ink)
+    if len(ry) > 0:
+        vals = dist_ink[ry, rx]
+        # 距離変換の値は「境界の0画素中心までの距離」。
+        # 実際の幅 w ピクセルの帯では、中心画素の dist = (w + 1)/2 (奇数) または w/2 (偶数) に近い。
+        # 実測バイアス（+0.5px 程度）を補正: width_px ≒ max(1.0, 2.0 * d - 1.0)
+        # ただしノイズ1点を避けるため下位 5% パーセンタイル相当（最低点はそのまま参照）を使う
+        order = np.argsort(vals)
+        pick = order[min(len(order) - 1, max(0, int(len(order) * 0.03)))]
+        d_min = float(vals[pick])
+        # fillPoly の境界包含分（約 +1px）を補正
+        width_px = max(1.0, 2.0 * d_min - 1.5)
+        min_stroke_mm = round(width_px * mm_per_px, 4)
+        stroke_pt = (
+            round(x0 + (float(rx[pick]) - pad_px) * mm_per_px, 4),
+            round(y0 + (float(ry[pick]) - pad_px) * mm_per_px, 4),
+        )
+
+    # --- 2. 最小白場・隙間（Internal gap） ---
+    min_gap_mm: float | None = None
+    gap_pt: tuple[float, float] | None = None
+
+    ink_pts = cv2.findNonZero(mask)
+    if ink_pts is not None and len(ink_pts) >= 3:
+        hull = cv2.convexHull(ink_pts)
+        hull_mask = np.zeros_like(mask)
+        cv2.fillConvexPoly(hull_mask, hull, 255)
+
+        # 文字内部の白場: 凸包内かつインク外
+        white_inside = ((hull_mask > 0) & (mask == 0)).astype(np.uint8)
+        if cv2.countNonZero(white_inside) >= 4:
+            # インクまでの距離（＝白場幅の半径）
+            dist_to_ink = cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
+            # 凸包外までの距離（開いた外周コーナーの 0px 誤検出を除外するため）
+            dist_to_outside = cv2.distanceTransform((hull_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+
+            # 完全に閉じた穴（背景に連結していない白場）を特定
+            inv_ink = (mask == 0).astype(np.uint8)
+            num_labels, labels = cv2.connectedComponents(inv_ink, connectivity=4)
+            bg_label = int(labels[0, 0])
+            enclosed_holes = (inv_ink > 0) & (labels != bg_label)
+
+            # 開いた隙間（画と画に挟まれた凹み）: 凸包内かつ「外側境界よりインクに近い」領域
+            # （凸包境界とインクが接する鋭角点では dist_to_outside <= dist_to_ink なので自動除外される）
+            confined_open = (white_inside > 0) & (labels == bg_label) & (dist_to_outside > dist_to_ink * 1.15)
+            gap_region = (enclosed_holes | confined_open).astype(np.uint8)
+
+            if cv2.countNonZero(gap_region) >= 4:
+                # 閉じた穴は緩め、開いた隙間は V 字交点の根元を除外するため厳しめの勾配閾値を使用
+                ridge_enclosed = _local_ridge_mask(dist_to_ink, enclosed_holes.astype(np.uint8), max_slope=0.50)
+                ridge_open = _local_ridge_mask(dist_to_ink, confined_open.astype(np.uint8), max_slope=0.22)
+                ridge_gap = ridge_enclosed | ridge_open
+                gy, gx = np.nonzero(ridge_gap)
+                if len(gy) > 0:
+                    gvals = dist_to_ink[gy, gx]
+                    if np.count_nonzero(ridge_enclosed) == 0 and len(gy) > 5:
+                        ridge_gap = _prune_ridge_tips(ridge_gap, dist_to_ink)
+                        gy, gx = np.nonzero(ridge_gap)
+                        gvals = dist_to_ink[gy, gx]
+                    if len(gy) > 0:
+                        order = np.argsort(gvals)
+                        pick = order[min(len(order) - 1, max(0, int(len(order) * 0.05)))]
+                        d_gap = float(gvals[pick])
+                        # 穴側は境界包含で 1px 狭くなる分を +0.5px 補正
+                        gap_px = max(1.0, 2.0 * d_gap + 0.5)
+                        min_gap_mm = round(gap_px * mm_per_px, 4)
+                        gap_pt = (
+                            round(x0 + (float(gx[pick]) - pad_px) * mm_per_px, 4),
+                            round(y0 + (float(gy[pick]) - pad_px) * mm_per_px, 4),
+                        )
+
+    return StrokeGapMetrics(min_stroke_mm, stroke_pt, min_gap_mm, gap_pt)
+
+
+class StrokeGapCheck(CheckPlugin):
+    id = "stroke_gap"
+    name = "③ 文字内の最小線幅・白場（隙間）"
+    category = "stroke_gap"
+    color = "#fb8c00"
+    description = "2400dpi 相当の距離変換で文字内の最細線幅・最狭白場を計測"
+    implemented = True
+    phase = 3
+    param_specs = (
+        ParamSpec("stroke_ng_mm", "線幅 NG（未満）", "mm", default=0.08, min_value=0.01, max_value=2.0, step=0.01),
+        ParamSpec("stroke_warn_mm", "線幅 要注意（未満）", "mm", default=0.12, min_value=0.01, max_value=2.0, step=0.01),
+        ParamSpec("gap_ng_mm", "白場 NG（未満）", "mm", default=0.10, min_value=0.01, max_value=2.0, step=0.01),
+        ParamSpec("gap_warn_mm", "白場 要注意（未満）", "mm", default=0.15, min_value=0.01, max_value=2.0, step=0.01),
+    )
+
+    def run(self, doc: DocumentModel, ctx: CheckContext) -> list[Finding]:
+        stroke_ng = float(ctx.params.get("stroke_ng_mm", 0.08))
+        stroke_warn = max(stroke_ng, float(ctx.params.get("stroke_warn_mm", 0.12)))
+        gap_ng = float(ctx.params.get("gap_ng_mm", 0.10))
+        gap_warn = max(gap_ng, float(ctx.params.get("gap_warn_mm", 0.15)))
+
+        lines: list[TextLine] = ctx.shared.get("text_lines")
+        if lines is None:
+            lines = extract_text_lines(doc)
+            ctx.shared["text_lines"] = lines
+
+        # object_id -> PathObj の高速参照マップ
+        obj_maps = [{o.id: o for o in p.objects} for p in doc.pages]
+
+        findings: list[Finding] = []
+        for line in lines:
+            omap = obj_maps[line.page]
+            for g in line.glyphs:
+                objs = [omap[oid] for oid in g.object_ids if oid in omap]
+                if not objs:
+                    continue
+                m = measure_glyph_stroke_and_gap(objs, g.bbox)
+
+                # 線幅判定（記号・横棒にも適用）
+                if m.min_stroke_mm is not None:
+                    if m.min_stroke_mm < stroke_ng:
+                        findings.append(
+                            Finding(
+                                check_id=self.id,
+                                category=self.category,
+                                severity="NG",
+                                page=g.page,
+                                bbox=g.bbox,
+                                title=f"最小線幅不足（{m.min_stroke_mm:.3f}mm < {stroke_ng:.2f}mm）",
+                                reason=f"文字内の最も細い箇所が線幅 NG 閾値 {stroke_ng:.2f}mm を下回っています（かすれ・飛びの恐れ）。",
+                                measured=round(m.min_stroke_mm, 3),
+                                threshold=stroke_ng,
+                                unit="mm",
+                                focus_point=m.stroke_point_mm,
+                                related_object_ids=list(g.object_ids),
+                                extra={"metric": "stroke_width", "line_id": line.id},
+                            )
+                        )
+                    elif m.min_stroke_mm < stroke_warn:
+                        findings.append(
+                            Finding(
+                                check_id=self.id,
+                                category=self.category,
+                                severity="WARN",
+                                page=g.page,
+                                bbox=g.bbox,
+                                title=f"最小線幅要注意（{m.min_stroke_mm:.3f}mm < {stroke_warn:.2f}mm）",
+                                reason=f"文字内の最も細い箇所が線幅要注意閾値 {stroke_warn:.2f}mm を下回っています。",
+                                measured=round(m.min_stroke_mm, 3),
+                                threshold=stroke_warn,
+                                unit="mm",
+                                focus_point=m.stroke_point_mm,
+                                related_object_ids=list(g.object_ids),
+                                extra={"metric": "stroke_width", "line_id": line.id},
+                            )
+                        )
+
+                # 白場（隙間）判定
+                if m.min_gap_mm is not None:
+                    if m.min_gap_mm < gap_ng:
+                        findings.append(
+                            Finding(
+                                check_id=self.id,
+                                category=self.category,
+                                severity="NG",
+                                page=g.page,
+                                bbox=g.bbox,
+                                title=f"文字内白場不足（{m.min_gap_mm:.3f}mm < {gap_ng:.2f}mm）",
+                                reason=f"文字内の画と画の隙間（白場）が NG 閾値 {gap_ng:.2f}mm を下回っています（潰れの恐れ）。",
+                                measured=round(m.min_gap_mm, 3),
+                                threshold=gap_ng,
+                                unit="mm",
+                                focus_point=m.gap_point_mm,
+                                related_object_ids=list(g.object_ids),
+                                extra={"metric": "white_gap", "line_id": line.id},
+                            )
+                        )
+                    elif m.min_gap_mm < gap_warn:
+                        findings.append(
+                            Finding(
+                                check_id=self.id,
+                                category=self.category,
+                                severity="WARN",
+                                page=g.page,
+                                bbox=g.bbox,
+                                title=f"文字内白場要注意（{m.min_gap_mm:.3f}mm < {gap_warn:.2f}mm）",
+                                reason=f"文字内の画と画の隙間（白場）が要注意閾値 {gap_warn:.2f}mm を下回っています。",
+                                measured=round(m.min_gap_mm, 3),
+                                threshold=gap_warn,
+                                unit="mm",
+                                focus_point=m.gap_point_mm,
+                                related_object_ids=list(g.object_ids),
+                                extra={"metric": "white_gap", "line_id": line.id},
+                            )
+                        )
+        return findings

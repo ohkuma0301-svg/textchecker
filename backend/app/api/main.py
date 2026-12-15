@@ -1,0 +1,270 @@
+"""FastAPI アプリケーション（Phase 0 基盤）。"""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import secrets
+import tempfile
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from ..checks import build_default_registry
+from ..ingest import IngestError, load
+from ..ingest.manuscript import parse_manuscript_bytes
+from ..model import DocumentModel, Finding
+from ..render import SeparationSet, compose_plates, find_ghostscript, render_separations, sample_ink_values
+from ..report import build_report_pdf
+from ..testdata import generate_package_sample
+
+
+@dataclass
+class JobState:
+    id: str
+    pdf_path: Path
+    work_dir: Path
+    doc: DocumentModel
+    # (page_index, dpi, overprint) -> SeparationSet
+    separations: dict[tuple[int, int, bool], SeparationSet] = field(default_factory=dict)
+    findings: list[Finding] = field(default_factory=list)
+
+
+class RunChecksRequest(BaseModel):
+    enabled_checks: list[str] = Field(default_factory=list)
+    params: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    manuscript_text: str = ""
+
+
+def create_app(
+    storage_root: Path | None = None,
+    basic_auth_user: str | None = None,
+    basic_auth_pass: str | None = None,
+    frontend_dist: Path | None = None,
+) -> FastAPI:
+    app = FastAPI(title="製版データ 文字・組版チェッカー API", version="0.1.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    auth_user = basic_auth_user if basic_auth_user is not None else os.environ.get("BASIC_AUTH_USER", "").strip()
+    auth_pass = basic_auth_pass if basic_auth_pass is not None else os.environ.get("BASIC_AUTH_PASS", "").strip()
+
+    if auth_user and auth_pass:
+        @app.middleware("http")
+        async def _basic_auth_middleware(request: Request, call_next):
+            # クラウドのヘルスチェック用エンドポイントのみ認証除外
+            if request.url.path == "/api/health":
+                return await call_next(request)
+            auth = request.headers.get("authorization", "")
+            ok = False
+            if auth.startswith("Basic "):
+                try:
+                    decoded = base64.b64decode(auth[6:]).decode("utf-8")
+                    u, p = decoded.split(":", 1)
+                    ok = secrets.compare_digest(u, auth_user) and secrets.compare_digest(p, auth_pass)
+                except Exception:  # noqa: BLE001
+                    ok = False
+            if not ok:
+                return Response(
+                    content="認証が必要です。",
+                    status_code=401,
+                    headers={"WWW-Authenticate": 'Basic realm="TextChecker"'},
+                )
+            return await call_next(request)
+
+    root = storage_root or Path(tempfile.gettempdir()) / "textchecker_jobs"
+    root.mkdir(parents=True, exist_ok=True)
+    jobs: dict[str, JobState] = {}
+    registry = build_default_registry()
+
+    def _ensure_sep(job: JobState, page_idx: int, dpi: int, overprint: bool) -> SeparationSet:
+        if page_idx < 0 or page_idx >= len(job.doc.pages):
+            raise HTTPException(status_code=404, detail="ページが存在しません。")
+        key = (page_idx, dpi, overprint)
+        if key not in job.separations:
+            spots = [i.name for i in job.doc.inks.values() if i.kind == "spot"]
+            try:
+                job.separations[key] = render_separations(
+                    job.pdf_path,
+                    job.work_dir / "seps",
+                    page_index=page_idx,
+                    dpi=dpi,
+                    overprint=overprint,
+                    known_spots=spots,
+                )
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=f"版別レンダリングに失敗しました: {e}") from e
+        return job.separations[key]
+
+    def _create_job_from_file(file_path: Path, original_name: str, work_dir: Path) -> JobState:
+        try:
+            doc = load(file_path, original_name)
+        except IngestError as e:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": e.result.kind, "message": e.result.message},
+            ) from e
+        job_id = uuid.uuid4().hex[:12]
+        job = JobState(id=job_id, pdf_path=file_path, work_dir=work_dir, doc=doc)
+        jobs[job_id] = job
+        return job
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "ghostscript": find_ghostscript() is not None,
+            "checks": [p.metadata() for p in registry.all()],
+        }
+
+    @app.get("/api/checks")
+    def list_checks() -> list[dict[str, Any]]:
+        return [p.metadata() for p in registry.all()]
+
+    @app.post("/api/manuscript/parse")
+    async def parse_manuscript(file: UploadFile = File(...)) -> dict[str, str]:
+        """txt / docx / pdf の元原稿ファイルからテキストを抽出して返す。"""
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="ファイル名が指定されていません。")
+        data = await file.read()
+        try:
+            text = parse_manuscript_bytes(data, file.filename)
+        except Exception as e:
+            raise HTTPException(status_code=422, detail=f"原稿ファイルの読み込みに失敗しました: {e}") from e
+        return {"filename": Path(file.filename).name, "text": text}
+
+    @app.post("/api/jobs")
+    async def upload_job(file: UploadFile = File(...)) -> dict[str, Any]:
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="ファイル名が指定されていません。")
+        work_dir = root / uuid.uuid4().hex[:12]
+        work_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(file.filename).name
+        dest = work_dir / safe_name
+        content = await file.read()
+        dest.write_bytes(content)
+        job = _create_job_from_file(dest, safe_name, work_dir)
+        return {"job_id": job.id, **job.doc.summary()}
+
+    @app.post("/api/jobs/sample")
+    def create_sample_job() -> dict[str, Any]:
+        """動作確認用: テストデータ生成器でパッケージサンプルを生成して読み込む。"""
+        work_dir = root / f"sample_{uuid.uuid4().hex[:8]}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        pdf_path, _ = generate_package_sample(work_dir)
+        job = _create_job_from_file(pdf_path, pdf_path.name, work_dir)
+        return {"job_id": job.id, **job.doc.summary()}
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str) -> dict[str, Any]:
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        return {
+            "job_id": job.id,
+            **job.doc.summary(),
+            "findings": [f.model_dump() for f in job.findings],
+        }
+
+    @app.post("/api/jobs/{job_id}/run")
+    def run_checks(job_id: str, req: RunChecksRequest) -> dict[str, Any]:
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        job.findings = registry.run_selected(
+            job.doc,
+            enabled_ids=req.enabled_checks,
+            params_by_check=req.params,
+            manuscript_text=req.manuscript_text,
+        )
+        return {
+            "job_id": job.id,
+            "findings": [f.model_dump() for f in job.findings],
+        }
+
+    @app.get("/api/jobs/{job_id}/pages/{page_idx}/render")
+    def render_page(
+        job_id: str,
+        page_idx: int,
+        overprint: bool = Query(True),
+        plates: str | None = Query(None, description="カンマ区切りの版名。省略時は全版"),
+        grayscale: bool = Query(False),
+        dpi: int = Query(150, ge=72, le=600),
+    ) -> Response:
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        sep = _ensure_sep(job, page_idx, dpi, overprint)
+        enabled = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
+        img = compose_plates(sep, job.doc.inks, enabled_plates=enabled, single_grayscale=grayscale)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return Response(content=buf.getvalue(), media_type="image/png")
+
+    @app.get("/api/jobs/{job_id}/pages/{page_idx}/ink")
+    def get_ink_at(
+        job_id: str,
+        page_idx: int,
+        x_mm: float = Query(...),
+        y_mm: float = Query(...),
+        overprint: bool = Query(True),
+        dpi: int = Query(150, ge=72, le=600),
+    ) -> dict[str, Any]:
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        sep = _ensure_sep(job, page_idx, dpi, overprint)
+        inks = sample_ink_values(sep, job.doc, x_mm, y_mm)
+        return {"x_mm": round(x_mm, 2), "y_mm": round(y_mm, 2), "overprint": overprint, "inks": inks}
+
+    @app.get("/api/jobs/{job_id}/report.pdf")
+    def download_report_pdf(job_id: str) -> Response:
+        """検査結果の指摘入り PDF レポートを生成して返す。"""
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        # キャッシュ済みのノセ反映版別があればそのまま使う
+        seps_by_page = {
+            p.index: job.separations[(p.index, 150, True)]
+            for p in job.doc.pages
+            if (p.index, 150, True) in job.separations
+        }
+        pdf_bytes = build_report_pdf(job.pdf_path, job.doc, job.findings, separations=seps_by_page)
+        stem = Path(job.doc.source_name).stem
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{stem}_report.pdf"'},
+        )
+
+    # 本番（クラウド単一コンテナ）用: frontend/dist が存在すれば FastAPI から静的配信
+    dist_dir = frontend_dist or (Path(__file__).resolve().parents[3] / "frontend" / "dist")
+    if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str):
+            target = dist_dir / full_path
+            if full_path and target.is_file() and dist_dir in target.resolve().parents:
+                return FileResponse(target)
+            return FileResponse(dist_dir / "index.html")
+
+    return app
+
+
+app = create_app()
