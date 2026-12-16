@@ -166,7 +166,7 @@ def measure_glyph_stroke_and_gap(
             round(y0 + (float(ry[pick]) - pad_px) * mm_per_px, 4),
         )
 
-    # --- 2. 最小白場・隙間（Internal gap） ---
+    # --- 2. 最小白場・隙間（Internal gap: 潰れては困る箇所のみ判定し、鋭角交点の根元を除外） ---
     min_gap_mm: float | None = None
     gap_pt: tuple[float, float] | None = None
 
@@ -176,48 +176,69 @@ def measure_glyph_stroke_and_gap(
         hull_mask = np.zeros_like(mask)
         cv2.fillConvexPoly(hull_mask, hull, 255)
 
-        # 文字内部の白場: 凸包内かつインク外
         white_inside = ((hull_mask > 0) & (mask == 0)).astype(np.uint8)
         if cv2.countNonZero(white_inside) >= 4:
-            # インクまでの距離（＝白場幅の半径）
             dist_to_ink = cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
-            # 凸包外までの距離（開いた外周コーナーの 0px 誤検出を除外するため）
             dist_to_outside = cv2.distanceTransform((hull_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
 
-            # 完全に閉じた穴（背景に連結していない白場）を特定
             inv_ink = (mask == 0).astype(np.uint8)
-            num_labels, labels = cv2.connectedComponents(inv_ink, connectivity=4)
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(inv_ink, connectivity=4)
             bg_label = int(labels[0, 0])
-            enclosed_holes = (inv_ink > 0) & (labels != bg_label)
 
-            # 開いた隙間（画と画に挟まれた凹み）: 凸包内かつ「外側境界よりインクに近い」領域
-            # （凸包境界とインクが接する鋭角点では dist_to_outside <= dist_to_ink なので自動除外される）
-            confined_open = (white_inside > 0) & (labels == bg_label) & (dist_to_outside > dist_to_ink * 1.15)
-            gap_region = (enclosed_holes | confined_open).astype(np.uint8)
+            candidates: list[tuple[float, tuple[float, float]]] = []
 
-            if cv2.countNonZero(gap_region) >= 4:
-                # 閉じた穴は緩め、開いた隙間は V 字交点の根元を除外するため厳しめの勾配閾値を使用
-                ridge_enclosed = _local_ridge_mask(dist_to_ink, enclosed_holes.astype(np.uint8), max_slope=0.50)
-                ridge_open = _local_ridge_mask(dist_to_ink, confined_open.astype(np.uint8), max_slope=0.22)
-                ridge_gap = ridge_enclosed | ridge_open
-                gy, gx = np.nonzero(ridge_gap)
-                if len(gy) > 0:
-                    gvals = dist_to_ink[gy, gx]
-                    if np.count_nonzero(ridge_enclosed) == 0 and len(gy) > 5:
-                        ridge_gap = _prune_ridge_tips(ridge_gap, dist_to_ink)
-                        gy, gx = np.nonzero(ridge_gap)
-                        gvals = dist_to_ink[gy, gx]
-                    if len(gy) > 0:
-                        order = np.argsort(gvals)
-                        pick = order[min(len(order) - 1, max(0, int(len(order) * 0.05)))]
-                        d_gap = float(gvals[pick])
-                        # 穴側は境界包含で 1px 狭くなる分を +0.5px 補正
-                        gap_px = max(1.0, 2.0 * d_gap + 0.5)
-                        min_gap_mm = round(gap_px * mm_per_px, 4)
-                        gap_pt = (
-                            round(x0 + (float(gx[pick]) - pad_px) * mm_per_px, 4),
-                            round(y0 + (float(gy[pick]) - pad_px) * mm_per_px, 4),
-                        )
+            # (A) 完全に閉じた内部の穴（「口」「目」「田」「A」「鬱」の内部）:
+            #     鋭角コーナー（三角形 A の頂点や四角の角）での誤検出を防ぐため、
+            #     各穴の「最大内接円直径（穴の中で最も広い白場）」で潰れやすさを評価する。
+            for lbl in range(1, num_labels):
+                if lbl == bg_label:
+                    continue
+                area_px = int(stats[lbl, cv2.CC_STAT_AREA])
+                # 曲線離散化による極小ピンホールノイズ（面積 < 6px）は無視
+                if area_px < 6:
+                    continue
+                hole_mask = labels == lbl
+                ys, xs = np.nonzero(hole_mask)
+                vals = dist_to_ink[ys, xs]
+                max_idx = int(np.argmax(vals))
+                d_max = float(vals[max_idx])
+                gap_px = max(1.0, 2.0 * d_max + 0.5)
+                gap_mm = round(gap_px * mm_per_px, 4)
+                pt = (
+                    round(x0 + (float(xs[max_idx]) - pad_px) * mm_per_px, 4),
+                    round(y0 + (float(ys[max_idx]) - pad_px) * mm_per_px, 4),
+                )
+                candidates.append((gap_mm, pt))
+
+            # (B) 開いた平行画の隙間（「三」「川」「E」「F」等の画と画の間）:
+            #     鋭角に交わる V 字の根元は勾配が大きく、平行スリットは勾配がほぼ 0（平坦）。
+            #     さらに「狭い状態が一定の長さ以上連続しているスリット」のみを採用し、
+            #     画の交点・折れ目の角での誤検出を排除する。
+            confined_open = (white_inside > 0) & (labels == bg_label) & (dist_to_outside > dist_to_ink * 1.25)
+            if np.any(confined_open):
+                ridge_open = _local_ridge_mask(dist_to_ink, confined_open.astype(np.uint8), max_slope=0.14)
+                # 連結成分ごとに長さ（画素数）を調べ、短い角の残骸を除外
+                min_slit_len_px = max(14, int(round(min(w_mm, h_mm) * scale * 0.14)))
+                n_slit, slit_lbls = cv2.connectedComponents(ridge_open.astype(np.uint8), connectivity=8)
+                for sl in range(1, n_slit):
+                    sy, sx = np.nonzero(slit_lbls == sl)
+                    if len(sy) < min_slit_len_px:
+                        continue
+                    svals = dist_to_ink[sy, sx]
+                    # 両端の角寄りを避け、スリットの中央値で隙間幅を評価
+                    order = np.argsort(svals)
+                    mid = order[len(order) // 2]
+                    d_mid = float(svals[mid])
+                    gap_px = max(1.0, 2.0 * d_mid + 0.5)
+                    gap_mm = round(gap_px * mm_per_px, 4)
+                    pt = (
+                        round(x0 + (float(sx[mid]) - pad_px) * mm_per_px, 4),
+                        round(y0 + (float(sy[mid]) - pad_px) * mm_per_px, 4),
+                    )
+                    candidates.append((gap_mm, pt))
+
+            if candidates:
+                min_gap_mm, gap_pt = min(candidates, key=lambda c: c[0])
 
     return StrokeGapMetrics(min_stroke_mm, stroke_pt, min_gap_mm, gap_pt)
 

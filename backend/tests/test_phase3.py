@@ -141,3 +141,29 @@ def test_dense_kanji_and_symbol_detection_in_pdf(tmp_path: Path):
     # 下段（y > 40）の大きいゴシック「抹茶」(16pt) からは NG が出ないこと
     bottom_ng = [f for f in findings if f.bbox[1] > 40 and f.severity == "NG"]
     assert len(bottom_ng) == 0, f"16pt ゴシックで誤検出が発生: {bottom_ng}"
+
+
+def test_acute_angles_do_not_trigger_false_white_gap(tmp_path: Path):
+    """鋭角に画が交わる通常サイズ文字（A V W M N K 木 人 大 末 く）で白場不足の誤検出が 0 件であること。"""
+    db = DocBuilder()
+    p = db.new_page(180.0, 80.0)
+    p.text_block(["AVWMNK 木人大末くへ"], x=15, y=20, size_pt=10.0, font="gothic", label="acute_normal")
+    pdf_path = tmp_path / "phase3_acute.pdf"
+    db.save(pdf_path)
+
+    doc = load(pdf_path, pdf_path.name)
+    reg = build_default_registry()
+    findings = reg.run_selected(
+        doc,
+        enabled_ids=["stroke_gap"],
+        params_by_check={
+            "stroke_gap": {
+                "stroke_ng_mm": 0.08,
+                "stroke_warn_mm": 0.12,
+                "gap_ng_mm": 0.10,
+                "gap_warn_mm": 0.15,
+            }
+        },
+    )
+    gap_findings = [f for f in findings if f.extra.get("metric") == "white_gap"]
+    assert len(gap_findings) == 0, f"鋭角文字で白場誤検出が発生しました: {gap_findings}"

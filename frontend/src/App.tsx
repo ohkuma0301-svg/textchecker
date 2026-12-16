@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
+  buildCropUrl,
   buildRenderUrl,
   fetchChecks,
   fetchInkAt,
@@ -57,6 +58,13 @@ export function App() {
 
   const [loupeOn, setLoupeOn] = useState(false);
   const [loupePos, setLoupePos] = useState<{ xPct: number; yPct: number; clientX: number; clientY: number } | null>(null);
+  const [hiResTile, setHiResTile] = useState<{
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+    url: string;
+  } | null>(null);
 
   const [inkSample, setInkSample] = useState<InkSample | null>(null);
   const [manuscriptText, setManuscriptText] = useState("");
@@ -375,6 +383,50 @@ export function App() {
     ? job.inks.filter((i) => enabledPlates[i.name] !== false).length
     : 0;
 
+  // 拡大時（全版・ノセ反映表示中）に表示領域だけベクター高解像度クロップを自動重ね合わせ
+  useEffect(() => {
+    if (!job || !currentPage || !stageRef.current) {
+      setHiResTile(null);
+      return;
+    }
+    // 版別絞り込み中や単版グレースケール時は Ghostscript 版別画像を優先
+    if (activePlateList !== null || singleGrayscale || !overprint) {
+      setHiResTile(null);
+      return;
+    }
+    const sw = stageRef.current.clientWidth;
+    const sh = stageRef.current.clientHeight;
+    if (sw <= 0 || sh <= 0) return;
+
+    // 現在の表示領域（mm）を算出
+    const visX0 = Math.max(0, -view.panX / (BASE_PX_PER_MM * view.scale));
+    const visY0 = Math.max(0, -view.panY / (BASE_PX_PER_MM * view.scale));
+    const visX1 = Math.min(currentPage.width_mm, (sw - view.panX) / (BASE_PX_PER_MM * view.scale));
+    const visY1 = Math.min(currentPage.height_mm, (sh - view.panY) / (BASE_PX_PER_MM * view.scale));
+
+    const visW = visX1 - visX0;
+    const visH = visY1 - visY0;
+    // ページの 65% 未満にズームインしているときのみ高精細クロップを要求
+    if (visW <= 0.5 || visH <= 0.5 || (visW > currentPage.width_mm * 0.65 && visH > currentPage.height_mm * 0.65)) {
+      setHiResTile(null);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      // 少し余裕を持たせてクロップ
+      const padX = visW * 0.08;
+      const padY = visH * 0.08;
+      const x0 = Math.max(0, visX0 - padX);
+      const y0 = Math.max(0, visY0 - padY);
+      const x1 = Math.min(currentPage.width_mm, visX1 + padX);
+      const y1 = Math.min(currentPage.height_mm, visY1 + padY);
+      const url = buildCropUrl(job.job_id, pageIdx, { x0, y0, x1, y1 }, 1600);
+      setHiResTile({ x0, y0, x1, y1, url });
+    }, 120);
+
+    return () => window.clearTimeout(timer);
+  }, [job, currentPage, pageIdx, view, activePlateList, singleGrayscale, overprint]);
+
   // 画面上で一定のピクセル太さになるよう、SVG 座標（mm）へ逆算
   const pxToMm = 1 / Math.max(0.01, BASE_PX_PER_MM * view.scale);
 
@@ -617,6 +669,20 @@ export function App() {
               }}
             >
               <img src={renderUrl} alt={job.source_name} className="page-img" draggable={false} />
+              {hiResTile && (
+                <img
+                  src={hiResTile.url}
+                  alt=""
+                  className="hires-tile"
+                  draggable={false}
+                  style={{
+                    left: `${hiResTile.x0 * BASE_PX_PER_MM}px`,
+                    top: `${hiResTile.y0 * BASE_PX_PER_MM}px`,
+                    width: `${(hiResTile.x1 - hiResTile.x0) * BASE_PX_PER_MM}px`,
+                    height: `${(hiResTile.y1 - hiResTile.y0) * BASE_PX_PER_MM}px`,
+                  }}
+                />
+              )}
               <svg
                 className="overlay-svg"
                 viewBox={`0 0 ${currentPage.width_mm} ${currentPage.height_mm}`}

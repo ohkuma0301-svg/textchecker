@@ -379,6 +379,12 @@ body {
   pointer-events: none;
 }
 
+.hires-tile {
+  position: absolute;
+  user-select: none;
+  pointer-events: none;
+}
+
 .nav-row {
   display: flex;
   gap: 6px;

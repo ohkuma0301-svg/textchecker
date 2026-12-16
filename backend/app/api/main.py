@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import pymupdf
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
@@ -229,6 +230,38 @@ def create_app(
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return Response(content=buf.getvalue(), media_type="image/png")
+
+    @app.get("/api/jobs/{job_id}/pages/{page_idx}/crop")
+    def render_page_crop(
+        job_id: str,
+        page_idx: int,
+        x0: float = Query(...),
+        y0: float = Query(...),
+        x1: float = Query(...),
+        y1: float = Query(...),
+        max_px: int = Query(1400, ge=256, le=2400),
+    ) -> Response:
+        """拡大表示中の領域だけをベクターから直接高解像度（最大 2400dpi）レンダリングして返す。"""
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        if page_idx < 0 or page_idx >= len(job.doc.pages):
+            raise HTTPException(status_code=404, detail="ページが存在しません。")
+        pg = job.doc.pages[page_idx]
+        cx0 = max(0.0, min(pg.width_mm, x0))
+        cy0 = max(0.0, min(pg.height_mm, y0))
+        cx1 = max(cx0 + 0.5, min(pg.width_mm, x1))
+        cy1 = max(cy0 + 0.5, min(pg.height_mm, y1))
+
+        mm_to_pt = 72.0 / 25.4
+        long_mm = max(cx1 - cx0, cy1 - cy0, 0.5)
+        dpi = max(150, min(2400, int((max_px * 25.4) / long_mm)))
+        clip = pymupdf.Rect(cx0 * mm_to_pt, cy0 * mm_to_pt, cx1 * mm_to_pt, cy1 * mm_to_pt)
+
+        with pymupdf.open(job.pdf_path) as src:
+            pix = src[page_idx].get_pixmap(clip=clip, dpi=dpi, alpha=False)
+            png_bytes = pix.tobytes("png")
+        return Response(content=png_bytes, media_type="image/png")
 
     @app.get("/api/jobs/{job_id}/pages/{page_idx}/ink")
     def get_ink_at(

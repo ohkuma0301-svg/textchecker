@@ -84,6 +84,22 @@ export function buildRenderUrl(
   return `/api/jobs/${jobId}/pages/${pageIdx}/render?${q.toString()}`;
 }
 
+export function buildCropUrl(
+  jobId: string,
+  pageIdx: number,
+  box: { x0: number; y0: number; x1: number; y1: number },
+  maxPx = 1400
+): string {
+  const q = new URLSearchParams({
+    x0: box.x0.toFixed(3),
+    y0: box.y0.toFixed(3),
+    x1: box.x1.toFixed(3),
+    y1: box.y1.toFixed(3),
+    max_px: String(maxPx),
+  });
+  return `/api/jobs/${jobId}/pages/${pageIdx}/crop?${q.toString()}`;
+}
+
 export async function fetchInkAt(
   jobId: string,
   pageIdx: number,
