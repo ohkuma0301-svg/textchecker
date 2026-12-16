@@ -6,6 +6,7 @@ import base64
 import io
 import os
 import secrets
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -90,10 +91,19 @@ def create_app(
     jobs: dict[str, JobState] = {}
     registry = build_default_registry()
 
+    MAX_PREVIEW_PX = 2200
+
+    def _effective_dpi(page_w_mm: float, page_h_mm: float, requested_dpi: int) -> int:
+        long_mm = max(page_w_mm, page_h_mm, 1.0)
+        cap_dpi = int((MAX_PREVIEW_PX * 25.4) / long_mm)
+        return max(36, min(requested_dpi, cap_dpi))
+
     def _ensure_sep(job: JobState, page_idx: int, dpi: int, overprint: bool) -> SeparationSet:
         if page_idx < 0 or page_idx >= len(job.doc.pages):
             raise HTTPException(status_code=404, detail="ページが存在しません。")
-        key = (page_idx, dpi, overprint)
+        pg = job.doc.pages[page_idx]
+        eff_dpi = _effective_dpi(pg.width_mm, pg.height_mm, dpi)
+        key = (page_idx, eff_dpi, overprint)
         if key not in job.separations:
             spots = [i.name for i in job.doc.inks.values() if i.kind == "spot"]
             try:
@@ -101,7 +111,7 @@ def create_app(
                     job.pdf_path,
                     job.work_dir / "seps",
                     page_index=page_idx,
-                    dpi=dpi,
+                    dpi=eff_dpi,
                     overprint=overprint,
                     known_spots=spots,
                 )
@@ -154,9 +164,14 @@ def create_app(
         work_dir.mkdir(parents=True, exist_ok=True)
         safe_name = Path(file.filename).name
         dest = work_dir / safe_name
-        content = await file.read()
-        dest.write_bytes(content)
-        job = _create_job_from_file(dest, safe_name, work_dir)
+        with open(dest, "wb") as out_f:
+            shutil.copyfileobj(file.file, out_f)
+        try:
+            job = _create_job_from_file(dest, safe_name, work_dir)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"解析中にエラーが発生しました: {e}") from e
         return {"job_id": job.id, **job.doc.summary()}
 
     @app.post("/api/jobs/sample")
@@ -237,11 +252,11 @@ def create_app(
         if not job:
             raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
         # キャッシュ済みのノセ反映版別があればそのまま使う
-        seps_by_page = {
-            p.index: job.separations[(p.index, 150, True)]
-            for p in job.doc.pages
-            if (p.index, 150, True) in job.separations
-        }
+        seps_by_page = {}
+        for p in job.doc.pages:
+            eff_dpi = _effective_dpi(p.width_mm, p.height_mm, 150)
+            if (p.index, eff_dpi, True) in job.separations:
+                seps_by_page[p.index] = job.separations[(p.index, eff_dpi, True)]
         pdf_bytes = build_report_pdf(job.pdf_path, job.doc, job.findings, separations=seps_by_page)
         stem = Path(job.doc.source_name).stem
         return Response(

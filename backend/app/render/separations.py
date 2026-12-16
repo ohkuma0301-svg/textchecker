@@ -180,15 +180,15 @@ def compose_plates(
         gray = np.clip((1.0 - cov) * 255.0, 0, 255).astype(np.uint8)
         return Image.fromarray(gray, mode="L").convert("RGB")
 
-    # 減法混色: RGB = 1 * prod_i (1 - cov_i * (1 - ink_rgb_i))
+    # 減法混色（メモリ効率のためチャンネル単位でインプレース計算: 大判データで 512MB 枠に収める）
     canvas = np.ones((sep.height_px, sep.width_px, 3), dtype=np.float32)
     for name in selected:
         cov = _load_coverage(sep.plate_paths[name])
         info = inks.get(name)
-        rgb = np.array(info.display_rgb if info else (128, 128, 128), dtype=np.float32) / 255.0
-        # cov=0 -> 1.0 (透過), cov=1 -> rgb
-        factor = 1.0 - cov[..., None] * (1.0 - rgb[None, None, :])
-        canvas *= factor
+        r, g, b = (info.display_rgb if info else (128, 128, 128))
+        for ch, val in enumerate((r / 255.0, g / 255.0, b / 255.0)):
+            canvas[:, :, ch] *= 1.0 - cov * (1.0 - val)
+        del cov
 
     out = np.clip(canvas * 255.0, 0, 255).astype(np.uint8)
     return Image.fromarray(out, mode="RGB")

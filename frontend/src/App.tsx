@@ -93,6 +93,8 @@ export function App() {
       } catch (e) {
         if (e instanceof ApiError) {
           setUploadError(e.message);
+        } else if (e instanceof Error) {
+          setUploadError(`ファイルの読み込みに失敗しました（${e.message}）`);
         } else {
           setUploadError("ファイルの読み込みに失敗しました。");
         }
