@@ -91,11 +91,12 @@ def create_app(
     jobs: dict[str, JobState] = {}
     registry = build_default_registry()
 
-    MAX_PREVIEW_PX = 2200
+    # PC デスクトップ版はメモリが潤沢なため高精細上限（4096px）、クラウド無料枠は 2200px
+    max_preview_px = int(os.environ.get("TC_MAX_PREVIEW_PX", "4096" if os.environ.get("TC_DESKTOP_MODE") == "1" else "2200"))
 
     def _effective_dpi(page_w_mm: float, page_h_mm: float, requested_dpi: int) -> int:
         long_mm = max(page_w_mm, page_h_mm, 1.0)
-        cap_dpi = int((MAX_PREVIEW_PX * 25.4) / long_mm)
+        cap_dpi = int((max_preview_px * 25.4) / long_mm)
         return max(36, min(requested_dpi, cap_dpi))
 
     def _ensure_sep(job: JobState, page_idx: int, dpi: int, overprint: bool) -> SeparationSet:

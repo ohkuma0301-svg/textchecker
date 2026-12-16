@@ -18,6 +18,15 @@ const SEVERITY_LABEL: Record<Finding["severity"], string> = {
   INFO: "情報",
 };
 
+// 論理座標: 1mm = 4px（表示時は scale で無段階拡大縮小）
+const BASE_PX_PER_MM = 4;
+const MIN_SCALE = 0.05;
+const MAX_SCALE = 40.0;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
 export function App() {
   const [checks, setChecks] = useState<CheckMeta[]>([]);
   const [enabledChecks, setEnabledChecks] = useState<Record<string, boolean>>({});
@@ -32,7 +41,20 @@ export function App() {
   const [overprint, setOverprint] = useState(true);
   const [enabledPlates, setEnabledPlates] = useState<Record<string, boolean>>({});
   const [singleGrayscale, setSingleGrayscale] = useState(false);
-  const [zoom, setZoom] = useState(1.0);
+
+  // ビューポート変換状態（panX, panY は stage 左上基準 px）
+  const [view, setView] = useState({ scale: 1.0, panX: 24, panY: 24 });
+  const [animateView, setAnimateView] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
+  const dragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    origPanX: number;
+    origPanY: number;
+    moved: boolean;
+  }>({ active: false, startX: 0, startY: 0, origPanX: 0, origPanY: 0, moved: false });
+
   const [loupeOn, setLoupeOn] = useState(false);
   const [loupePos, setLoupePos] = useState<{ xPct: number; yPct: number; clientX: number; clientY: number } | null>(null);
 
@@ -40,10 +62,9 @@ export function App() {
   const [manuscriptText, setManuscriptText] = useState("");
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
   const inkTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -68,20 +89,48 @@ export function App() {
       .catch((e) => setUploadError(String(e)));
   }, []);
 
-  const initJob = useCallback((summary: JobSummary) => {
-    setJob(summary);
-    setPageIdx(0);
-    setFindings(summary.findings ?? []);
-    setSelectedFindingId(null);
-    setUploadError(null);
-    setInkSample(null);
-    setZoom(1.0);
-    const plates: Record<string, boolean> = {};
-    for (const ink of summary.inks) {
-      plates[ink.name] = true;
-    }
-    setEnabledPlates(plates);
-  }, []);
+  const currentPage = job?.pages[pageIdx] ?? null;
+
+  // ページ全体をプレビュー枠にフィット表示
+  const fitToStage = useCallback(
+    (pageOverride?: { width_mm: number; height_mm: number } | null, smooth = true) => {
+      const pg = pageOverride ?? currentPage;
+      const stage = stageRef.current;
+      if (!pg || !stage) return;
+      const sw = stage.clientWidth;
+      const sh = stage.clientHeight;
+      if (sw <= 0 || sh <= 0) return;
+      const docW = pg.width_mm * BASE_PX_PER_MM;
+      const docH = pg.height_mm * BASE_PX_PER_MM;
+      const pad = 32;
+      const s = clamp(Math.min((sw - pad * 2) / docW, (sh - pad * 2) / docH), MIN_SCALE, MAX_SCALE);
+      const px = (sw - docW * s) / 2;
+      const py = (sh - docH * s) / 2;
+      setAnimateView(smooth);
+      setView({ scale: s, panX: px, panY: py });
+    },
+    [currentPage]
+  );
+
+  const initJob = useCallback(
+    (summary: JobSummary) => {
+      setJob(summary);
+      setPageIdx(0);
+      setFindings(summary.findings ?? []);
+      setSelectedFindingId(null);
+      setUploadError(null);
+      setInkSample(null);
+      const plates: Record<string, boolean> = {};
+      for (const ink of summary.inks) {
+        plates[ink.name] = true;
+      }
+      setEnabledPlates(plates);
+      if (summary.pages[0]) {
+        window.requestAnimationFrame(() => fitToStage(summary.pages[0], false));
+      }
+    },
+    [fitToStage]
+  );
 
   const handleFile = useCallback(
     async (file: File) => {
@@ -153,8 +202,6 @@ export function App() {
     });
   }, [job, pageIdx, overprint, activePlateList, singleGrayscale]);
 
-  const currentPage = job?.pages[pageIdx] ?? null;
-
   const colorByCategory = useMemo(() => {
     const map: Record<string, string> = {};
     for (const c of checks) map[c.category] = c.color;
@@ -166,21 +213,149 @@ export function App() {
     [findings, pageIdx, visibleOverlays]
   );
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!job || !currentPage || !imgRef.current) return;
-    const rect = imgRef.current.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const rx = (e.clientX - rect.left) / rect.width;
-    const ry = (e.clientY - rect.top) / rect.height;
-    if (rx < 0 || rx > 1 || ry < 0 || ry > 1) {
+  // 指定の指摘箇所へ最適倍率で自動ズーム＆画面中央へ移動
+  const focusFinding = useCallback(
+    (f: Finding) => {
+      setSelectedFindingId(f.id);
+      if (f.page !== pageIdx) setPageIdx(f.page);
+      const stage = stageRef.current;
+      const pg = job?.pages[f.page];
+      if (!stage || !pg) return;
+
+      const sw = stage.clientWidth;
+      const sh = stage.clientHeight;
+      if (sw <= 0 || sh <= 0) return;
+
+      const [x0, y0, x1, y1] = f.bbox;
+      const cx = (x0 + x1) * 0.5;
+      const cy = (y0 + y1) * 0.5;
+      // 小さな文字・記号でも周辺文脈がほどよく見えるよう余白を含めたサイズで倍率算出
+      const boxW = Math.max(x1 - x0, 6.0) * 2.8;
+      const boxH = Math.max(y1 - y0, 6.0) * 2.8;
+
+      const targetScale = clamp(
+        Math.min(sw / (boxW * BASE_PX_PER_MM), sh / (boxH * BASE_PX_PER_MM)),
+        MIN_SCALE,
+        MAX_SCALE
+      );
+      const targetPanX = sw * 0.5 - cx * BASE_PX_PER_MM * targetScale;
+      const targetPanY = sh * 0.5 - cy * BASE_PX_PER_MM * targetScale;
+
+      setAnimateView(true);
+      setView({ scale: targetScale, panX: targetPanX, panY: targetPanY });
+    },
+    [job, pageIdx]
+  );
+
+  // 前へ / 次へ ナビゲーション
+  const stepFinding = useCallback(
+    (delta: number) => {
+      if (findings.length === 0) return;
+      const curIdx = findings.findIndex((f) => f.id === selectedFindingId);
+      const nextIdx =
+        curIdx === -1 ? (delta > 0 ? 0 : findings.length - 1) : (curIdx + delta + findings.length) % findings.length;
+      focusFinding(findings[nextIdx]);
+    },
+    [findings, selectedFindingId, focusFinding]
+  );
+
+  // ツールバーの +/- ボタン（画面中央を基準に拡大・縮小）
+  const zoomByFactor = useCallback((factor: number) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const cx = stage.clientWidth / 2;
+    const cy = stage.clientHeight / 2;
+    setAnimateView(true);
+    setView((prev) => {
+      const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
+      const docX = (cx - prev.panX) / prev.scale;
+      const docY = (cy - prev.panY) / prev.scale;
+      return {
+        scale: nextScale,
+        panX: cx - docX * nextScale,
+        panY: cy - docY * nextScale,
+      };
+    });
+  }, []);
+
+  // マウスホイールでカーソル位置を中心にスムーズ拡大・縮小（passive: false でブラウザスクロール抑止）
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!job) return;
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const factor = e.deltaY < 0 ? 1.22 : 1 / 1.22;
+      setAnimateView(false);
+      setView((prev) => {
+        const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
+        const docX = (mx - prev.panX) / prev.scale;
+        const docY = (my - prev.panY) / prev.scale;
+        return {
+          scale: nextScale,
+          panX: mx - docX * nextScale,
+          panY: my - docY * nextScale,
+        };
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [job]);
+
+  // ドラッグパン移動（左ボタンドラッグまたは中ボタンドラッグ）
+  const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!job) return;
+    if (e.button !== 0 && e.button !== 1) return;
+    e.preventDefault();
+    setAnimateView(false);
+    setIsPanning(true);
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      origPanX: view.panX,
+      origPanY: view.panY,
+      moved: false,
+    };
+  };
+
+  const handleStageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (dragRef.current.active) {
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+        dragRef.current.moved = true;
+      }
+      setView((prev) => ({
+        ...prev,
+        panX: dragRef.current.origPanX + dx,
+        panY: dragRef.current.origPanY + dy,
+      }));
+      setLoupePos(null);
+      return;
+    }
+
+    if (!job || !currentPage || !stageRef.current) return;
+    const rect = stageRef.current.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const xMm = (mx - view.panX) / (BASE_PX_PER_MM * view.scale);
+    const yMm = (my - view.panY) / (BASE_PX_PER_MM * view.scale);
+    if (xMm < 0 || xMm > currentPage.width_mm || yMm < 0 || yMm > currentPage.height_mm) {
       setLoupePos(null);
       return;
     }
     if (loupeOn) {
-      setLoupePos({ xPct: rx * 100, yPct: ry * 100, clientX: e.clientX, clientY: e.clientY });
+      setLoupePos({
+        xPct: (xMm / currentPage.width_mm) * 100,
+        yPct: (yMm / currentPage.height_mm) * 100,
+        clientX: e.clientX,
+        clientY: e.clientY,
+      });
     }
-    const xMm = rx * currentPage.width_mm;
-    const yMm = ry * currentPage.height_mm;
     if (inkTimerRef.current) window.clearTimeout(inkTimerRef.current);
     inkTimerRef.current = window.setTimeout(() => {
       fetchInkAt(job.job_id, pageIdx, xMm, yMm, overprint)
@@ -189,27 +364,19 @@ export function App() {
     }, 60);
   };
 
-  const focusFinding = (f: Finding) => {
-    setSelectedFindingId(f.id);
-    if (f.page !== pageIdx) setPageIdx(f.page);
-    setZoom((z) => Math.max(z, 2.0));
-    window.setTimeout(() => {
-      const stage = stageRef.current;
-      const img = imgRef.current;
-      if (!stage || !img || !currentPage) return;
-      const cx = ((f.bbox[0] + f.bbox[2]) / 2 / currentPage.width_mm) * img.clientWidth;
-      const cy = ((f.bbox[1] + f.bbox[3]) / 2 / currentPage.height_mm) * img.clientHeight;
-      stage.scrollTo({
-        left: Math.max(0, cx - stage.clientWidth / 2),
-        top: Math.max(0, cy - stage.clientHeight / 2),
-        behavior: "smooth",
-      });
-    }, 50);
+  const endPan = () => {
+    if (dragRef.current.active) {
+      dragRef.current.active = false;
+      setIsPanning(false);
+    }
   };
 
   const selectedPlateCount = job
     ? job.inks.filter((i) => enabledPlates[i.name] !== false).length
     : 0;
+
+  // 画面上で一定のピクセル太さになるよう、SVG 座標（mm）へ逆算
+  const pxToMm = 1 / Math.max(0.01, BASE_PX_PER_MM * view.scale);
 
   return (
     <div className="app-shell">
@@ -217,19 +384,19 @@ export function App() {
       <aside className="panel panel-left">
         <header className="brand">
           <h1>製版文字チェッカー</h1>
-          <span className="badge-phase">Phase 8 完了</span>
+          <span className="badge-phase">PC / Web版</span>
         </header>
 
         <div
-          className={`dropzone ${isDragging ? "dragging" : ""}`}
+          className={`dropzone ${isDraggingFile ? "dragging" : ""}`}
           onDragOver={(e) => {
             e.preventDefault();
-            setIsDragging(true);
+            setIsDraggingFile(true);
           }}
-          onDragLeave={() => setIsDragging(false)}
+          onDragLeave={() => setIsDraggingFile(false)}
           onDrop={(e) => {
             e.preventDefault();
-            setIsDragging(false);
+            setIsDraggingFile(false);
             const f = e.dataTransfer.files[0];
             if (f) handleFile(f);
           }}
@@ -361,15 +528,15 @@ export function App() {
       <main className="preview-area">
         <div className="toolbar">
           <div className="tool-group">
-            <button className="btn btn-sm" onClick={() => setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}>
+            <button className="btn btn-sm" onClick={() => zoomByFactor(1 / 1.35)} title="縮小">
               −
             </button>
-            <span className="zoom-val">{Math.round(zoom * 100)}%</span>
-            <button className="btn btn-sm" onClick={() => setZoom((z) => Math.min(8, +(z + 0.25).toFixed(2)))}>
+            <span className="zoom-val">{Math.round(view.scale * 100)}%</span>
+            <button className="btn btn-sm" onClick={() => zoomByFactor(1.35)} title="拡大">
               ＋
             </button>
-            <button className="btn btn-sm" onClick={() => setZoom(1.0)}>
-              100%
+            <button className="btn btn-sm" onClick={() => fitToStage()} disabled={!job} title="全体表示">
+              全体表示
             </button>
           </div>
 
@@ -426,10 +593,15 @@ export function App() {
         </div>
 
         <div
-          className="stage"
+          className={`stage ${isPanning ? "panning" : job ? "pannable" : ""}`}
           ref={stageRef}
-          onMouseMove={handleMouseMove}
-          onMouseLeave={() => setLoupePos(null)}
+          onMouseDown={handleStageMouseDown}
+          onMouseMove={handleStageMouseMove}
+          onMouseUp={endPan}
+          onMouseLeave={() => {
+            endPan();
+            setLoupePos(null);
+          }}
         >
           {!job || !renderUrl || !currentPage ? (
             <div className="empty-stage">
@@ -437,12 +609,14 @@ export function App() {
             </div>
           ) : (
             <div
-              className="canvas-wrap"
+              className={`canvas-wrap ${animateView ? "smooth-transform" : ""}`}
               style={{
-                width: `${currentPage.width_mm * 3.5 * zoom}px`,
+                width: `${currentPage.width_mm * BASE_PX_PER_MM}px`,
+                height: `${currentPage.height_mm * BASE_PX_PER_MM}px`,
+                transform: `translate3d(${view.panX}px, ${view.panY}px, 0) scale(${view.scale})`,
               }}
             >
-              <img ref={imgRef} src={renderUrl} alt={job.source_name} className="page-img" draggable={false} />
+              <img src={renderUrl} alt={job.source_name} className="page-img" draggable={false} />
               <svg
                 className="overlay-svg"
                 viewBox={`0 0 ${currentPage.width_mm} ${currentPage.height_mm}`}
@@ -453,21 +627,51 @@ export function App() {
                   const isKnockout = f.check_id === "overprint_map" && f.extra?.state === "knockout";
                   const color = isKnockout ? "#00acc1" : (colorByCategory[f.category] ?? "#e53935");
                   const selected = f.id === selectedFindingId;
+                  const sw = (selected ? 3.5 : 2.0) * pxToMm;
+                  const badgeR = (selected ? 11 : 8.5) * pxToMm;
+                  const fontSz = (selected ? 10 : 8) * pxToMm;
+                  const dash = isKnockout ? `${5 * pxToMm} ${3 * pxToMm}` : undefined;
+                  const pad = 2 * pxToMm;
                   return (
-                    <g key={f.id} onClick={() => focusFinding(f)} style={{ cursor: "pointer" }}>
+                    <g
+                      key={f.id}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!dragRef.current.moved) focusFinding(f);
+                      }}
+                      style={{ cursor: "pointer" }}
+                    >
+                      {selected && (
+                        <rect
+                          x={x0 - pad * 2}
+                          y={y0 - pad * 2}
+                          width={Math.max(0.5, x1 - x0) + pad * 4}
+                          height={Math.max(0.5, y1 - y0) + pad * 4}
+                          fill="none"
+                          stroke="#ffffff"
+                          strokeWidth={sw * 1.4}
+                        />
+                      )}
                       <rect
-                        x={x0}
-                        y={y0}
-                        width={Math.max(0.5, x1 - x0)}
-                        height={Math.max(0.5, y1 - y0)}
+                        x={x0 - pad}
+                        y={y0 - pad}
+                        width={Math.max(0.5, x1 - x0) + pad * 2}
+                        height={Math.max(0.5, y1 - y0) + pad * 2}
                         fill={color}
-                        fillOpacity={selected ? 0.25 : 0.1}
+                        fillOpacity={selected ? 0.28 : 0.12}
                         stroke={color}
-                        strokeWidth={selected ? 0.7 : 0.35}
-                        strokeDasharray={isKnockout ? "1.2 0.8" : undefined}
+                        strokeWidth={sw}
+                        strokeDasharray={dash}
                       />
-                      <circle cx={x0} cy={y0} r={1.8} fill={color} />
-                      <text x={x0} y={y0 + 0.7} textAnchor="middle" fontSize="1.8" fill="#fff" fontWeight="bold">
+                      <circle cx={x0 - pad} cy={y0 - pad} r={badgeR} fill={color} stroke="#fff" strokeWidth={1.2 * pxToMm} />
+                      <text
+                        x={x0 - pad}
+                        y={y0 - pad + fontSz * 0.36}
+                        textAnchor="middle"
+                        fontSize={fontSz}
+                        fill="#fff"
+                        fontWeight="bold"
+                      >
                         {idx + 1}
                       </text>
                       {f.focus_point && (
@@ -475,12 +679,12 @@ export function App() {
                           <circle
                             cx={f.focus_point[0]}
                             cy={f.focus_point[1]}
-                            r={selected ? 1.2 : 0.7}
+                            r={(selected ? 10 : 6) * pxToMm}
                             fill="none"
                             stroke="#ff1744"
-                            strokeWidth={0.25}
+                            strokeWidth={2 * pxToMm}
                           />
-                          <circle cx={f.focus_point[0]} cy={f.focus_point[1]} r={0.25} fill="#ff1744" />
+                          <circle cx={f.focus_point[0]} cy={f.focus_point[1]} r={2.5 * pxToMm} fill="#ff1744" />
                         </g>
                       )}
                     </g>
@@ -506,7 +710,7 @@ export function App() {
           )}
         </div>
 
-        {/* 下部ステータスバー（座標・各版インキ値表示） */}
+        {/* 下部ステータスバー（操作ヒント・座標・各版インキ値表示） */}
         <footer className="statusbar">
           {inkSample ? (
             <>
@@ -522,7 +726,9 @@ export function App() {
               </div>
             </>
           ) : (
-            <span className="muted">プレビュー上にカーソルを乗せると、座標と各版の網%を表示します</span>
+            <span className="muted">
+              ホイール: カーソル中心ズーム ／ ドラッグ: 画面移動 ／ 右一覧クリック: 該当箇所へ自動ズーム
+            </span>
           )}
         </footer>
       </main>
@@ -580,13 +786,23 @@ export function App() {
                 download
                 style={{ textDecoration: "none" }}
               >
-                PDFレポート出力
+                PDFレポート
               </a>
             )}
           </div>
+          {findings.length > 0 && (
+            <div className="nav-row">
+              <button className="btn btn-sm" onClick={() => stepFinding(-1)}>
+                ◀ 前の指摘
+              </button>
+              <button className="btn btn-sm" onClick={() => stepFinding(1)}>
+                次の指摘 ▶
+              </button>
+            </div>
+          )}
           {findings.length === 0 ? (
             <p className="muted small">
-              現在指摘はありません（Phase 1 以降で各チェックを実装するとここに一覧表示され、クリックで該当箇所へズームします）。
+              現在指摘はありません。左パネルでチェック項目を選んで「検査実行」を押してください。
             </p>
           ) : (
             <ul className="finding-list">

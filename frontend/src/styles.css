@@ -332,32 +332,62 @@ body {
 
 .stage {
   flex: 1;
-  overflow: auto;
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding: 24px;
+  overflow: hidden;
   position: relative;
+  user-select: none;
+  background: radial-gradient(circle at center, #1c1f26 0%, #101216 100%);
+}
+
+.stage.pannable {
+  cursor: grab;
+}
+
+.stage.panning {
+  cursor: grabbing;
 }
 
 .empty-stage {
-  margin: auto;
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   color: #8b94a5;
   text-align: center;
+  padding: 24px;
 }
 
 .canvas-wrap {
-  position: relative;
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
   background: #fff;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55);
-  flex-shrink: 0;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.65);
+  will-change: transform;
+}
+
+.canvas-wrap.smooth-transform {
+  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 .page-img {
   display: block;
   width: 100%;
-  height: auto;
+  height: 100%;
   user-select: none;
+  pointer-events: none;
+}
+
+.nav-row {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.nav-row .btn {
+  flex: 1;
+  justify-content: center;
 }
 
 .overlay-svg {

@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,17 +22,22 @@ from PIL import Image
 
 from ..model import DocumentModel, InkInfo
 
-# プロジェクト直下の tools/gs/bin/gswin64c.exe を優先探索
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+def _app_base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[3]
 
 
 def find_ghostscript() -> str | None:
     env = os.environ.get("TC_GS_BIN")
     if env and Path(env).exists():
         return env
+    base = _app_base_dir()
     local_candidates = [
-        _REPO_ROOT / "tools" / "gs" / "bin" / "gswin64c.exe",
-        _REPO_ROOT / "tools" / "gs" / "bin" / "gs",
+        base / "tools" / "gs" / "bin" / "gswin64c.exe",
+        base / "_internal" / "tools" / "gs" / "bin" / "gswin64c.exe",
+        base / "tools" / "gs" / "bin" / "gs",
     ]
     for c in local_candidates:
         if c.exists():
