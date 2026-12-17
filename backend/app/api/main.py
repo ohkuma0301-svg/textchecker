@@ -332,7 +332,10 @@ def create_app(
             target = dist_dir / full_path
             if full_path and target.is_file() and dist_dir in target.resolve().parents:
                 return FileResponse(target)
-            return FileResponse(dist_dir / "index.html")
+            return FileResponse(
+                dist_dir / "index.html",
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
 
     return app
 

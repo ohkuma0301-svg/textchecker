@@ -704,34 +704,48 @@ export function App() {
               <p>左パネルから製版データ（PDF / .ai）をドロップするか、「サンプル読込」を押してください。</p>
             </div>
           ) : (
-            <div
-              className={`canvas-wrap ${animateView ? "smooth-transform" : ""}`}
-              style={{
-                width: `${currentPage.width_mm * BASE_PX_PER_MM}px`,
-                height: `${currentPage.height_mm * BASE_PX_PER_MM}px`,
-                transform: `translate3d(${view.panX}px, ${view.panY}px, 0) scale(${view.scale})`,
-              }}
-            >
-              <img src={renderUrl} alt={job.source_name} className="page-img" draggable={false} />
+            <>
+              <div
+                className={`canvas-wrap ${animateView ? "smooth-transform" : ""}`}
+                style={{
+                  width: `${currentPage.width_mm * BASE_PX_PER_MM}px`,
+                  height: `${currentPage.height_mm * BASE_PX_PER_MM}px`,
+                  transform: `translate3d(${view.panX}px, ${view.panY}px, 0) scale(${view.scale})`,
+                }}
+              >
+                <img src={renderUrl} alt={job.source_name} className="page-img" draggable={false} />
+              </div>
+
+              {/* 高精細クロップ画像は scale() の外側（等倍の画面ピクセル座標）に配置して GPU 縮小ボケを完全に防止 */}
               {hiResTile && (
                 <img
                   src={hiResTile.url}
                   alt=""
-                  className="hires-tile"
+                  className={`hires-tile-screen ${animateView ? "smooth-pos" : ""}`}
                   draggable={false}
                   style={{
-                    left: `${hiResTile.x0 * BASE_PX_PER_MM}px`,
-                    top: `${hiResTile.y0 * BASE_PX_PER_MM}px`,
-                    width: `${(hiResTile.x1 - hiResTile.x0) * BASE_PX_PER_MM}px`,
-                    height: `${(hiResTile.y1 - hiResTile.y0) * BASE_PX_PER_MM}px`,
+                    left: `${view.panX + hiResTile.x0 * BASE_PX_PER_MM * view.scale}px`,
+                    top: `${view.panY + hiResTile.y0 * BASE_PX_PER_MM * view.scale}px`,
+                    width: `${(hiResTile.x1 - hiResTile.x0) * BASE_PX_PER_MM * view.scale}px`,
+                    height: `${(hiResTile.y1 - hiResTile.y0) * BASE_PX_PER_MM * view.scale}px`,
                   }}
                 />
               )}
-              <svg
-                className="overlay-svg"
-                viewBox={`0 0 ${currentPage.width_mm} ${currentPage.height_mm}`}
-                preserveAspectRatio="none"
+
+              {/* SVG オーバーレイを高精細画像の上に重ねる */}
+              <div
+                className={`overlay-wrap ${animateView ? "smooth-transform" : ""}`}
+                style={{
+                  width: `${currentPage.width_mm * BASE_PX_PER_MM}px`,
+                  height: `${currentPage.height_mm * BASE_PX_PER_MM}px`,
+                  transform: `translate3d(${view.panX}px, ${view.panY}px, 0) scale(${view.scale})`,
+                }}
               >
+                <svg
+                  className="overlay-svg"
+                  viewBox={`0 0 ${currentPage.width_mm} ${currentPage.height_mm}`}
+                  preserveAspectRatio="none"
+                >
                 {visibleFindings.map((f, idx) => {
                   const [x0, y0, x1, y1] = f.bbox;
                   const color = colorByCategory[f.category] ?? "#fb8c00";
@@ -797,8 +811,9 @@ export function App() {
                     </g>
                   );
                 })}
-              </svg>
-            </div>
+                </svg>
+              </div>
+            </>
           )}
         </div>
 

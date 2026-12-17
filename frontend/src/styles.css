@@ -399,10 +399,35 @@ body {
   pointer-events: none;
 }
 
-.hires-tile {
+.hires-tile-screen {
   position: absolute;
   user-select: none;
   pointer-events: none;
+  z-index: 2;
+}
+
+.hires-tile-screen.smooth-pos {
+  transition: left 0.22s cubic-bezier(0.2, 0.8, 0.2, 1),
+    top 0.22s cubic-bezier(0.2, 0.8, 0.2, 1),
+    width 0.22s cubic-bezier(0.2, 0.8, 0.2, 1),
+    height 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.overlay-wrap {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.overlay-wrap.smooth-transform {
+  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.overlay-wrap g {
+  pointer-events: auto;
 }
 
 .nav-row {
