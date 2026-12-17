@@ -116,6 +116,26 @@ body {
   background: #1e88e5;
 }
 
+.btn-danger {
+  background: #c62828;
+  border-color: #c62828;
+  color: #fff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #e53935;
+}
+
+.checking-banner {
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: #2c2414;
+  border: 1px solid #f57c00;
+  color: #ffe0b2;
+  font-size: 11px;
+}
+
 .btn-secondary {
   background: #2d323e;
 }

@@ -527,7 +527,7 @@ def _find_best_manuscript_span(
 
 class ManuscriptDiffCheck(CheckPlugin):
     id = "manuscript_diff"
-    name = "⑥ 元原稿とのテキスト照合"
+    name = "元原稿とのテキスト照合"
     category = "manuscript_diff"
     color = "#43a047"
     description = "改行・空白を無視し、ブロック自動対応付けで原稿差分（抜け・追加・変化・異体字・全角半角）を検出"
@@ -549,6 +549,7 @@ class ManuscriptDiffCheck(CheckPlugin):
         if not manuscript_raw:
             return []
 
+        ctx.check_cancelled()
         lines: list[TextLine] = ctx.shared.get("text_lines")
         if lines is None:
             lines = extract_text_lines(doc)
@@ -556,8 +557,10 @@ class ManuscriptDiffCheck(CheckPlugin):
 
         # まだ OCR されていない行があればローカル OCR を実行
         if any(ln.ocr_text is None for ln in lines):
+            ctx.check_cancelled()
             ocr = self._get_ocr(ctx)
             ocr.recognize_document(doc, lines)
+            ctx.check_cancelled()
 
         blocks = _group_lines_into_blocks(lines)
         ms_stripped = strip_whitespace(manuscript_raw)

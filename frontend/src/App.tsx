@@ -3,6 +3,7 @@ import {
   ApiError,
   buildCropUrl,
   buildRenderUrl,
+  cancelChecks,
   fetchChecks,
   fetchInkAt,
   loadSampleJob,
@@ -19,7 +20,7 @@ const SEVERITY_LABEL: Record<Finding["severity"], string> = {
   INFO: "情報",
 };
 
-// 論理座標: 1mm = 4px（表示時は scale で無段階拡大縮小）
+// 論理座標: 1mm = 4px（scale = 15.0 で 1500%、最大 4000% まで無段階拡大）
 const BASE_PX_PER_MM = 4;
 const MIN_SCALE = 0.05;
 const MAX_SCALE = 40.0;
@@ -39,7 +40,6 @@ export function App() {
   const [findings, setFindings] = useState<Finding[]>([]);
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
 
-  const [overprint, setOverprint] = useState(true);
   const [enabledPlates, setEnabledPlates] = useState<Record<string, boolean>>({});
   const [singleGrayscale, setSingleGrayscale] = useState(false);
 
@@ -56,8 +56,7 @@ export function App() {
     moved: boolean;
   }>({ active: false, startX: 0, startY: 0, origPanX: 0, origPanY: 0, moved: false });
 
-  const [loupeOn, setLoupeOn] = useState(false);
-  const [loupePos, setLoupePos] = useState<{ xPct: number; yPct: number; clientX: number; clientY: number } | null>(null);
+  // 1500%+ 高精細ベクタークロップタイル（プリロード後に差し替えてチラつきゼロ）
   const [hiResTile, setHiResTile] = useState<{
     x0: number;
     y0: number;
@@ -69,11 +68,14 @@ export function App() {
   const [inkSample, setInkSample] = useState<InkSample | null>(null);
   const [manuscriptText, setManuscriptText] = useState("");
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const inkTimerRef = useRef<number | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     fetchChecks()
@@ -83,7 +85,7 @@ export function App() {
         const vis: Record<string, boolean> = {};
         const prm: Record<string, Record<string, number>> = {};
         for (const c of list) {
-          en[c.id] = c.implemented;
+          en[c.id] = c.id !== "manuscript_diff"; // 原稿照合は原稿入力時に ON、線幅・濁点は初期 ON
           vis[c.category] = true;
           prm[c.id] = {};
           for (const p of c.params) {
@@ -99,7 +101,6 @@ export function App() {
 
   const currentPage = job?.pages[pageIdx] ?? null;
 
-  // ページ全体をプレビュー枠にフィット表示
   const fitToStage = useCallback(
     (pageOverride?: { width_mm: number; height_mm: number } | null, smooth = true) => {
       const pg = pageOverride ?? currentPage;
@@ -127,7 +128,9 @@ export function App() {
       setFindings(summary.findings ?? []);
       setSelectedFindingId(null);
       setUploadError(null);
+      setStatusNote(null);
       setInkSample(null);
+      setHiResTile(null);
       const plates: Record<string, boolean> = {};
       for (const ink of summary.inks) {
         plates[ink.name] = true;
@@ -144,6 +147,7 @@ export function App() {
     async (file: File) => {
       setBusy(true);
       setUploadError(null);
+      setStatusNote(null);
       try {
         const res = await uploadFile(file);
         initJob(res);
@@ -165,6 +169,7 @@ export function App() {
   const handleSample = useCallback(async () => {
     setBusy(true);
     setUploadError(null);
+    setStatusNote(null);
     try {
       const res = await loadSampleJob();
       initJob(res);
@@ -177,20 +182,40 @@ export function App() {
 
   const handleRunChecks = useCallback(async () => {
     if (!job) return;
-    setBusy(true);
+    setChecking(true);
+    setUploadError(null);
+    setStatusNote(null);
+    const ac = new AbortController();
+    abortRef.current = ac;
     try {
       const ids = Object.entries(enabledChecks)
         .filter(([, v]) => v)
         .map(([k]) => k);
-      const res = await runChecks(job.job_id, ids, params, manuscriptText);
-      setFindings(res.findings);
-      setSelectedFindingId(null);
+      const res = await runChecks(job.job_id, ids, params, manuscriptText, ac.signal);
+      if (res.cancelled) {
+        setStatusNote("検査をキャンセルしました。");
+      } else {
+        setFindings(res.findings);
+        setSelectedFindingId(null);
+      }
     } catch (e) {
-      setUploadError(e instanceof Error ? e.message : String(e));
+      if (e instanceof DOMException && e.name === "AbortError") {
+        setStatusNote("検査をキャンセルしました。");
+      } else {
+        setUploadError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setBusy(false);
+      abortRef.current = null;
+      setChecking(false);
     }
   }, [job, enabledChecks, params, manuscriptText]);
+
+  const handleCancelChecks = useCallback(async () => {
+    if (!job) return;
+    setStatusNote("キャンセルしています...");
+    abortRef.current?.abort();
+    await cancelChecks(job.job_id);
+  }, [job]);
 
   const activePlateList = useMemo(() => {
     if (!job) return null;
@@ -203,12 +228,12 @@ export function App() {
   const renderUrl = useMemo(() => {
     if (!job) return null;
     return buildRenderUrl(job.job_id, pageIdx, {
-      overprint,
+      overprint: true,
       plates: activePlateList,
       grayscale: singleGrayscale,
       dpi: 150,
     });
-  }, [job, pageIdx, overprint, activePlateList, singleGrayscale]);
+  }, [job, pageIdx, activePlateList, singleGrayscale]);
 
   const colorByCategory = useMemo(() => {
     const map: Record<string, string> = {};
@@ -237,9 +262,8 @@ export function App() {
       const [x0, y0, x1, y1] = f.bbox;
       const cx = (x0 + x1) * 0.5;
       const cy = (y0 + y1) * 0.5;
-      // 小さな文字・記号でも周辺文脈がほどよく見えるよう余白を含めたサイズで倍率算出
-      const boxW = Math.max(x1 - x0, 6.0) * 2.8;
-      const boxH = Math.max(y1 - y0, 6.0) * 2.8;
+      const boxW = Math.max(x1 - x0, 5.0) * 3.0;
+      const boxH = Math.max(y1 - y0, 5.0) * 3.0;
 
       const targetScale = clamp(
         Math.min(sw / (boxW * BASE_PX_PER_MM), sh / (boxH * BASE_PX_PER_MM)),
@@ -255,7 +279,6 @@ export function App() {
     [job, pageIdx]
   );
 
-  // 前へ / 次へ ナビゲーション
   const stepFinding = useCallback(
     (delta: number) => {
       if (findings.length === 0) return;
@@ -267,7 +290,24 @@ export function App() {
     [findings, selectedFindingId, focusFinding]
   );
 
-  // ツールバーの +/- ボタン（画面中央を基準に拡大・縮小）
+  const zoomToScale = useCallback((targetScale: number) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const cx = stage.clientWidth / 2;
+    const cy = stage.clientHeight / 2;
+    setAnimateView(true);
+    setView((prev) => {
+      const nextScale = clamp(targetScale, MIN_SCALE, MAX_SCALE);
+      const docX = (cx - prev.panX) / prev.scale;
+      const docY = (cy - prev.panY) / prev.scale;
+      return {
+        scale: nextScale,
+        panX: cx - docX * nextScale,
+        panY: cy - docY * nextScale,
+      };
+    });
+  }, []);
+
   const zoomByFactor = useCallback((factor: number) => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -286,7 +326,6 @@ export function App() {
     });
   }, []);
 
-  // マウスホイールでカーソル位置を中心にスムーズ拡大・縮小（passive: false でブラウザスクロール抑止）
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -296,7 +335,7 @@ export function App() {
       const rect = el.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
-      const factor = e.deltaY < 0 ? 1.22 : 1 / 1.22;
+      const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
       setAnimateView(false);
       setView((prev) => {
         const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
@@ -313,7 +352,6 @@ export function App() {
     return () => el.removeEventListener("wheel", onWheel);
   }, [job]);
 
-  // ドラッグパン移動（左ボタンドラッグまたは中ボタンドラッグ）
   const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!job) return;
     if (e.button !== 0 && e.button !== 1) return;
@@ -342,7 +380,6 @@ export function App() {
         panX: dragRef.current.origPanX + dx,
         panY: dragRef.current.origPanY + dy,
       }));
-      setLoupePos(null);
       return;
     }
 
@@ -353,20 +390,11 @@ export function App() {
     const xMm = (mx - view.panX) / (BASE_PX_PER_MM * view.scale);
     const yMm = (my - view.panY) / (BASE_PX_PER_MM * view.scale);
     if (xMm < 0 || xMm > currentPage.width_mm || yMm < 0 || yMm > currentPage.height_mm) {
-      setLoupePos(null);
       return;
-    }
-    if (loupeOn) {
-      setLoupePos({
-        xPct: (xMm / currentPage.width_mm) * 100,
-        yPct: (yMm / currentPage.height_mm) * 100,
-        clientX: e.clientX,
-        clientY: e.clientY,
-      });
     }
     if (inkTimerRef.current) window.clearTimeout(inkTimerRef.current);
     inkTimerRef.current = window.setTimeout(() => {
-      fetchInkAt(job.job_id, pageIdx, xMm, yMm, overprint)
+      fetchInkAt(job.job_id, pageIdx, xMm, yMm, true)
         .then(setInkSample)
         .catch(() => {});
     }, 60);
@@ -383,14 +411,14 @@ export function App() {
     ? job.inks.filter((i) => enabledPlates[i.name] !== false).length
     : 0;
 
-  // 拡大時（全版・ノセ反映表示中）に表示領域だけベクター高解像度クロップを自動重ね合わせ
+  // 1500%+ ぼやけゼロの高解像度ベクタークロップ（最大 6000dpi・HiDPI対応・プリロード差し替え）
   useEffect(() => {
     if (!job || !currentPage || !stageRef.current) {
       setHiResTile(null);
       return;
     }
-    // 版別絞り込み中や単版グレースケール時は Ghostscript 版別画像を優先
-    if (activePlateList !== null || singleGrayscale || !overprint) {
+    // 版別絞り込み中や単版グレースケール時は Ghostscript 版別画像を表示
+    if (activePlateList !== null || singleGrayscale) {
       setHiResTile(null);
       return;
     }
@@ -398,7 +426,6 @@ export function App() {
     const sh = stageRef.current.clientHeight;
     if (sw <= 0 || sh <= 0) return;
 
-    // 現在の表示領域（mm）を算出
     const visX0 = Math.max(0, -view.panX / (BASE_PX_PER_MM * view.scale));
     const visY0 = Math.max(0, -view.panY / (BASE_PX_PER_MM * view.scale));
     const visX1 = Math.min(currentPage.width_mm, (sw - view.panX) / (BASE_PX_PER_MM * view.scale));
@@ -406,28 +433,39 @@ export function App() {
 
     const visW = visX1 - visX0;
     const visH = visY1 - visY0;
-    // ページの 65% 未満にズームインしているときのみ高精細クロップを要求
-    if (visW <= 0.5 || visH <= 0.5 || (visW > currentPage.width_mm * 0.65 && visH > currentPage.height_mm * 0.65)) {
+    if (visW <= 0.2 || visH <= 0.2 || (visW > currentPage.width_mm * 0.9 && visH > currentPage.height_mm * 0.9)) {
       setHiResTile(null);
       return;
     }
 
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      // 少し余裕を持たせてクロップ
-      const padX = visW * 0.08;
-      const padY = visH * 0.08;
+      const padX = visW * 0.06;
+      const padY = visH * 0.06;
       const x0 = Math.max(0, visX0 - padX);
       const y0 = Math.max(0, visY0 - padY);
       const x1 = Math.min(currentPage.width_mm, visX1 + padX);
       const y1 = Math.min(currentPage.height_mm, visY1 + padY);
-      const url = buildCropUrl(job.job_id, pageIdx, { x0, y0, x1, y1 }, 1600);
-      setHiResTile({ x0, y0, x1, y1, url });
-    }, 120);
+      const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+      const reqMaxPx = clamp(Math.round(Math.max(sw, sh) * dpr * 1.15), 1200, 3200);
+      const url = buildCropUrl(job.job_id, pageIdx, { x0, y0, x1, y1 }, reqMaxPx);
 
-    return () => window.clearTimeout(timer);
-  }, [job, currentPage, pageIdx, view, activePlateList, singleGrayscale, overprint]);
+      // 新しい高精細画像を裏で読み込んでから差し替える（移動中のチラつき・ぼやけ戻りを防止）
+      const pre = new Image();
+      pre.onload = () => {
+        if (!cancelled) {
+          setHiResTile({ x0, y0, x1, y1, url });
+        }
+      };
+      pre.src = url;
+    }, 80);
 
-  // 画面上で一定のピクセル太さになるよう、SVG 座標（mm）へ逆算
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [job, currentPage, pageIdx, view, activePlateList, singleGrayscale]);
+
   const pxToMm = 1 / Math.max(0.01, BASE_PX_PER_MM * view.scale);
 
   return (
@@ -435,8 +473,8 @@ export function App() {
       {/* 左パネル: アップロード & チェック設定 */}
       <aside className="panel panel-left">
         <header className="brand">
-          <h1>製版文字チェッカー</h1>
-          <span className="badge-phase">PC / Web版</span>
+          <h1>製版 線幅・白抜きチェッカー</h1>
+          <span className="badge-phase">シンプル版</span>
         </header>
 
         <div
@@ -469,15 +507,21 @@ export function App() {
                 }}
               />
             </label>
-            <button className="btn btn-primary" onClick={handleSample} disabled={busy}>
-              テストサンプル読込
+            <button className="btn btn-primary" onClick={handleSample} disabled={busy || checking}>
+              サンプル読込
             </button>
           </div>
         </div>
 
         {uploadError && (
           <div className="alert alert-error" role="alert">
-            <strong>読み込みエラー:</strong> {uploadError}
+            <strong>エラー:</strong> {uploadError}
+          </div>
+        )}
+
+        {statusNote && (
+          <div className="alert alert-info" role="status">
+            {statusNote}
           </div>
         )}
 
@@ -494,23 +538,28 @@ export function App() {
         <section className="section">
           <div className="section-head">
             <h2>チェック項目</h2>
-            <button className="btn btn-primary btn-sm" onClick={handleRunChecks} disabled={!job || busy}>
-              検査実行
-            </button>
+            {checking ? (
+              <button className="btn btn-danger btn-sm" onClick={handleCancelChecks}>
+                キャンセル
+              </button>
+            ) : (
+              <button className="btn btn-primary btn-sm" onClick={handleRunChecks} disabled={!job || busy}>
+                検査実行
+              </button>
+            )}
           </div>
+          {checking && <p className="checking-banner">検査中... 時間のかかるデータは「キャンセル」で中断できます。</p>}
           <div className="check-list">
             {checks.map((c) => (
-              <div key={c.id} className={`check-card ${c.implemented ? "" : "check-pending"}`}>
+              <div key={c.id} className="check-card">
                 <label className="check-header">
                   <input
                     type="checkbox"
                     checked={Boolean(enabledChecks[c.id])}
-                    disabled={!c.implemented}
                     onChange={(e) => setEnabledChecks((prev) => ({ ...prev, [c.id]: e.target.checked }))}
                   />
                   <span className="swatch" style={{ background: c.color }} />
                   <span className="check-name">{c.name}</span>
-                  {!c.implemented && <span className="tag-phase">Phase {c.phase}</span>}
                 </label>
                 {c.params.length > 0 && (
                   <div className="param-grid">
@@ -545,7 +594,7 @@ export function App() {
 
         <section className="section">
           <div className="section-head">
-            <h2>元原稿（⑥照合用）</h2>
+            <h2>元原稿（照合用）</h2>
             <label className="btn btn-sm">
               ファイル読込
               <input
@@ -558,6 +607,7 @@ export function App() {
                   try {
                     const res = await parseManuscriptFile(f);
                     setManuscriptText(res.text);
+                    setEnabledChecks((prev) => ({ ...prev, manuscript_diff: true }));
                   } catch (err) {
                     setUploadError(err instanceof Error ? err.message : String(err));
                   }
@@ -569,9 +619,14 @@ export function App() {
           <textarea
             className="manuscript-box"
             rows={5}
-            placeholder="ここに元原稿を貼り付けるか、txt / docx / pdf を読み込んでください（改行・空白は無視して照合します）"
+            placeholder="元原稿を貼り付けるか、txt / docx / pdf を読み込んでください（改行・空白は無視して照合します）"
             value={manuscriptText}
-            onChange={(e) => setManuscriptText(e.target.value)}
+            onChange={(e) => {
+              setManuscriptText(e.target.value);
+              if (e.target.value.trim()) {
+                setEnabledChecks((prev) => ({ ...prev, manuscript_diff: true }));
+              }
+            }}
           />
         </section>
       </aside>
@@ -590,17 +645,9 @@ export function App() {
             <button className="btn btn-sm" onClick={() => fitToStage()} disabled={!job} title="全体表示">
               全体表示
             </button>
-          </div>
-
-          <div className="tool-group">
-            <label className="toggle-pill">
-              <input type="checkbox" checked={overprint} onChange={(e) => setOverprint(e.target.checked)} />
-              <span>ノセ反映（オーバープリント）</span>
-            </label>
-            <label className="toggle-pill">
-              <input type="checkbox" checked={loupeOn} onChange={(e) => setLoupeOn(e.target.checked)} />
-              <span>ルーペ (4x)</span>
-            </label>
+            <button className="btn btn-sm" onClick={() => zoomToScale(15.0)} disabled={!job} title="1500%拡大">
+              1500%
+            </button>
           </div>
 
           {job && (
@@ -650,14 +697,11 @@ export function App() {
           onMouseDown={handleStageMouseDown}
           onMouseMove={handleStageMouseMove}
           onMouseUp={endPan}
-          onMouseLeave={() => {
-            endPan();
-            setLoupePos(null);
-          }}
+          onMouseLeave={endPan}
         >
           {!job || !renderUrl || !currentPage ? (
             <div className="empty-stage">
-              <p>左パネルから製版データ（PDF / .ai）をドロップするか、「テストサンプル読込」を押してください。</p>
+              <p>左パネルから製版データ（PDF / .ai）をドロップするか、「サンプル読込」を押してください。</p>
             </div>
           ) : (
             <div
@@ -690,13 +734,11 @@ export function App() {
               >
                 {visibleFindings.map((f, idx) => {
                   const [x0, y0, x1, y1] = f.bbox;
-                  const isKnockout = f.check_id === "overprint_map" && f.extra?.state === "knockout";
-                  const color = isKnockout ? "#00acc1" : (colorByCategory[f.category] ?? "#e53935");
+                  const color = colorByCategory[f.category] ?? "#fb8c00";
                   const selected = f.id === selectedFindingId;
                   const sw = (selected ? 3.5 : 2.0) * pxToMm;
                   const badgeR = (selected ? 11 : 8.5) * pxToMm;
                   const fontSz = (selected ? 10 : 8) * pxToMm;
-                  const dash = isKnockout ? `${5 * pxToMm} ${3 * pxToMm}` : undefined;
                   const pad = 2 * pxToMm;
                   return (
                     <g
@@ -711,8 +753,8 @@ export function App() {
                         <rect
                           x={x0 - pad * 2}
                           y={y0 - pad * 2}
-                          width={Math.max(0.5, x1 - x0) + pad * 4}
-                          height={Math.max(0.5, y1 - y0) + pad * 4}
+                          width={Math.max(0.3, x1 - x0) + pad * 4}
+                          height={Math.max(0.3, y1 - y0) + pad * 4}
                           fill="none"
                           stroke="#ffffff"
                           strokeWidth={sw * 1.4}
@@ -721,13 +763,12 @@ export function App() {
                       <rect
                         x={x0 - pad}
                         y={y0 - pad}
-                        width={Math.max(0.5, x1 - x0) + pad * 2}
-                        height={Math.max(0.5, y1 - y0) + pad * 2}
+                        width={Math.max(0.3, x1 - x0) + pad * 2}
+                        height={Math.max(0.3, y1 - y0) + pad * 2}
                         fill={color}
-                        fillOpacity={selected ? 0.28 : 0.12}
+                        fillOpacity={selected ? 0.22 : 0.08}
                         stroke={color}
                         strokeWidth={sw}
-                        strokeDasharray={dash}
                       />
                       <circle cx={x0 - pad} cy={y0 - pad} r={badgeR} fill={color} stroke="#fff" strokeWidth={1.2 * pxToMm} />
                       <text
@@ -759,21 +800,6 @@ export function App() {
               </svg>
             </div>
           )}
-
-          {loupeOn && loupePos && renderUrl && (
-            <div
-              className="loupe"
-              style={{
-                left: `${loupePos.clientX + 20}px`,
-                top: `${loupePos.clientY + 20}px`,
-                backgroundImage: `url("${renderUrl}")`,
-                backgroundPosition: `${loupePos.xPct}% ${loupePos.yPct}%`,
-              }}
-            >
-              <div className="loupe-cross-h" />
-              <div className="loupe-cross-v" />
-            </div>
-          )}
         </div>
 
         {/* 下部ステータスバー（操作ヒント・座標・各版インキ値表示） */}
@@ -793,7 +819,7 @@ export function App() {
             </>
           ) : (
             <span className="muted">
-              ホイール: カーソル中心ズーム ／ ドラッグ: 画面移動 ／ 右一覧クリック: 該当箇所へ自動ズーム
+              ホイール: カーソル中心ズーム（1500%+ 高精細描画） ／ ドラッグ: 画面移動 ／ 右一覧クリック: 該当箇所へ自動ズーム
             </span>
           )}
         </footer>
@@ -826,7 +852,7 @@ export function App() {
         )}
 
         <section className="section">
-          <h2>オーバーレイ表示</h2>
+          <h2>枠の表示切替</h2>
           <div className="overlay-toggles">
             {checks.map((c) => (
               <label key={c.category} className="overlay-chip">
@@ -836,7 +862,7 @@ export function App() {
                   onChange={(e) => setVisibleOverlays((p) => ({ ...p, [c.category]: e.target.checked }))}
                 />
                 <span className="swatch" style={{ background: c.color }} />
-                <span>{c.name.replace(/^.\s/, "")}</span>
+                <span>{c.name}</span>
               </label>
             ))}
           </div>
@@ -879,7 +905,7 @@ export function App() {
                   onClick={() => focusFinding(f)}
                 >
                   <div className="finding-top">
-                    <span className="num-badge" style={{ background: colorByCategory[f.category] ?? "#e53935" }}>
+                    <span className="num-badge" style={{ background: colorByCategory[f.category] ?? "#fb8c00" }}>
                       {idx + 1}
                     </span>
                     <span className={`sev sev-${f.severity}`}>{SEVERITY_LABEL[f.severity]}</span>

@@ -8,6 +8,7 @@ import os
 import secrets
 import shutil
 import tempfile
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,7 +21,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from ..checks import build_default_registry
+from ..checks import CheckCancelled, build_default_registry
 from ..ingest import IngestError, load
 from ..ingest.manuscript import parse_manuscript_bytes
 from ..model import DocumentModel, Finding
@@ -38,6 +39,7 @@ class JobState:
     # (page_index, dpi, overprint) -> SeparationSet
     separations: dict[tuple[int, int, bool], SeparationSet] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
 class RunChecksRequest(BaseModel):
@@ -196,21 +198,40 @@ def create_app(
             "findings": [f.model_dump() for f in job.findings],
         }
 
+    @app.post("/api/jobs/{job_id}/cancel")
+    async def cancel_checks(job_id: str) -> dict[str, Any]:
+        """実行中の検査を即座にキャンセルする。"""
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        job.cancel_event.set()
+        return {"job_id": job.id, "cancelling": True}
+
     @app.post("/api/jobs/{job_id}/run")
     def run_checks(job_id: str, req: RunChecksRequest) -> dict[str, Any]:
         job = jobs.get(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
-        job.findings = registry.run_selected(
-            job.doc,
-            enabled_ids=req.enabled_checks,
-            params_by_check=req.params,
-            manuscript_text=req.manuscript_text,
-        )
-        return {
-            "job_id": job.id,
-            "findings": [f.model_dump() for f in job.findings],
-        }
+        job.cancel_event.clear()
+        try:
+            job.findings = registry.run_selected(
+                job.doc,
+                enabled_ids=req.enabled_checks,
+                params_by_check=req.params,
+                manuscript_text=req.manuscript_text,
+                cancel_event=job.cancel_event,
+            )
+            return {
+                "job_id": job.id,
+                "cancelled": False,
+                "findings": [f.model_dump() for f in job.findings],
+            }
+        except CheckCancelled:
+            return {
+                "job_id": job.id,
+                "cancelled": True,
+                "findings": [],
+            }
 
     @app.get("/api/jobs/{job_id}/pages/{page_idx}/render")
     def render_page(
@@ -239,9 +260,9 @@ def create_app(
         y0: float = Query(...),
         x1: float = Query(...),
         y1: float = Query(...),
-        max_px: int = Query(1400, ge=256, le=2400),
+        max_px: int = Query(1800, ge=256, le=3200),
     ) -> Response:
-        """拡大表示中の領域だけをベクターから直接高解像度（最大 2400dpi）レンダリングして返す。"""
+        """拡大表示中の領域だけをベクターから直接高解像度（最大 6000dpi）レンダリングして返す。"""
         job = jobs.get(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
@@ -250,12 +271,12 @@ def create_app(
         pg = job.doc.pages[page_idx]
         cx0 = max(0.0, min(pg.width_mm, x0))
         cy0 = max(0.0, min(pg.height_mm, y0))
-        cx1 = max(cx0 + 0.5, min(pg.width_mm, x1))
-        cy1 = max(cy0 + 0.5, min(pg.height_mm, y1))
+        cx1 = max(cx0 + 0.2, min(pg.width_mm, x1))
+        cy1 = max(cy0 + 0.2, min(pg.height_mm, y1))
 
         mm_to_pt = 72.0 / 25.4
-        long_mm = max(cx1 - cx0, cy1 - cy0, 0.5)
-        dpi = max(150, min(2400, int((max_px * 25.4) / long_mm)))
+        long_mm = max(cx1 - cx0, cy1 - cy0, 0.2)
+        dpi = max(150, min(6000, int((max_px * 25.4) / long_mm)))
         clip = pymupdf.Rect(cx0 * mm_to_pt, cy0 * mm_to_pt, cx1 * mm_to_pt, cy1 * mm_to_pt)
 
         with pymupdf.open(job.pdf_path) as src:

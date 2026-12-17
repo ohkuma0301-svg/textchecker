@@ -19,11 +19,8 @@ from ..testdata.fonts import find_font
 MM_TO_PT = 72.0 / 25.4
 
 CATEGORY_RGB: dict[str, tuple[float, float, float]] = {
-    "glyph_height": (0.90, 0.22, 0.21),
-    "symbol_class": (0.46, 0.46, 0.46),
     "stroke_gap": (0.98, 0.55, 0.00),
-    "overprint_map": (0.56, 0.14, 0.67),
-    "typo_context": (0.12, 0.53, 0.90),
+    "dakuten_punct": (0.91, 0.12, 0.39),
     "manuscript_diff": (0.26, 0.63, 0.28),
 }
 

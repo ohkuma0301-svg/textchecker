@@ -103,31 +103,18 @@ def main() -> None:
     # 小さなランチャー管理ウィンドウ（終了するとローカルサーバーも確実に停止）
     try:
         import tkinter as tk
-        from tkinter import messagebox
 
         root = tk.Tk()
         root.title("製版文字チェッカー（稼働中）")
-        root.geometry("380x210")
+        root.geometry("360x155")
         root.resizable(False, False)
 
-        tk.Label(root, text="製版データ 文字・組版チェッカー", font=("Meiryo UI", 11, "bold")).pack(pady=(12, 4))
+        tk.Label(root, text="製版データ 線幅・白抜きチェッカー", font=("Meiryo UI", 11, "bold")).pack(pady=(14, 4))
         tk.Label(root, text=f"ローカル稼働中: {url}", fg="#1565c0").pack(pady=2)
-        tk.Label(root, text="※このウィンドウを閉じるとアプリが終了します。", fg="#555").pack(pady=(2, 8))
-
-        key_frame = tk.Frame(root)
-        key_frame.pack(fill="x", padx=16, pady=4)
-        tk.Label(key_frame, text="Gemini APIキー（任意）:").pack(side="left")
-        key_var = tk.StringVar(value=os.environ.get("GEMINI_API_KEY", ""))
-        tk.Entry(key_frame, textvariable=key_var, show="*", width=22).pack(side="left", padx=4)
-
-        def save_key() -> None:
-            os.environ["GEMINI_API_KEY"] = key_var.get().strip()
-            messagebox.showinfo("設定完了", "Gemini API キーを反映しました（⑤誤字脱字判定で使用されます）。")
-
-        tk.Button(key_frame, text="反映", command=save_key).pack(side="left")
+        tk.Label(root, text="※このウィンドウを閉じるとアプリが終了します。", fg="#555").pack(pady=(2, 10))
 
         btn_frame = tk.Frame(root)
-        btn_frame.pack(pady=14)
+        btn_frame.pack(pady=8)
         tk.Button(btn_frame, text="画面を開く", width=14, command=lambda: _open_app_window(url)).pack(side="left", padx=6)
 
         def on_close() -> None:

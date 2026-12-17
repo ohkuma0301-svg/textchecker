@@ -1,45 +1,20 @@
 """チェックプラグインの登録レジストリ。
 
-Phase 0 では6つのチェック定義（メタデータ・閾値パラメータ・色分け）を登録し、
-Phase 1〜7 で順次実装を差し替える。
+登録チェック:
+1. stroke_gap: 線幅・白抜き部分の計測判定（mm）
+2. dakuten_punct: 半濁点・句読点・濁点の異常検出
+3. manuscript_diff: 元原稿とのテキスト照合
 """
 
 from __future__ import annotations
 
+import threading
+
 from ..model import DocumentModel, Finding
-from .base import CheckContext, CheckPlugin, ParamSpec
-from .glyph_height import GlyphHeightCheck
+from .base import CheckContext, CheckPlugin
+from .dakuten_punct import DakutenPunctCheck
 from .manuscript_diff import ManuscriptDiffCheck
-from .overprint_map import OverprintMapCheck
 from .stroke_gap import StrokeGapCheck
-from .symbol_class import SymbolClassCheck
-from .typo_context import TypoContextCheck
-
-
-class _PlaceholderCheck(CheckPlugin):
-    implemented = False
-
-    def __init__(
-        self,
-        *,
-        check_id: str,
-        name: str,
-        category: str,
-        color: str,
-        description: str,
-        phase: int,
-        param_specs: tuple[ParamSpec, ...] = (),
-    ) -> None:
-        self.id = check_id
-        self.name = name
-        self.category = category
-        self.color = color
-        self.description = description
-        self.phase = phase
-        self.param_specs = param_specs
-
-    def run(self, doc: DocumentModel, ctx: CheckContext) -> list[Finding]:
-        return []
 
 
 class CheckRegistry:
@@ -61,6 +36,7 @@ class CheckRegistry:
         enabled_ids: list[str],
         params_by_check: dict[str, dict],
         manuscript_text: str = "",
+        cancel_event: threading.Event | None = None,
     ) -> list[Finding]:
         shared: dict = {}
         findings: list[Finding] = []
@@ -73,7 +49,9 @@ class CheckRegistry:
                 params=params_by_check.get(cid, {}),
                 manuscript_text=manuscript_text,
                 shared=shared,
+                cancel_event=cancel_event,
             )
+            ctx.check_cancelled()
             for f in plugin.run(doc, ctx):
                 f.id = f"{cid}-{seq}"
                 seq += 1
@@ -83,10 +61,7 @@ class CheckRegistry:
 
 def build_default_registry() -> CheckRegistry:
     reg = CheckRegistry()
-    reg.register(GlyphHeightCheck())
-    reg.register(SymbolClassCheck())
     reg.register(StrokeGapCheck())
-    reg.register(OverprintMapCheck())
-    reg.register(TypoContextCheck())
+    reg.register(DakutenPunctCheck())
     reg.register(ManuscriptDiffCheck())
     return reg

@@ -8,9 +8,14 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import threading
 from typing import Any
 
 from ..model import DocumentModel, Finding
+
+
+class CheckCancelled(Exception):
+    """ユーザー操作により検査がキャンセルされたときに送出する例外。"""
 
 
 @dataclass(frozen=True)
@@ -26,11 +31,16 @@ class ParamSpec:
 
 @dataclass
 class CheckContext:
-    """チェック実行時の共有コンテキスト（パラメータ・原稿テキスト・将来OCR結果等）。"""
+    """チェック実行時の共有コンテキスト（パラメータ・原稿テキスト・キャンセル通知等）。"""
 
     params: dict[str, Any] = field(default_factory=dict)
     manuscript_text: str = ""
     shared: dict[str, Any] = field(default_factory=dict)
+    cancel_event: threading.Event | None = None
+
+    def check_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise CheckCancelled()
 
 
 class CheckPlugin(ABC):

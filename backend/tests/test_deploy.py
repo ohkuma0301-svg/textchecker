@@ -42,4 +42,4 @@ def test_basic_auth_protects_ui_and_api_except_health(tmp_path: Path):
 
     r_api = client.get("/api/checks", headers={"Authorization": f"Basic {good}"})
     assert r_api.status_code == 200
-    assert len(r_api.json()) == 6
+    assert len(r_api.json()) == 3

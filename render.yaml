@@ -10,5 +10,3 @@ services:
         value: demo
       - key: BASIC_AUTH_PASS
         generateValue: true
-      - key: GEMINI_API_KEY
-        sync: false

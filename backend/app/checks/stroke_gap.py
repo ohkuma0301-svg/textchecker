@@ -245,17 +245,17 @@ def measure_glyph_stroke_and_gap(
 
 class StrokeGapCheck(CheckPlugin):
     id = "stroke_gap"
-    name = "③ 文字内の最小線幅・白場（隙間）"
+    name = "線幅・白抜き部分の計測判定"
     category = "stroke_gap"
     color = "#fb8c00"
-    description = "2400dpi 相当の距離変換で文字内の最細線幅・最狭白場を計測"
+    description = "文字内の最小線幅と白抜き部分（潰れては困る穴・平行画の隙間）を mm 単位で計測・判定"
     implemented = True
     phase = 3
     param_specs = (
         ParamSpec("stroke_ng_mm", "線幅 NG（未満）", "mm", default=0.08, min_value=0.01, max_value=2.0, step=0.01),
         ParamSpec("stroke_warn_mm", "線幅 要注意（未満）", "mm", default=0.12, min_value=0.01, max_value=2.0, step=0.01),
-        ParamSpec("gap_ng_mm", "白場 NG（未満）", "mm", default=0.10, min_value=0.01, max_value=2.0, step=0.01),
-        ParamSpec("gap_warn_mm", "白場 要注意（未満）", "mm", default=0.15, min_value=0.01, max_value=2.0, step=0.01),
+        ParamSpec("gap_ng_mm", "白抜き部分 NG（未満）", "mm", default=0.10, min_value=0.01, max_value=2.0, step=0.01),
+        ParamSpec("gap_warn_mm", "白抜き部分 要注意（未満）", "mm", default=0.15, min_value=0.01, max_value=2.0, step=0.01),
     )
 
     def run(self, doc: DocumentModel, ctx: CheckContext) -> list[Finding]:
@@ -264,6 +264,7 @@ class StrokeGapCheck(CheckPlugin):
         gap_ng = float(ctx.params.get("gap_ng_mm", 0.10))
         gap_warn = max(gap_ng, float(ctx.params.get("gap_warn_mm", 0.15)))
 
+        ctx.check_cancelled()
         lines: list[TextLine] = ctx.shared.get("text_lines")
         if lines is None:
             lines = extract_text_lines(doc)
@@ -274,8 +275,10 @@ class StrokeGapCheck(CheckPlugin):
 
         findings: list[Finding] = []
         for line in lines:
+            ctx.check_cancelled()
             omap = obj_maps[line.page]
             for g in line.glyphs:
+                ctx.check_cancelled()
                 objs = [omap[oid] for oid in g.object_ids if oid in omap]
                 if not objs:
                     continue
@@ -320,7 +323,7 @@ class StrokeGapCheck(CheckPlugin):
                             )
                         )
 
-                # 白場（隙間）判定
+                # 白抜き部分（隙間）判定
                 if m.min_gap_mm is not None:
                     if m.min_gap_mm < gap_ng:
                         findings.append(
@@ -330,8 +333,8 @@ class StrokeGapCheck(CheckPlugin):
                                 severity="NG",
                                 page=g.page,
                                 bbox=g.bbox,
-                                title=f"文字内白場不足（{m.min_gap_mm:.3f}mm < {gap_ng:.2f}mm）",
-                                reason=f"文字内の画と画の隙間（白場）が NG 閾値 {gap_ng:.2f}mm を下回っています（潰れの恐れ）。",
+                                title=f"白抜き部分不足（{m.min_gap_mm:.3f}mm < {gap_ng:.2f}mm）",
+                                reason=f"文字内の白抜き部分（穴・平行画の隙間）が NG 閾値 {gap_ng:.2f}mm を下回っています（潰れの恐れ）。",
                                 measured=round(m.min_gap_mm, 3),
                                 threshold=gap_ng,
                                 unit="mm",
@@ -348,8 +351,8 @@ class StrokeGapCheck(CheckPlugin):
                                 severity="WARN",
                                 page=g.page,
                                 bbox=g.bbox,
-                                title=f"文字内白場要注意（{m.min_gap_mm:.3f}mm < {gap_warn:.2f}mm）",
-                                reason=f"文字内の画と画の隙間（白場）が要注意閾値 {gap_warn:.2f}mm を下回っています。",
+                                title=f"白抜き部分要注意（{m.min_gap_mm:.3f}mm < {gap_warn:.2f}mm）",
+                                reason=f"文字内の白抜き部分（穴・平行画の隙間）が要注意閾値 {gap_warn:.2f}mm を下回っています。",
                                 measured=round(m.min_gap_mm, 3),
                                 threshold=gap_warn,
                                 unit="mm",

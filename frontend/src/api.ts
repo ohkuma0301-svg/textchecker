@@ -54,12 +54,14 @@ export async function runChecks(
   jobId: string,
   enabledChecks: string[],
   params: Record<string, Record<string, number>>,
-  manuscriptText = ""
-): Promise<{ job_id: string; findings: Finding[] }> {
+  manuscriptText = "",
+  signal?: AbortSignal
+): Promise<{ job_id: string; cancelled?: boolean; findings: Finding[] }> {
   return handleJson(
     await fetch(`/api/jobs/${jobId}/run`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal,
       body: JSON.stringify({
         enabled_checks: enabledChecks,
         params,
@@ -67,6 +69,10 @@ export async function runChecks(
       }),
     })
   );
+}
+
+export async function cancelChecks(jobId: string): Promise<void> {
+  await fetch(`/api/jobs/${jobId}/cancel`, { method: "POST" }).catch(() => {});
 }
 
 export function buildRenderUrl(

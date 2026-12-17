@@ -24,16 +24,16 @@ def test_report_pdf_export_api(tmp_path: Path):
     assert r_sample.status_code == 200
     job_id = r_sample.json()["job_id"]
 
-    # ①字高 + ②記号 + ④ノセ を実行
+    # 線幅・白抜き部分 + 半濁点・句読点チェック を実行
     r_run = client.post(
         f"/api/jobs/{job_id}/run",
         json={
-            "enabled_checks": ["glyph_height", "symbol_class", "overprint_map"],
-            "params": {"glyph_height": {"ng_mm": 1.5, "warn_mm": 1.8}},
+            "enabled_checks": ["stroke_gap", "dakuten_punct"],
+            "params": {"stroke_gap": {"stroke_ng_mm": 0.08, "gap_ng_mm": 0.10}},
         },
     )
     assert r_run.status_code == 200
-    assert len(r_run.json()["findings"]) >= 5
+    assert len(r_run.json()["findings"]) >= 1
 
     # レポート PDF をダウンロード
     r_pdf = client.get(f"/api/jobs/{job_id}/report.pdf")
@@ -42,9 +42,7 @@ def test_report_pdf_export_api(tmp_path: Path):
     assert r_pdf.content.startswith(b"%PDF-")
 
     with pymupdf.open(stream=r_pdf.content, filetype="pdf") as pdf_doc:
-        # サマリーページ + プレビュー1ページ = 最低2ページ
         assert len(pdf_doc) >= 2
         summary_text = pdf_doc[0].get_text("text")
         assert "製版データ 検査レポート" in summary_text
         assert "sample_package.pdf" in summary_text
-        assert "字高不足" in summary_text
