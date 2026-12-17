@@ -91,7 +91,25 @@ class TypoContextCheck(CheckPlugin):
 
         # テキストのみを抽出してプロバイダへ渡す（画像は一切送信しない）
         text_only_blocks = [b.raw_text for b in blocks]
-        issues = provider.proofread_blocks(text_only_blocks)
+        try:
+            issues = provider.proofread_blocks(text_only_blocks)
+        except Exception as e:  # noqa: BLE001 - 外部API失敗時に他のチェック結果まで落とさない
+            page0_w = doc.pages[0].width_mm if doc.pages else 100.0
+            return [
+                Finding(
+                    check_id=self.id,
+                    category=self.category,
+                    severity="WARN",
+                    page=0,
+                    bbox=(2.0, 2.0, min(page0_w - 2.0, 50.0), 10.0),
+                    title="⑤ 誤字脱字 AI 呼び出しエラー",
+                    reason=f"Gemini API の呼び出しに失敗しました（APIキーの種類・権限・モデル名を確認してください）: {type(e).__name__}",
+                    measured=None,
+                    threshold=None,
+                    unit=None,
+                    extra={"error": True, "provider": provider.name},
+                )
+            ]
 
         findings: list[Finding] = []
         for iss in issues:

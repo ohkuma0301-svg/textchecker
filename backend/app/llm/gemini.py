@@ -82,10 +82,18 @@ class GeminiProofreadProvider(ProofreadProvider):
             return []
 
         payload_blocks = [{"index": i, "text": txt} for i, txt in enumerate(blocks)]
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self._model}:generateContent?key={self._api_key}"
-        )
+        # AQ. で始まるキーは Vertex AI Express Mode、AIza で始まるキーは Google AI Studio へ自動切替
+        if self._api_key.startswith("AQ."):
+            url = (
+                f"https://aiplatform.googleapis.com/v1/publishers/google/models/"
+                f"{self._model}:generateContent"
+            )
+        else:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{self._model}:generateContent"
+            )
+        headers = {"x-goog-api-key": self._api_key}
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": _SYSTEM_PROMPT}]},
             "contents": [
@@ -100,7 +108,7 @@ class GeminiProofreadProvider(ProofreadProvider):
             },
         }
         with httpx.Client(timeout=self._timeout) as client:
-            resp = client.post(url, json=body)
+            resp = client.post(url, headers=headers, json=body)
             resp.raise_for_status()
             res_json = resp.json()
 
