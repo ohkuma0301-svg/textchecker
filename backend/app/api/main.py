@@ -40,6 +40,7 @@ class JobState:
     separations: dict[tuple[int, int, bool], SeparationSet] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    sep_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class RunChecksRequest(BaseModel):
@@ -108,20 +109,21 @@ def create_app(
         pg = job.doc.pages[page_idx]
         eff_dpi = _effective_dpi(pg.width_mm, pg.height_mm, dpi)
         key = (page_idx, eff_dpi, overprint)
-        if key not in job.separations:
-            spots = [i.name for i in job.doc.inks.values() if i.kind == "spot"]
-            try:
-                job.separations[key] = render_separations(
-                    job.pdf_path,
-                    job.work_dir / "seps",
-                    page_index=page_idx,
-                    dpi=eff_dpi,
-                    overprint=overprint,
-                    known_spots=spots,
-                )
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=f"版別レンダリングに失敗しました: {e}") from e
-        return job.separations[key]
+        with job.sep_lock:
+            if key not in job.separations:
+                spots = [i.name for i in job.doc.inks.values() if i.kind == "spot"]
+                try:
+                    job.separations[key] = render_separations(
+                        job.pdf_path,
+                        job.work_dir / "seps",
+                        page_index=page_idx,
+                        dpi=eff_dpi,
+                        overprint=overprint,
+                        known_spots=spots,
+                    )
+                except Exception as e:
+                    raise HTTPException(status_code=500, detail=f"版別レンダリングに失敗しました: {e}") from e
+            return job.separations[key]
 
     def _create_job_from_file(file_path: Path, original_name: str, work_dir: Path) -> JobState:
         try:
@@ -245,6 +247,17 @@ def create_app(
         job = jobs.get(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        if page_idx < 0 or page_idx >= len(job.doc.pages):
+            raise HTTPException(status_code=404, detail="ページが存在しません。")
+
+        # 通常の全版表示は PyMuPDF で高速・安全にレンダリング（Ghostscript 競合や遅延を回避）
+        if plates is None and not grayscale and overprint:
+            pg = job.doc.pages[page_idx]
+            eff_dpi = _effective_dpi(pg.width_mm, pg.height_mm, dpi)
+            with pymupdf.open(job.pdf_path) as src:
+                pix = src[page_idx].get_pixmap(dpi=eff_dpi, alpha=False)
+                return Response(content=pix.tobytes("png"), media_type="image/png")
+
         sep = _ensure_sep(job, page_idx, dpi, overprint)
         enabled = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
         img = compose_plates(sep, job.doc.inks, enabled_plates=enabled, single_grayscale=grayscale)
@@ -297,7 +310,8 @@ def create_app(
         if not job:
             raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
         sep = _ensure_sep(job, page_idx, dpi, overprint)
-        inks = sample_ink_values(sep, job.doc, x_mm, y_mm)
+        with job.sep_lock:
+            inks = sample_ink_values(sep, job.doc, x_mm, y_mm)
         return {"x_mm": round(x_mm, 2), "y_mm": round(y_mm, 2), "overprint": overprint, "inks": inks}
 
     @app.get("/api/jobs/{job_id}/report.pdf")
