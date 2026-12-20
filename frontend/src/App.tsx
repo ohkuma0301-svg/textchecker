@@ -102,6 +102,21 @@ export function App() {
   const [draftNegBox, setDraftNegBox] = useState<[number, number, number, number] | null>(null);
   const negDragStartRef = useRef<{ xMm: number; yMm: number } | null>(null);
 
+  // 定規ツール（実寸 mm 計測）
+  const [rulerMode, setRulerMode] = useState(false);
+  const [rulerLine, setRulerLine] = useState<{
+    page: number;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
+  const rulerDragRef = useRef<{ active: boolean; x1: number; y1: number }>({
+    active: false,
+    x1: 0,
+    y1: 0,
+  });
+
   // ビューポート変換状態（panX, panY は stage 左上基準 px）
   const [view, setView] = useState({ scale: 1.0, panX: 24, panY: 24 });
   const [animateView, setAnimateView] = useState(false);
@@ -187,6 +202,8 @@ export function App() {
       setNegativeRegions([]);
       setDrawNegMode(false);
       setDraftNegBox(null);
+      setRulerMode(false);
+      setRulerLine(null);
       setUploadError(null);
       setStatusNote(null);
       setTile(null);
@@ -483,6 +500,15 @@ export function App() {
     if (e.button !== 0 && e.button !== 1) return;
     if (splitDraggingRef.current) return;
 
+    if (rulerMode && e.button === 0) {
+      e.preventDefault();
+      const pt = clientToMm(e.clientX, e.clientY);
+      if (!pt) return;
+      rulerDragRef.current = { active: true, x1: pt.xMm, y1: pt.yMm };
+      setRulerLine({ page: pageIdx, x1: pt.xMm, y1: pt.yMm, x2: pt.xMm, y2: pt.yMm });
+      return;
+    }
+
     if (drawNegMode && e.button === 0) {
       e.preventDefault();
       const pt = clientToMm(e.clientX, e.clientY);
@@ -510,6 +536,24 @@ export function App() {
       const rect = stageRef.current.getBoundingClientRect();
       const pct = clamp(((e.clientX - rect.left) / Math.max(rect.width, 1)) * 100, 2, 98);
       setSplitPct(pct);
+      return;
+    }
+
+    if (rulerDragRef.current.active) {
+      const pt = clientToMm(e.clientX, e.clientY);
+      if (!pt) return;
+      const { x1, y1 } = rulerDragRef.current;
+      let x2 = pt.xMm;
+      let y2 = pt.yMm;
+      // Shift キー押下で水平・垂直スナップ
+      if (e.shiftKey) {
+        if (Math.abs(x2 - x1) >= Math.abs(y2 - y1)) {
+          y2 = y1;
+        } else {
+          x2 = x1;
+        }
+      }
+      setRulerLine({ page: pageIdx, x1, y1, x2, y2 });
       return;
     }
 
@@ -543,6 +587,9 @@ export function App() {
   const endInteraction = () => {
     if (splitDraggingRef.current) {
       splitDraggingRef.current = false;
+    }
+    if (rulerDragRef.current.active) {
+      rulerDragRef.current.active = false;
     }
     if (negDragStartRef.current && draftNegBox) {
       const [x0, y0, x1, y1] = draftNegBox;
@@ -702,6 +749,28 @@ export function App() {
   const updateParam = (key: keyof SimParams, value: number) => {
     setSimParams((prev) => ({ ...prev, [key]: Number.isFinite(value) ? value : 0 }));
   };
+
+  // Esc キーで定規モード・計測線を解除
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (rulerMode) setRulerMode(false);
+        if (drawNegMode) setDrawNegMode(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [rulerMode, drawNegMode]);
+
+  const formatMm = (v: number): string => (v < 1.0 ? v.toFixed(3) : v.toFixed(2));
+
+  const rulerStats = useMemo(() => {
+    if (!rulerLine || rulerLine.page !== pageIdx) return null;
+    const dx = Math.abs(rulerLine.x2 - rulerLine.x1);
+    const dy = Math.abs(rulerLine.y2 - rulerLine.y1);
+    const dist = Math.hypot(dx, dy);
+    return { dist, dx, dy };
+  }, [rulerLine, pageIdx]);
 
   return (
     <div className="app-shell">
@@ -942,7 +1011,13 @@ export function App() {
             <button
               className={`btn btn-sm ${drawNegMode ? "btn-primary" : ""}`}
               disabled={!job}
-              onClick={() => setDrawNegMode((v) => !v)}
+              onClick={() => {
+                setDrawNegMode((v) => {
+                  const next = !v;
+                  if (next) setRulerMode(false);
+                  return next;
+                });
+              }}
             >
               {drawNegMode ? t.negEndMode : t.negAddBox}
             </button>
@@ -1007,6 +1082,28 @@ export function App() {
             <button className="btn btn-sm" onClick={() => fitToStage(null, true)} disabled={!job}>
               {t.fitView}
             </button>
+            <button
+              className={`btn btn-sm ${rulerMode ? "btn-ruler-active" : ""}`}
+              disabled={!job}
+              title={t.rulerHint}
+              onClick={() => {
+                setRulerMode((v) => {
+                  const next = !v;
+                  if (next) setDrawNegMode(false);
+                  return next;
+                });
+              }}
+            >
+              📏 {t.rulerBtn}
+            </button>
+            {rulerStats && (
+              <button
+                className="btn btn-sm"
+                onClick={() => setRulerLine(null)}
+              >
+                {t.rulerClear}
+              </button>
+            )}
           </div>
 
           <div className="mode-tabs">
@@ -1080,7 +1177,7 @@ export function App() {
 
         <div
           ref={stageRef}
-          className={`stage ${job && !drawNegMode ? "pannable" : ""} ${isPanning ? "panning" : ""} ${drawNegMode ? "drawing-neg" : ""}`}
+          className={`stage ${job && !drawNegMode && !rulerMode ? "pannable" : ""} ${isPanning ? "panning" : ""} ${drawNegMode || rulerMode ? "drawing-neg" : ""}`}
           onMouseDown={handleStageMouseDown}
           onMouseMove={handleStageMouseMove}
           onMouseUp={endInteraction}
@@ -1205,6 +1302,88 @@ export function App() {
                     />
                   )}
 
+                  {/* 定規ツール（mm 実寸計測ライン＆数値ラベル） */}
+                  {rulerLine && rulerLine.page === pageIdx && rulerStats && (() => {
+                    const { x1, y1, x2, y2 } = rulerLine;
+                    const inv = 1 / (BASE_PX_PER_MM * view.scale); // 1 スクリーン px あたりの mm
+                    const sw = inv * 1.8;
+                    const outlineSw = inv * 3.6;
+                    const tickLen = inv * 7;
+                    const mx = (x1 + x2) * 0.5;
+                    const my = (y1 + y2) * 0.5;
+                    const len = Math.hypot(x2 - x1, y2 - y1);
+                    const nx = len > 1e-6 ? -(y2 - y1) / len : 0;
+                    const ny = len > 1e-6 ? (x2 - x1) / len : 1;
+                    const fontSize = inv * 12;
+                    const padX = inv * 6;
+                    const padY = inv * 3.5;
+                    const labelText = `${formatMm(rulerStats.dist)} mm`;
+                    const boxW = labelText.length * fontSize * 0.62 + padX * 2;
+                    const boxH = fontSize + padY * 2;
+                    const labelY = my - inv * 12;
+                    return (
+                      <g className="ruler-overlay">
+                        {/* 見やすい黒縁＋鮮やかな黄色ライン */}
+                        <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#0f172a" strokeWidth={outlineSw} />
+                        <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#facc15" strokeWidth={sw} />
+                        {/* 始点・終点の端バー */}
+                        <line
+                          x1={x1 - nx * tickLen}
+                          y1={y1 - ny * tickLen}
+                          x2={x1 + nx * tickLen}
+                          y2={y1 + ny * tickLen}
+                          stroke="#0f172a"
+                          strokeWidth={outlineSw}
+                        />
+                        <line
+                          x1={x1 - nx * tickLen}
+                          y1={y1 - ny * tickLen}
+                          x2={x1 + nx * tickLen}
+                          y2={y1 + ny * tickLen}
+                          stroke="#facc15"
+                          strokeWidth={sw}
+                        />
+                        <line
+                          x1={x2 - nx * tickLen}
+                          y1={y2 - ny * tickLen}
+                          x2={x2 + nx * tickLen}
+                          y2={y2 + ny * tickLen}
+                          stroke="#0f172a"
+                          strokeWidth={outlineSw}
+                        />
+                        <line
+                          x1={x2 - nx * tickLen}
+                          y1={y2 - ny * tickLen}
+                          x2={x2 + nx * tickLen}
+                          y2={y2 + ny * tickLen}
+                          stroke="#facc15"
+                          strokeWidth={sw}
+                        />
+                        {/* 実寸ラベル */}
+                        <rect
+                          x={mx - boxW * 0.5}
+                          y={labelY - boxH * 0.5}
+                          width={boxW}
+                          height={boxH}
+                          rx={inv * 3}
+                          fill="rgba(15, 23, 42, 0.9)"
+                          stroke="#facc15"
+                          strokeWidth={inv * 1.2}
+                        />
+                        <text
+                          x={mx}
+                          y={labelY + fontSize * 0.35}
+                          textAnchor="middle"
+                          fontSize={fontSize}
+                          fill="#fef08a"
+                          fontWeight="bold"
+                        >
+                          {labelText}
+                        </text>
+                      </g>
+                    );
+                  })()}
+
                   {visibleFindings.map((f, idx) => {
                     const [x0, y0, x1, y1] = f.bbox;
                     const color = f.severity === "NG" ? "#ef4444" : "#f59e0b";
@@ -1273,7 +1452,22 @@ export function App() {
         </div>
 
         <footer className="statusbar">
-          <div className="status-left">{t.statusHelp}</div>
+          <div className="status-left">
+            {rulerStats ? (
+              <strong className="ruler-status-val">
+                📏{" "}
+                {t.rulerReadout(
+                  formatMm(rulerStats.dist),
+                  formatMm(rulerStats.dx),
+                  formatMm(rulerStats.dy)
+                )}
+              </strong>
+            ) : rulerMode ? (
+              <span className="ruler-status-val">📏 {t.rulerHint}</span>
+            ) : (
+              t.statusHelp
+            )}
+          </div>
           <div className="status-right">
             <span>
               {t.statusParams(

@@ -97,6 +97,10 @@ export interface Messages {
   sevWarn: string;
   sevReview: string;
   sevInfo: string;
+  rulerBtn: string;
+  rulerClear: string;
+  rulerHint: string;
+  rulerReadout: (dist: string, dx: string, dy: string) => string;
 }
 
 const MESSAGES: Record<Lang, Messages> = {
@@ -175,6 +179,10 @@ const MESSAGES: Record<Lang, Messages> = {
     sevWarn: "品質注意",
     sevReview: "要確認",
     sevInfo: "情報",
+    rulerBtn: "定規 (mm)",
+    rulerClear: "クリア",
+    rulerHint: "ドラッグで2点間の実寸を計測（Shift押下で水平・垂直固定）",
+    rulerReadout: (d, dx, dy) => `実寸: ${d} mm（横 ${dx} / 縦 ${dy} mm）`,
   },
   en: {
     appTitle: "Print Result Simulator",
@@ -251,6 +259,10 @@ const MESSAGES: Record<Lang, Messages> = {
     sevWarn: "Quality Warn",
     sevReview: "Review",
     sevInfo: "Info",
+    rulerBtn: "Ruler (mm)",
+    rulerClear: "Clear",
+    rulerHint: "Drag to measure real distance in mm (hold Shift for H/V snap)",
+    rulerReadout: (d, dx, dy) => `Dist: ${d} mm (W ${dx} / H ${dy} mm)`,
   },
   vi: {
     appTitle: "Mô phỏng Kết quả In",
@@ -327,6 +339,10 @@ const MESSAGES: Record<Lang, Messages> = {
     sevWarn: "Cảnh báo CL",
     sevReview: "Cần xem",
     sevInfo: "Thông tin",
+    rulerBtn: "Thước đo (mm)",
+    rulerClear: "Xóa",
+    rulerHint: "Kéo chuột để đo kích thước thực theo mm (giữ Shift để khóa ngang/dọc)",
+    rulerReadout: (d, dx, dy) => `Kích thước: ${d} mm (Ngang ${dx} / Dọc ${dy} mm)`,
   },
 };
 

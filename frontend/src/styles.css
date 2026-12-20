@@ -962,3 +962,20 @@ body {
   background: #1976d2;
   color: #fff;
 }
+
+
+/* === 定規ツール (mm 計測) === */
+.btn-ruler-active {
+  background: #ca8a04;
+  border-color: #facc15;
+  color: #111827;
+  font-weight: 700;
+}
+
+.btn-ruler-active:hover:not(:disabled) {
+  background: #eab308;
+}
+
+.ruler-status-val {
+  color: #fde047;
+}
