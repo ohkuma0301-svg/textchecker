@@ -220,25 +220,25 @@ def render_sim_rgb(
     *,
     ink_rgb: tuple[int, int, int] = (20, 22, 28),
     paper_rgb: tuple[int, int, int] = (255, 255, 255),
+    world_origin_px: tuple[int, int] = (0, 0),
 ) -> np.ndarray:
-    """印刷シミュレーション結果の RGB 画像を生成する（境界カスレ帯は不安定な網点・かすれ調で表現）。"""
+    """印刷シミュレーション結果の RGB 画像を生成する（境界カスレ帯はワールド座標固定のかすれ調で表現）。"""
     h, w = result.after.shape
     out = np.empty((h, w, 3), dtype=np.uint8)
     out[:, :] = paper_rgb
     out[result.after > 0] = ink_rgb
 
-    # 境界カスレ帯（1.0x〜1.25x）を視覚的にかすれ表現（決定論的チェッカー＋微細ディザ）
+    # 境界カスレ帯（1.0x〜1.25x）を視覚的にかすれ表現（ワールド座標固定でズーム・パンしても揺れない）
     if np.any(result.haze):
-        yy, xx = np.indices((h, w))
-        # 2px 周期のかすれパターン（位置決定論的）
+        ox, oy = world_origin_px
+        yy = np.arange(oy, oy + h, dtype=np.int32)[:, None]
+        xx = np.arange(ox, ox + w, dtype=np.int32)[None, :]
         speckle = (((xx // 2) + (yy // 2)) % 2 == 0) & (((xx + yy * 3) % 3) != 0)
         haze_mask = (result.haze > 0) & speckle
         if not result.negative:
-            # ポジ文字: インキがかすれて紙白が透ける
             blend = tuple(int(ink_rgb[c] * 0.45 + paper_rgb[c] * 0.55) for c in range(3))
             out[haze_mask & (result.after > 0)] = blend
         else:
-            # 白抜き文字: 白抜き内へインキがにじみかける
             blend = tuple(int(ink_rgb[c] * 0.35 + paper_rgb[c] * 0.65) for c in range(3))
             out[haze_mask & (result.after == 0)] = blend
 

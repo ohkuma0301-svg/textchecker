@@ -99,6 +99,7 @@ export function App() {
   // 1500%+ 鮮明タイル（非スケール独立レイヤーで描画）
   const [tile, setTile] = useState<TileBox | null>(null);
   const [tileLoading, setTileLoading] = useState(false);
+  const [isOverviewSim, setIsOverviewSim] = useState(false);
 
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -585,6 +586,13 @@ export function App() {
       return;
     }
 
+    // 24mm ワールドタイル数（49タイル以下なら完全固定 2400 dpi 精密シミュレーション）
+    const tx0 = Math.floor(visX0 / 24.0);
+    const ty0 = Math.floor(visY0 / 24.0);
+    const tx1 = Math.floor(Math.max(visX1 - 1e-6, visX0) / 24.0);
+    const ty1 = Math.floor(Math.max(visY1 - 1e-6, visY0) / 24.0);
+    setIsOverviewSim((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 49);
+
     // 「元データ」モードで全体表示に近いときはベース画像だけで十分
     if (
       previewMode === "before" &&
@@ -1021,6 +1029,19 @@ export function App() {
                 差分
               </button>
             </div>
+          )}
+
+          {previewMode !== "before" && job && (
+            <span
+              className="badge-phase"
+              style={
+                isOverviewSim
+                  ? { background: "#3b2810", color: "#fbbf24" }
+                  : { background: "#12312a", color: "#34d399" }
+              }
+            >
+              {isOverviewSim ? "広域概略（拡大で2400dpi精密表示）" : "2400dpi 固定精密表示"}
+            </span>
           )}
 
           {tileLoading && <span className="tile-loading">計算中...</span>}

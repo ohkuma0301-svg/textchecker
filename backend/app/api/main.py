@@ -32,10 +32,9 @@ from ..report import build_report_pdf
 from ..sim import (
     PresetStore,
     SimParams,
+    SimTileCache,
     get_preset_store,
-    render_diff_rgb,
-    render_sim_rgb,
-    simulate_mask,
+    render_viewport_sim,
 )
 from ..testdata import generate_package_sample
 
@@ -52,6 +51,7 @@ class JobState:
     last_sim_params: dict[str, Any] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     sep_lock: threading.Lock = field(default_factory=threading.Lock)
+    sim_tile_cache: SimTileCache = field(default_factory=SimTileCache)
 
 
 class RunChecksRequest(BaseModel):
@@ -378,72 +378,44 @@ def create_app(
             bleed_strength=bleed_strength,
         ).clamped()
 
-        pad_mm = min(1.5, max(0.25, max(sim_params.gain_v_mm, sim_params.gain_h_mm) * 2.5 + 0.15))
-        px0 = max(0.0, cx0 - pad_mm)
-        py0 = max(0.0, cy0 - pad_mm)
-        px1 = min(pg.width_mm, cx1 + pad_mm)
-        py1 = min(pg.height_mm, cy1 + pad_mm)
-
-        clip_pad = pymupdf.Rect(px0 * mm_to_pt, py0 * mm_to_pt, px1 * mm_to_pt, py1 * mm_to_pt)
-        with pymupdf.open(job.pdf_path) as src:
-            pix = src[page_idx].get_pixmap(clip=clip_pad, dpi=dpi, alpha=False)
-            rgb_full = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-            if pix.n > 3:
-                rgb_full = rgb_full[:, :, :3]
-
-        gray = cv2.cvtColor(rgb_full, cv2.COLOR_RGB2GRAY)
-        ink_mask = (gray < 215).astype(np.uint8)
-
-        res = simulate_mask(ink_mask, sim_params, dpi=float(dpi), negative=False)
-
-        # 白抜き指定領域が重なる場合は該当矩形のみネガシミュレーションで上書き
+        parsed_neg: list[tuple[float, float, float, float]] = []
         if neg_boxes:
             try:
-                parsed_boxes = json.loads(neg_boxes)
+                raw_boxes = json.loads(neg_boxes)
+                if isinstance(raw_boxes, list):
+                    for b in raw_boxes:
+                        if isinstance(b, (list, tuple)) and len(b) == 4:
+                            parsed_neg.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
             except Exception:
-                parsed_boxes = []
-            if isinstance(parsed_boxes, list):
-                h_px, w_px = ink_mask.shape
-                span_x = max(px1 - px0, 1e-6)
-                span_y = max(py1 - py0, 1e-6)
-                for b in parsed_boxes:
-                    if not isinstance(b, (list, tuple)) or len(b) != 4:
-                        continue
-                    bx0, by0, bx1, by1 = sorted([float(b[0]), float(b[2])])[0], sorted([float(b[1]), float(b[3])])[0], sorted([float(b[0]), float(b[2])])[1], sorted([float(b[1]), float(b[3])])[1]
-                    ix0 = max(0, int(round(((bx0 - px0) / span_x) * w_px)))
-                    iy0 = max(0, int(round(((by0 - py0) / span_y) * h_px)))
-                    ix1 = min(w_px, int(round(((bx1 - px0) / span_x) * w_px)))
-                    iy1 = min(h_px, int(round(((by1 - py0) / span_y) * h_px)))
-                    if ix1 - ix0 >= 4 and iy1 - iy0 >= 4:
-                        sub_res = simulate_mask(
-                            ink_mask[iy0:iy1, ix0:ix1],
-                            sim_params,
-                            dpi=float(dpi),
-                            negative=True,
-                        )
-                        res.after[iy0:iy1, ix0:ix1] = sub_res.after
-                        res.haze[iy0:iy1, ix0:ix1] = sub_res.haze
-                        res.dropout[iy0:iy1, ix0:ix1] = sub_res.dropout
-                        res.fill_in[iy0:iy1, ix0:ix1] = sub_res.fill_in
+                parsed_neg = []
 
-        # 余白をトリミングして要求された [cx0, cy0, cx1, cy1] と厳密一致させる
-        h_px, w_px = ink_mask.shape
-        span_x = max(px1 - px0, 1e-6)
-        span_y = max(py1 - py0, 1e-6)
-        tx0 = max(0, min(w_px - 1, int(round(((cx0 - px0) / span_x) * w_px))))
-        ty0 = max(0, min(h_px - 1, int(round(((cy0 - py0) / span_y) * h_px))))
-        tx1 = max(tx0 + 1, min(w_px, int(round(((cx1 - px0) / span_x) * w_px))))
-        ty1 = max(ty0 + 1, min(h_px, int(round(((cy1 - py0) / span_y) * h_px))))
-
-        if mode == "after":
-            out_rgb = render_sim_rgb(res)[ty0:ty1, tx0:tx1]
-        else:
-            out_rgb = render_diff_rgb(res)[ty0:ty1, tx0:tx1]
+        out_rgb, used_dpi, is_overview = render_viewport_sim(
+            pdf_path=job.pdf_path,
+            page_idx=page_idx,
+            page_w_mm=pg.width_mm,
+            page_h_mm=pg.height_mm,
+            cx0=cx0,
+            cy0=cy0,
+            cx1=cx1,
+            cy1=cy1,
+            mode=mode,
+            sim_params=sim_params,
+            neg_boxes=parsed_neg,
+            max_px=max_px,
+            tile_cache=job.sim_tile_cache,
+        )
 
         ok, enc = cv2.imencode(".png", cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR))
         if not ok:
             raise HTTPException(status_code=500, detail="シミュレーション画像のエンコードに失敗しました。")
-        return Response(content=enc.tobytes(), media_type="image/png")
+        return Response(
+            content=enc.tobytes(),
+            media_type="image/png",
+            headers={
+                "X-Sim-Dpi": str(int(round(used_dpi))),
+                "X-Sim-Overview": "1" if is_overview else "0",
+            },
+        )
 
     @app.get("/api/jobs/{job_id}/pages/{page_idx}/ink")
     def get_ink_at(

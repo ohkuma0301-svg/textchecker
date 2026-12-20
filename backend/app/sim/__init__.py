@@ -15,6 +15,7 @@ from .presets import (
     SimParams,
     get_preset_store,
 )
+from .tile_renderer import SimTileCache, render_viewport_sim
 
 __all__ = [
     "BUILTIN_PRESETS",
@@ -24,8 +25,10 @@ __all__ = [
     "SIM_DPI",
     "SimParams",
     "SimResult",
+    "SimTileCache",
     "get_preset_store",
     "render_diff_rgb",
     "render_sim_rgb",
+    "render_viewport_sim",
     "simulate_mask",
 ]
