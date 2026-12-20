@@ -1,8 +1,9 @@
-"""Windows 配布用スタンドアロンアプリ（dist/TextChecker/TextChecker.exe & ZIP）のビルドスクリプト。"""
+"""Windows / macOS 配布用スタンドアロンアプリのクロスプラットフォームビルドスクリプト。"""
 
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -16,15 +17,25 @@ DIST_DIR = ROOT / os.environ.get("TC_DIST_DIR", "dist")
 BUILD_DIR = ROOT / "build"
 
 
+def _find_pyinstaller() -> str:
+    if sys.platform == "win32":
+        cand = BACKEND / ".venv" / "Scripts" / "pyinstaller.exe"
+    else:
+        cand = BACKEND / ".venv" / "bin" / "pyinstaller"
+    if cand.is_file():
+        return str(cand)
+    found = shutil.which("pyinstaller")
+    if found:
+        return found
+    raise SystemExit("PyInstaller が見つかりません。backend で uv sync --dev を実行してください。")
+
+
 def main() -> None:
     if not (FRONTEND_DIST / "index.html").is_file():
         raise SystemExit("frontend/dist が見つかりません。先に frontend で npm run build を実行してください。")
-    if not (TOOLS_GS / "bin" / "gswin64c.exe").is_file():
-        raise SystemExit("tools/gs/bin/gswin64c.exe が見つかりません。")
 
-    pyinstaller = BACKEND / ".venv" / "Scripts" / "pyinstaller.exe"
-    if not pyinstaller.is_file():
-        raise SystemExit("PyInstaller が見つかりません。backend で uv add --dev pyinstaller を実行してください。")
+    pyinstaller = _find_pyinstaller()
+    sep = os.pathsep  # Windows=';', macOS/Linux=':'
 
     # rapidocr のモデル・設定ファイルをすべて同梱
     import rapidocr
@@ -32,7 +43,7 @@ def main() -> None:
     rapidocr_dir = Path(rapidocr.__file__).resolve().parent
 
     cmd = [
-        str(pyinstaller),
+        pyinstaller,
         "--noconfirm",
         "--onedir",
         "--windowed",
@@ -45,41 +56,65 @@ def main() -> None:
         "--paths",
         str(BACKEND),
         "--add-data",
-        f"{FRONTEND_DIST};frontend/dist",
+        f"{FRONTEND_DIST}{sep}frontend/dist",
         "--add-data",
-        f"{TOOLS_GS};tools/gs",
-        "--add-data",
-        f"{rapidocr_dir};rapidocr",
-        "--collect-all",
-        "pikepdf",
-        "--collect-all",
-        "pymupdf",
-        "--collect-all",
-        "shapely",
-        "--collect-all",
-        "onnxruntime",
-        "--collect-all",
-        "uvicorn",
-        "--hidden-import",
-        "uvicorn.logging",
-        "--hidden-import",
-        "uvicorn.loops.auto",
-        "--hidden-import",
-        "uvicorn.protocols.http.auto",
-        "--hidden-import",
-        "uvicorn.lifespan.on",
-        str(BACKEND / "app" / "desktop.py"),
+        f"{rapidocr_dir}{sep}rapidocr",
     ]
+
+    if sys.platform == "win32" and (TOOLS_GS / "bin" / "gswin64c.exe").is_file():
+        cmd.extend(["--add-data", f"{TOOLS_GS}{sep}tools/gs"])
+
+    if sys.platform == "darwin":
+        cmd.extend(["--osx-bundle-identifier", "com.textchecker.printsim"])
+
+    cmd.extend(
+        [
+            "--collect-all",
+            "pikepdf",
+            "--collect-all",
+            "pymupdf",
+            "--collect-all",
+            "shapely",
+            "--collect-all",
+            "onnxruntime",
+            "--collect-all",
+            "uvicorn",
+            "--hidden-import",
+            "uvicorn.logging",
+            "--hidden-import",
+            "uvicorn.loops.auto",
+            "--hidden-import",
+            "uvicorn.protocols.http.auto",
+            "--hidden-import",
+            "uvicorn.lifespan.on",
+            str(BACKEND / "app" / "desktop.py"),
+        ]
+    )
 
     print("Running PyInstaller...")
     subprocess.run(cmd, check=True)
 
-    app_folder = DIST_DIR / "TextChecker"
-    zip_base = DIST_DIR / "TextChecker-win64"
-    print(f"Creating distributable ZIP: {zip_base}.zip ...")
-    shutil.make_archive(str(zip_base), "zip", root_dir=DIST_DIR, base_dir="TextChecker")
-    print(f"DONE! Executable: {app_folder / 'TextChecker.exe'}")
-    print(f"DONE! ZIP archive: {zip_base}.zip")
+    if sys.platform == "darwin":
+        arch = platform.machine().lower()  # arm64 or x86_64
+        zip_path = DIST_DIR / f"TextChecker-macos-{arch}.zip"
+        if zip_path.exists():
+            zip_path.unlink()
+        print(f"Creating macOS app archive: {zip_path} ...")
+        # macOS .app 内のシンボリックリンクと実行権限を保持するため ditto / zip -r -y を使用
+        subprocess.run(
+            ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", "TextChecker.app", str(zip_path)],
+            cwd=str(DIST_DIR),
+            check=True,
+        )
+        print(f"DONE! App bundle: {DIST_DIR / 'TextChecker.app'}")
+        print(f"DONE! ZIP archive: {zip_path}")
+    else:
+        app_folder = DIST_DIR / "TextChecker"
+        zip_base = DIST_DIR / "TextChecker-win64"
+        print(f"Creating distributable ZIP: {zip_base}.zip ...")
+        shutil.make_archive(str(zip_base), "zip", root_dir=DIST_DIR, base_dir="TextChecker")
+        print(f"DONE! Executable: {app_folder / 'TextChecker.exe'}")
+        print(f"DONE! ZIP archive: {zip_base}.zip")
 
 
 if __name__ == "__main__":

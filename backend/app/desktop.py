@@ -1,8 +1,8 @@
-"""Windows PC インストール型（スタンドアロン実行）エントリポイント。
+"""Windows / macOS スタンドアロン実行（デスクトップアプリ）エントリポイント。
 
 - 空きポートで FastAPI サーバー（ビルド済み React UI 同梱）を起動
-- Edge のアプリモード（専用ウィンドウ）または標準ブラウザで画面を開く
-- 小さな管理ウィンドウから再表示・Gemini API キー設定・終了が可能
+- Edge / Chrome のアプリモード（専用ウィンドウ）または標準ブラウザで画面を開く
+- 小さな管理ウィンドウから再表示・終了が可能
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -34,15 +35,40 @@ def _find_free_port(preferred: int = 8765) -> int:
 
 def _frontend_dist_dir() -> Path:
     if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cand = Path(meipass) / "frontend" / "dist"
+            if (cand / "index.html").is_file():
+                return cand
         base = Path(sys.executable).resolve().parent
-        for cand in (base / "_internal" / "frontend" / "dist", base / "frontend" / "dist"):
+        for cand in (
+            base / "_internal" / "frontend" / "dist",
+            base / "frontend" / "dist",
+            base.parent / "Resources" / "frontend" / "dist",
+            base.parent / "Frameworks" / "frontend" / "dist",
+        ):
             if (cand / "index.html").is_file():
                 return cand
     return Path(__file__).resolve().parents[2].parent / "frontend" / "dist"
 
 
 def _open_app_window(url: str) -> None:
-    """Windows の Edge / Chrome があればアプリモード（専用ウィンドウ）で開く。"""
+    """Chrome / Edge があればアプリモード（専用ウィンドウ）で開き、なければ標準ブラウザで開く。"""
+    if sys.platform == "darwin":
+        mac_candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+        for exe in mac_candidates:
+            if Path(exe).exists():
+                try:
+                    subprocess.Popen([exe, f"--app={url}", "--new-window"])
+                    return
+                except OSError:
+                    continue
+        webbrowser.open(url)
+        return
+
     candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
@@ -76,7 +102,7 @@ def _wait_ready(url: str, timeout: float = 15.0) -> bool:
 def _ensure_stdio() -> None:
     """PyInstaller --windowed 環境では sys.stdout / sys.stderr が None になるため、ログファイルへ退避する。"""
     if sys.stdout is None or sys.stderr is None:
-        log_path = Path(os.environ.get("TEMP", ".")) / "textchecker_desktop.log"
+        log_path = Path(tempfile.gettempdir()) / "textchecker_desktop.log"
         stream = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
         if sys.stdout is None:
             sys.stdout = stream
@@ -105,27 +131,29 @@ def main() -> None:
         import tkinter as tk
 
         root = tk.Tk()
-        root.title("製版文字チェッカー（稼働中）")
-        root.geometry("360x155")
+        root.title("印刷結果シミュレーター（稼働中）")
+        root.geometry("380x160")
         root.resizable(False, False)
 
-        tk.Label(root, text="製版データ 線幅・白抜きチェッカー", font=("Meiryo UI", 11, "bold")).pack(pady=(14, 4))
+        title_font = ("Helvetica", 13, "bold") if sys.platform == "darwin" else ("Meiryo UI", 11, "bold")
+        tk.Label(root, text="印刷結果シミュレーター (TextChecker)", font=title_font).pack(pady=(14, 4))
         tk.Label(root, text=f"ローカル稼働中: {url}", fg="#1565c0").pack(pady=2)
         tk.Label(root, text="※このウィンドウを閉じるとアプリが終了します。", fg="#555").pack(pady=(2, 10))
 
         btn_frame = tk.Frame(root)
         btn_frame.pack(pady=8)
-        tk.Button(btn_frame, text="画面を開く", width=14, command=lambda: _open_app_window(url)).pack(side="left", padx=6)
+        tk.Button(btn_frame, text="画面を開く / Open", width=16, command=lambda: _open_app_window(url)).pack(
+            side="left", padx=6
+        )
 
         def on_close() -> None:
             server.should_exit = True
             root.destroy()
 
-        tk.Button(btn_frame, text="アプリ終了", width=14, command=on_close).pack(side="left", padx=6)
+        tk.Button(btn_frame, text="アプリ終了 / Quit", width=16, command=on_close).pack(side="left", padx=6)
         root.protocol("WM_DELETE_WINDOW", on_close)
         root.mainloop()
     except Exception:  # noqa: BLE001
-        # Tkinter が使えない環境ではサーバーをそのまま待機
         try:
             while t.is_alive():
                 time.sleep(1.0)

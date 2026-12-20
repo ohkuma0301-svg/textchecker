@@ -1,0 +1,77 @@
+name: Build Desktop Apps (Windows & macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "build_desktop.py"
+      - ".github/workflows/build-desktop.yml"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: TextChecker-win64
+            zip_glob: dist/TextChecker-win64.zip
+          - os: macos-14
+            artifact_name: TextChecker-macos-arm64
+            zip_glob: dist/TextChecker-macos-*.zip
+          - os: macos-15-intel
+            artifact_name: TextChecker-macos-x86_64
+            zip_glob: dist/TextChecker-macos-*.zip
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync Backend (Python 3.12 + dev tools)
+        working-directory: backend
+        run: uv sync --python 3.12 --group dev
+
+      - name: Pre-download Japanese RapidOCR model for offline bundle
+        working-directory: backend
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            .venv/Scripts/python.exe -c "from app.ocr import get_default_ocr; get_default_ocr()"
+          else
+            .venv/bin/python -c "from app.ocr import get_default_ocr; get_default_ocr()"
+          fi
+
+      - name: Build Standalone Desktop App
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            backend/.venv/Scripts/python.exe build_desktop.py
+          else
+            backend/.venv/bin/python build_desktop.py
+          fi
+
+      - name: Upload Desktop ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.zip_glob }}
+          retention-days: 30
