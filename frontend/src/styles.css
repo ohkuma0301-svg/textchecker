@@ -931,3 +931,34 @@ body {
 .split-badge-right {
   right: 12px;
 }
+
+
+/* === 言語切替（日本語 / English / Tiếng Việt） === */
+.lang-switcher {
+  display: inline-flex;
+  background: #14171c;
+  border: 1px solid #383e4d;
+  border-radius: 5px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.lang-btn {
+  background: transparent;
+  color: #9aa3b2;
+  border: none;
+  border-radius: 3px;
+  padding: 2px 6px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lang-btn:hover {
+  color: #fff;
+}
+
+.lang-btn.active {
+  background: #1976d2;
+  color: #fff;
+}

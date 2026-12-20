@@ -550,13 +550,13 @@ class PrintSimCheck(CheckPlugin):
                 for b in warn_bundles:
                     all_reasons = b.reasons_a + b.reasons_b
                     if b.reasons_a and b.reasons_b:
-                        title = "潰れ・カスレの予兆（画線異常＋穴潰れ）"
+                        title = "品質注意（画線異常＋白抜き穴潰れ）"
                         sub_type = "breakup_and_hole"
                     elif b.reasons_a:
-                        title = "カスレ・欠落の予兆（画線分断・消滅）"
+                        title = "品質注意（画線分断・消滅）"
                         sub_type = "breakup"
                     else:
-                        title = "潰れの予兆（白抜き穴の縮小・閉塞）"
+                        title = "品質注意（白抜き穴の縮小・閉塞）"
                         sub_type = "hole_collapse"
 
                     findings.append(
@@ -577,6 +577,9 @@ class PrintSimCheck(CheckPlugin):
                                 "sub_type": sub_type,
                                 "reasons_a": b.reasons_a,
                                 "reasons_b": b.reasons_b,
+                                "collapsed_holes": b.collapsed_holes,
+                                "max_hole_shrink_pct": round(b.max_hole_shrink_pct, 1),
+                                "lost_area_pct": round(b.lost_area_pct, 1),
                                 "negative": b.negative,
                             },
                         )

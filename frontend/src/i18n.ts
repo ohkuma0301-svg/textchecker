@@ -1,0 +1,459 @@
+import type { Finding, PrintPreset } from "./types";
+
+export type Lang = "ja" | "en" | "vi";
+
+export const LANG_STORAGE_KEY = "textchecker_lang";
+
+export function loadInitialLang(): Lang {
+  try {
+    const saved = window.localStorage.getItem(LANG_STORAGE_KEY);
+    if (saved === "ja" || saved === "en" || saved === "vi") return saved;
+  } catch {
+    // ignore
+  }
+  return "ja";
+}
+
+export function saveLang(lang: Lang): void {
+  try {
+    window.localStorage.setItem(LANG_STORAGE_KEY, lang);
+  } catch {
+    // ignore
+  }
+}
+
+export interface Messages {
+  appTitle: string;
+  dropTitle: string;
+  dropSub: string;
+  selectFile: string;
+  loadSample: string;
+  uploadFailed: string;
+  presetSection: string;
+  customTag: string;
+  overwriteSave: string;
+  addNew: string;
+  resetDefault: string;
+  deleteBtn: string;
+  presetPlaceholder: string;
+  addBtn: string;
+  presetUpdated: (name: string) => string;
+  presetAdded: (name: string) => string;
+  presetReset: (name: string) => string;
+  presetDeleted: (name: string) => string;
+  paramsSection: string;
+  minLineTitle: string;
+  minKnockoutTitle: string;
+  gainTitle: string;
+  bleedTitle: string;
+  vertical: string;
+  horizontal: string;
+  negSection: (count: number) => string;
+  negEndMode: string;
+  negAddBox: string;
+  negHint: string;
+  negNone: string;
+  negLabel: (idx: number) => string;
+  runningBanner: string;
+  cancelBtn: string;
+  cancellingNote: string;
+  cancelledNote: string;
+  runBtn: string;
+  resultNone: string;
+  resultSummary: (ng: number, warn: number) => string;
+  fitView: string;
+  modeBefore: string;
+  modeAfter: string;
+  modeDiff: string;
+  modeSplit: string;
+  rightSide: string;
+  splitAfterShort: string;
+  splitDiffShort: string;
+  badgeOverview: string;
+  badgeExact: string;
+  computing: string;
+  pageLabel: string;
+  emptyStage: string;
+  splitBadgeLeft: string;
+  splitBadgeRightAfter: string;
+  splitBadgeRightDiff: string;
+  statusHelp: string;
+  statusParams: (gv: number, gh: number, lv: number, lh: number) => string;
+  dataInfoSection: string;
+  fileLabel: string;
+  formatLabel: string;
+  sizeLabel: string;
+  pathCountLabel: string;
+  filterSection: string;
+  filterNg: (count: number) => string;
+  filterWarn: (count: number) => string;
+  findingsSection: (count: number) => string;
+  pdfReport: string;
+  prevFinding: string;
+  nextFinding: string;
+  emptyFindingsLoaded: string;
+  emptyFindingsIdle: string;
+  sevNg: string;
+  sevWarn: string;
+  sevReview: string;
+  sevInfo: string;
+}
+
+const MESSAGES: Record<Lang, Messages> = {
+  ja: {
+    appTitle: "印刷結果シミュレーター",
+    dropTitle: "PDF / .ai をドラッグ＆ドロップ",
+    dropSub: "正規化PDF(PackEdge)・PDF互換あり.ai対応",
+    selectFile: "ファイルを選択",
+    loadSample: "サンプル読込",
+    uploadFailed: "ファイルの読み込みに失敗しました。",
+    presetSection: "印刷方式プリセット",
+    customTag: "(カスタム)",
+    overwriteSave: "上書き保存",
+    addNew: "新規追加",
+    resetDefault: "初期化",
+    deleteBtn: "削除",
+    presetPlaceholder: "例: 自社UVフレキソ",
+    addBtn: "追加",
+    presetUpdated: (n) => `プリセット「${n}」を更新しました。`,
+    presetAdded: (n) => `プリセット「${n}」を追加しました。`,
+    presetReset: (n) => `「${n}」を初期値へ戻しました。`,
+    presetDeleted: (n) => `プリセット「${n}」を削除しました。`,
+    paramsSection: "印刷条件（mm）",
+    minLineTitle: "最小再現線幅（これ未満で欠落・カスレ）",
+    minKnockoutTitle: "最小再現抜き幅（白抜き文字が埋まる基準）",
+    gainTitle: "印刷太り・滲み量（片側）",
+    bleedTitle: "滲みの強さ（角丸まり）",
+    vertical: "縦",
+    horizontal: "横",
+    negSection: (c) => `白抜き（ネガ）領域 (${c})`,
+    negEndMode: "枠指定を終了",
+    negAddBox: "＋ 枠を追加",
+    negHint: "プレビュー上をドラッグして白抜き文字の範囲を囲んでください",
+    negNone: "指定なし（すべてポジ文字として判定）",
+    negLabel: (i) => `白抜き #${i}`,
+    runningBanner: "2400 dpi シミュレーション＆OCR比較中...",
+    cancelBtn: "処理をキャンセル",
+    cancellingNote: "キャンセルしています...",
+    cancelledNote: "シミュレーションをキャンセルしました。",
+    runBtn: "シミュレーション判定を実行",
+    resultNone: "問題箇所は検出されませんでした（印刷可能）。",
+    resultSummary: (ng, warn) => `検出完了: NG ${ng}件 / 品質注意 ${warn}件`,
+    fitView: "全体表示",
+    modeBefore: "元データ",
+    modeAfter: "印刷シミュレーション",
+    modeDiff: "差分 (青=欠落/赤=潰れ)",
+    modeSplit: "Before/After 比較",
+    rightSide: "右側:",
+    splitAfterShort: "印刷結果",
+    splitDiffShort: "差分",
+    badgeOverview: "広域概略（拡大で2400dpi精密表示）",
+    badgeExact: "2400dpi 固定精密表示",
+    computing: "計算中...",
+    pageLabel: "ページ:",
+    emptyStage: "左側のエリアから製版データ（PDF / .ai）を読み込むか、「サンプル読込」を押してください。",
+    splitBadgeLeft: "元データ (Before)",
+    splitBadgeRightAfter: "印刷シミュレーション (After)",
+    splitBadgeRightDiff: "差分 (青=欠落 / 赤=潰れ)",
+    statusHelp: "ホイール: カーソル中心ズーム ／ ドラッグ: 画面移動 ／ 右一覧クリック: 該当箇所へ自動ズーム",
+    statusParams: (gv, gh, lv, lh) => `太り: 縦${gv} / 横${gh}mm ・ 最小線幅: 縦${lv} / 横${lh}mm`,
+    dataInfoSection: "データ情報",
+    fileLabel: "ファイル",
+    formatLabel: "形式",
+    sizeLabel: "サイズ",
+    pathCountLabel: "パス数",
+    filterSection: "表示フィルタ",
+    filterNg: (c) => `NG：印刷不可・OCR誤読 (${c})`,
+    filterWarn: (c) => `品質注意：画線分断・白抜き穴潰れ (${c})`,
+    findingsSection: (c) => `検出一覧 (${c})`,
+    pdfReport: "PDFレポート",
+    prevFinding: "◀ 前の指摘",
+    nextFinding: "次の指摘 ▶",
+    emptyFindingsLoaded: "左の「シミュレーション判定を実行」を押すと、印刷で壊れる箇所だけを抽出します。",
+    emptyFindingsIdle: "データを読み込んでください。",
+    sevNg: "NG",
+    sevWarn: "品質注意",
+    sevReview: "要確認",
+    sevInfo: "情報",
+  },
+  en: {
+    appTitle: "Print Result Simulator",
+    dropTitle: "Drag & Drop PDF / .ai",
+    dropSub: "Supports Normalized PDF (PackEdge) & PDF-compatible .ai",
+    selectFile: "Select File",
+    loadSample: "Load Sample",
+    uploadFailed: "Failed to load file.",
+    presetSection: "Print Process Presets",
+    customTag: "(Custom)",
+    overwriteSave: "Save",
+    addNew: "Add New",
+    resetDefault: "Reset",
+    deleteBtn: "Delete",
+    presetPlaceholder: "e.g. Custom UV Flexo",
+    addBtn: "Add",
+    presetUpdated: (n) => `Preset "${n}" updated.`,
+    presetAdded: (n) => `Preset "${n}" added.`,
+    presetReset: (n) => `Preset "${n}" reset to defaults.`,
+    presetDeleted: (n) => `Preset "${n}" deleted.`,
+    paramsSection: "Print Conditions (mm)",
+    minLineTitle: "Min Reproducible Line Width (dropout below)",
+    minKnockoutTitle: "Min Reproducible Knockout Width (fills below)",
+    gainTitle: "Ink Gain / Spread (per side)",
+    bleedTitle: "Bleed Strength (corner rounding)",
+    vertical: "V",
+    horizontal: "H",
+    negSection: (c) => `Knockout (Negative) Areas (${c})`,
+    negEndMode: "Finish Drawing",
+    negAddBox: "+ Add Area",
+    negHint: "Drag on the preview to enclose knockout (white) text.",
+    negNone: "None (all text simulated as positive ink)",
+    negLabel: (i) => `Knockout #${i}`,
+    runningBanner: "Running 2400 dpi simulation & OCR check...",
+    cancelBtn: "Cancel",
+    cancellingNote: "Cancelling...",
+    cancelledNote: "Simulation cancelled.",
+    runBtn: "Run Print Simulation",
+    resultNone: "No printability issues detected (Printable).",
+    resultSummary: (ng, warn) => `Completed: ${ng} NG / ${warn} Quality Warn`,
+    fitView: "Fit",
+    modeBefore: "Original",
+    modeAfter: "Print Simulation",
+    modeDiff: "Diff (Blue=Dropout / Red=Fill)",
+    modeSplit: "Before / After Split",
+    rightSide: "Right:",
+    splitAfterShort: "Simulated",
+    splitDiffShort: "Diff",
+    badgeOverview: "Wide Overview (Zoom in for 2400dpi)",
+    badgeExact: "2400dpi Fixed Precision",
+    computing: "Rendering...",
+    pageLabel: "Page:",
+    emptyStage: "Drop a prepress PDF / .ai file on the left, or click 'Load Sample'.",
+    splitBadgeLeft: "Original (Before)",
+    splitBadgeRightAfter: "Print Simulation (After)",
+    splitBadgeRightDiff: "Diff (Blue=Dropout / Red=Fill)",
+    statusHelp: "Wheel: Zoom at cursor | Drag: Pan | Click list: Auto-zoom to issue",
+    statusParams: (gv, gh, lv, lh) => `Gain: V ${gv} / H ${gh}mm · Min Line: V ${lv} / H ${lh}mm`,
+    dataInfoSection: "Document Info",
+    fileLabel: "File",
+    formatLabel: "Format",
+    sizeLabel: "Size",
+    pathCountLabel: "Paths",
+    filterSection: "Display Filter",
+    filterNg: (c) => `NG: Unreadable / OCR Error (${c})`,
+    filterWarn: (c) => `Quality Warn: Breakup / Clogging (${c})`,
+    findingsSection: (c) => `Detected Issues (${c})`,
+    pdfReport: "PDF Report",
+    prevFinding: "◀ Prev",
+    nextFinding: "Next ▶",
+    emptyFindingsLoaded: "Click 'Run Print Simulation' on the left to detect broken or clogged text.",
+    emptyFindingsIdle: "Load a file to begin.",
+    sevNg: "NG",
+    sevWarn: "Quality Warn",
+    sevReview: "Review",
+    sevInfo: "Info",
+  },
+  vi: {
+    appTitle: "Mô phỏng Kết quả In",
+    dropTitle: "Kéo thả tệp PDF / .ai vào đây",
+    dropSub: "Hỗ trợ PDF chuẩn hóa (PackEdge) & .ai tương thích PDF",
+    selectFile: "Chọn tệp",
+    loadSample: "Tải mẫu thử",
+    uploadFailed: "Không thể tải tệp.",
+    presetSection: "Mẫu điều kiện in (Preset)",
+    customTag: "(Tùy chỉnh)",
+    overwriteSave: "Lưu đè",
+    addNew: "Thêm mới",
+    resetDefault: "Đặt lại",
+    deleteBtn: "Xóa",
+    presetPlaceholder: "VD: Flexo UV công ty",
+    addBtn: "Thêm",
+    presetUpdated: (n) => `Đã cập nhật mẫu "${n}".`,
+    presetAdded: (n) => `Đã thêm mẫu "${n}".`,
+    presetReset: (n) => `Đã đặt lại "${n}" về mặc định.`,
+    presetDeleted: (n) => `Đã xóa mẫu "${n}".`,
+    paramsSection: "Thông số in (mm)",
+    minLineTitle: "Độ rộng nét tối thiểu (nhỏ hơn sẽ mất nét/mờ)",
+    minKnockoutTitle: "Độ rộng chữ âm bản tối thiểu (nhỏ hơn sẽ bít)",
+    gainTitle: "Độ phình mực / lem mực (mỗi bên)",
+    bleedTitle: "Cường độ lem mực (bo tròn góc)",
+    vertical: "Dọc",
+    horizontal: "Ngang",
+    negSection: (c) => `Vùng chữ âm bản / chữ trắng (${c})`,
+    negEndMode: "Kết thúc vẽ khung",
+    negAddBox: "+ Thêm vùng",
+    negHint: "Kéo chuột trên bản xem trước để khoanh vùng chữ âm bản (chữ trắng).",
+    negNone: "Không có (mô phỏng toàn bộ là chữ dương bản)",
+    negLabel: (i) => `Âm bản #${i}`,
+    runningBanner: "Đang mô phỏng 2400 dpi & đối chiếu OCR...",
+    cancelBtn: "Hủy xử lý",
+    cancellingNote: "Đang hủy...",
+    cancelledNote: "Đã hủy mô phỏng.",
+    runBtn: "Chạy kiểm tra mô phỏng",
+    resultNone: "Không phát hiện lỗi in ấn (Đạt chuẩn in).",
+    resultSummary: (ng, warn) => `Hoàn tất: ${ng} NG / ${warn} Cảnh báo chất lượng`,
+    fitView: "Vừa màn hình",
+    modeBefore: "Dữ liệu gốc",
+    modeAfter: "Mô phỏng in",
+    modeDiff: "Chênh lệch (Xanh=Mất/Đỏ=Bít)",
+    modeSplit: "So sánh Trước/Sau",
+    rightSide: "Bên phải:",
+    splitAfterShort: "Kết quả in",
+    splitDiffShort: "Chênh lệch",
+    badgeOverview: "Tổng quan (Phóng to để xem 2400dpi)",
+    badgeExact: "Độ chính xác cố định 2400dpi",
+    computing: "Đang tính...",
+    pageLabel: "Trang:",
+    emptyStage: "Kéo thả tệp chế bản (PDF / .ai) ở bên trái hoặc bấm 'Tải mẫu thử'.",
+    splitBadgeLeft: "Dữ liệu gốc (Before)",
+    splitBadgeRightAfter: "Mô phỏng in (After)",
+    splitBadgeRightDiff: "Chênh lệch (Xanh=Mất / Đỏ=Bít)",
+    statusHelp: "Cuộn chuột: Phóng to/thu nhỏ | Kéo chuột: Di chuyển | Bấm danh sách: Tự động zoom",
+    statusParams: (gv, gh, lv, lh) => `Phình mực: Dọc ${gv} / Ngang ${gh}mm · Nét min: Dọc ${lv} / Ngang ${lh}mm`,
+    dataInfoSection: "Thông tin tệp",
+    fileLabel: "Tệp",
+    formatLabel: "Định dạng",
+    sizeLabel: "Kích thước",
+    pathCountLabel: "Số đường nét",
+    filterSection: "Bộ lọc hiển thị",
+    filterNg: (c) => `NG: Không đọc được / Lỗi OCR (${c})`,
+    filterWarn: (c) => `Cảnh báo chất lượng: Đứt nét / Bít lỗ (${c})`,
+    findingsSection: (c) => `Danh sách phát hiện (${c})`,
+    pdfReport: "Xuất PDF",
+    prevFinding: "◀ Lỗi trước",
+    nextFinding: "Lỗi tiếp ▶",
+    emptyFindingsLoaded: "Bấm 'Chạy kiểm tra mô phỏng' ở bên trái để tìm các vị trí dễ hỏng khi in.",
+    emptyFindingsIdle: "Vui lòng tải dữ liệu trước.",
+    sevNg: "NG",
+    sevWarn: "Cảnh báo CL",
+    sevReview: "Cần xem",
+    sevInfo: "Thông tin",
+  },
+};
+
+const BUILTIN_PRESET_I18N: Record<string, Record<Lang, { name: string; desc: string }>> = {
+  offset: {
+    ja: { name: "オフセット", desc: "商業印刷・紙器一般（標準的な高精度再現）" },
+    en: { name: "Offset", desc: "Commercial & carton printing (standard high precision)" },
+    vi: { name: "In Offset", desc: "In thương mại & hộp giấy (độ chính xác tiêu chuẩn cao)" },
+  },
+  gravure: {
+    ja: { name: "グラビア", desc: "軟包装フィルム（版胴方向の滲みあり）" },
+    en: { name: "Gravure", desc: "Flexible packaging film (moderate directional ink spread)" },
+    vi: { name: "In Ống đồng (Gravure)", desc: "Bao bì màng mềm (có độ lem mực theo trục in)" },
+  },
+  flexo: {
+    ja: { name: "フレキソ（樹脂版）", desc: "樹脂版・ラベル・フィルム（インキ太り大）" },
+    en: { name: "Flexo (Photopolymer)", desc: "Resin plate / labels / film (high dot gain)" },
+    vi: { name: "In Flexo (Bản nhựa)", desc: "Bản nhựa / nhãn / màng (độ phình mực lớn)" },
+  },
+  corrugated: {
+    ja: { name: "段ボール直刷り", desc: "段ボールフレキソ（フルート方向の潰れ・カスレ大）" },
+    en: { name: "Corrugated Direct", desc: "Direct corrugated flexo (heavy spread & dropout)" },
+    vi: { name: "In trực tiếp Carton", desc: "Flexo thùng carton (dễ bít chữ & mất nét mạnh)" },
+  },
+};
+
+export function getMessages(lang: Lang): Messages {
+  return MESSAGES[lang];
+}
+
+export function localizePreset(preset: PrintPreset, lang: Lang): { name: string; description: string } {
+  if (preset.builtin && BUILTIN_PRESET_I18N[preset.id]) {
+    const tr = BUILTIN_PRESET_I18N[preset.id][lang];
+    return { name: tr.name, description: tr.desc };
+  }
+  return { name: preset.name, description: preset.description };
+}
+
+export function localizeFinding(f: Finding, lang: Lang): { title: string; reason: string } {
+  if (lang === "ja") {
+    return { title: f.title, reason: f.reason };
+  }
+
+  const ex = f.extra || {};
+  const sub = String(ex.sub_type || "");
+
+  if (f.severity === "NG" || sub === "ocr_degraded") {
+    const before = String(ex.ocr_before ?? "");
+    const after = String(ex.ocr_after ?? "");
+    const cb = typeof ex.conf_before === "number" ? Math.round(ex.conf_before * 100) : null;
+    const ca = typeof ex.conf_after === "number" ? Math.round(ex.conf_after * 100) : null;
+
+    if (lang === "en") {
+      const title = "Unprintable Risk (OCR Misread / Unreadable)";
+      let reason = "";
+      if (!after) {
+        reason = `Unreadable after print (Original: "${before}" ${cb ?? ""}% → Unreadable)`;
+      } else if (before !== after) {
+        reason = `OCR misread after print (Original: "${before}" → Simulated: "${after}")`;
+      } else {
+        reason = `Legibility dropped sharply ("${before}" confidence ${cb ?? ""}% → ${ca ?? ""}%)`;
+      }
+      return { title, reason };
+    }
+
+    const title = "Nguy cơ không in được (OCR đọc sai / mất chữ)";
+    let reason = "";
+    if (!after) {
+      reason = `Không thể đọc sau khi in (Gốc: "${before}" ${cb ?? ""}% → Không đọc được)`;
+    } else if (before !== after) {
+      reason = `OCR đọc sai sau khi in (Gốc: "${before}" → Mô phỏng: "${after}")`;
+    } else {
+      reason = `Độ rõ nét giảm mạnh ("${before}" độ tin cậy ${cb ?? ""}% → ${ca ?? ""}%)`;
+    }
+    return { title, reason };
+  }
+
+  // WARN: Quality Warning
+  const collapsed = typeof ex.collapsed_holes === "number" ? ex.collapsed_holes : 0;
+  const maxShrink = typeof ex.max_hole_shrink_pct === "number" ? ex.max_hole_shrink_pct : 0;
+  const lostPct = typeof ex.lost_area_pct === "number" ? ex.lost_area_pct : 0;
+  const isNeg = Boolean(ex.negative);
+
+  if (lang === "en") {
+    if (sub === "breakup_and_hole") {
+      return {
+        title: "Quality Warn (Stroke Breakup & Counter Clogging)",
+        reason: `Stroke dropout/breakup (area -${lostPct.toFixed(0)}%) and enclosed counter shrinkage (-${maxShrink.toFixed(0)}%).`,
+      };
+    }
+    if (sub === "breakup") {
+      return {
+        title: isNeg ? "Quality Warn (Knockout Fill-in / Breakup)" : "Quality Warn (Stroke Breakup / Dropout)",
+        reason: isNeg
+          ? `Knockout stroke narrowed or filled in (remaining ${(100 - lostPct).toFixed(0)}%).`
+          : `Stroke disconnected or partially dropped out (area -${lostPct.toFixed(0)}%).`,
+      };
+    }
+    return {
+      title: "Quality Warn (Counter Hole Clogging / Shrinkage)",
+      reason:
+        collapsed > 0
+          ? `${collapsed} enclosed counter hole(s) completely clogged (max -${maxShrink.toFixed(0)}%).`
+          : `Enclosed counter hole severely shrunk (max -${maxShrink.toFixed(0)}%).`,
+    };
+  }
+
+  // Vietnamese
+  if (sub === "breakup_and_hole") {
+    return {
+      title: "Cảnh báo chất lượng (Đứt nét & Bít lỗ chữ)",
+      reason: `Nét chữ bị đứt/mất (-${lostPct.toFixed(0)}%) và lỗ trống bên trong bị thu hẹp (-${maxShrink.toFixed(0)}%).`,
+    };
+  }
+  if (sub === "breakup") {
+    return {
+      title: isNeg ? "Cảnh báo chất lượng (Bít nét chữ âm bản)" : "Cảnh báo chất lượng (Đứt nét / Mất nét)",
+      reason: isNeg
+        ? `Nét chữ âm bản bị mực lấp hoặc đứt đoạn (còn lại ${(100 - lostPct).toFixed(0)}%).`
+        : `Nét chữ bị đứt đoạn hoặc mất một phần (-${lostPct.toFixed(0)}%).`,
+    };
+  }
+  return {
+    title: "Cảnh báo chất lượng (Bít / Thu hẹp lỗ trống chữ)",
+    reason:
+      collapsed > 0
+        ? `${collapsed} lỗ trống bên trong chữ bị bít hoàn toàn (tối đa -${maxShrink.toFixed(0)}%).`
+        : `Lỗ trống bên trong chữ bị thu hẹp nghiêm trọng (tối đa -${maxShrink.toFixed(0)}%).`,
+  };
+}

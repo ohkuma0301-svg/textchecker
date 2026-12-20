@@ -23,7 +23,7 @@ CATEGORY_RGB: dict[str, tuple[float, float, float]] = {
     "print_sim_warn": (0.96, 0.62, 0.04),
 }
 
-SEV_JA = {"NG": "NG", "WARN": "予兆", "REVIEW": "要確認", "INFO": "情報"}
+SEV_JA = {"NG": "NG", "WARN": "品質注意", "REVIEW": "要確認", "INFO": "情報"}
 
 
 def _rgb_for_finding(f: Finding) -> tuple[float, float, float]:
@@ -100,7 +100,7 @@ def build_report_pdf(
     counts = {k: sum(1 for f in findings if f.severity == k) for k in ("NG", "WARN", "REVIEW", "INFO")}
     summary_pg.insert_text(
         (36, y),
-        f"検出件数: 合計 {len(findings)} 件（NG: {counts['NG']} / 予兆: {counts['WARN']}）",
+        f"検出件数: 合計 {len(findings)} 件（NG: {counts['NG']} / 品質注意: {counts['WARN']}）",
         fontname=font_name,
         fontsize=10,
         color=(0.75, 0.12, 0.12) if counts["NG"] > 0 else (0.1, 0.4, 0.2),

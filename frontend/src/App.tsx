@@ -11,6 +11,14 @@ import {
   savePreset,
   uploadFile,
 } from "./api";
+import {
+  getMessages,
+  loadInitialLang,
+  localizeFinding,
+  localizePreset,
+  saveLang,
+  type Lang,
+} from "./i18n";
 import type {
   Finding,
   JobSummary,
@@ -19,13 +27,6 @@ import type {
   PrintPreset,
   SimParams,
 } from "./types";
-
-const SEVERITY_LABEL: Record<Finding["severity"], string> = {
-  NG: "NG",
-  WARN: "予兆",
-  REVIEW: "要確認",
-  INFO: "情報",
-};
 
 const DEFAULT_PARAMS: SimParams = {
   min_line_v_mm: 0.05,
@@ -56,6 +57,24 @@ interface TileBox {
 }
 
 export function App() {
+  const [lang, setLang] = useState<Lang>(loadInitialLang);
+  const t = useMemo(() => getMessages(lang), [lang]);
+
+  const handleChangeLang = (next: Lang) => {
+    setLang(next);
+    saveLang(next);
+  };
+
+  const severityLabel = useCallback(
+    (sev: Finding["severity"]) => {
+      if (sev === "NG") return t.sevNg;
+      if (sev === "WARN") return t.sevWarn;
+      if (sev === "REVIEW") return t.sevReview;
+      return t.sevInfo;
+    },
+    [t]
+  );
+
   const [presets, setPresets] = useState<PrintPreset[]>([]);
   const [selectedPresetId, setSelectedPresetId] = useState<string>("offset");
   const [simParams, setSimParams] = useState<SimParams>(DEFAULT_PARAMS);
@@ -190,15 +209,15 @@ export function App() {
         if (e instanceof ApiError) {
           setUploadError(e.message);
         } else if (e instanceof Error) {
-          setUploadError(`ファイルの読み込みに失敗しました（${e.message}）`);
+          setUploadError(`${t.uploadFailed} (${e.message})`);
         } else {
-          setUploadError("ファイルの読み込みに失敗しました。");
+          setUploadError(t.uploadFailed);
         }
       } finally {
         setBusy(false);
       }
     },
-    [initJob]
+    [initJob, t]
   );
 
   const handleSample = useCallback(async () => {
@@ -233,7 +252,7 @@ export function App() {
         params: simParams,
       });
       setPresets((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
-      setStatusNote(`プリセット「${saved.name}」を更新しました。`);
+      setStatusNote(t.presetUpdated(localizePreset(saved, lang).name));
     } catch (e) {
       setUploadError(e instanceof Error ? e.message : String(e));
     }
@@ -245,14 +264,14 @@ export function App() {
     try {
       const saved = await savePreset({
         name: trimmed,
-        description: "カスタム印刷条件",
+        description: "",
         params: simParams,
       });
       setPresets((prev) => [...prev, saved]);
       setSelectedPresetId(saved.id);
       setNewPresetName("");
       setShowNewPresetInput(false);
-      setStatusNote(`プリセット「${saved.name}」を追加しました。`);
+      setStatusNote(t.presetAdded(saved.name));
     } catch (e) {
       setUploadError(e instanceof Error ? e.message : String(e));
     }
@@ -268,11 +287,8 @@ export function App() {
         setSelectedPresetId(next.id);
         setSimParams({ ...next.params });
       }
-      setStatusNote(
-        currentPreset.builtin
-          ? `「${currentPreset.name}」を初期値へ戻しました。`
-          : `プリセット「${currentPreset.name}」を削除しました。`
-      );
+      const dispName = localizePreset(currentPreset, lang).name;
+      setStatusNote(currentPreset.builtin ? t.presetReset(dispName) : t.presetDeleted(dispName));
     } catch (e) {
       setUploadError(e instanceof Error ? e.message : String(e));
     }
@@ -288,23 +304,18 @@ export function App() {
     try {
       const res = await runPrintSim(job.job_id, simParams, negativeRegions, ac.signal);
       if (res.cancelled) {
-        setStatusNote("シミュレーションをキャンセルしました。");
+        setStatusNote(t.cancelledNote);
       } else {
         setFindings(res.findings);
         setSelectedFindingId(null);
-        const ngCount = res.findings.filter((f) => f.severity === "NG").length;
-        const warnCount = res.findings.filter((f) => f.severity === "WARN").length;
-        setStatusNote(
-          res.findings.length === 0
-            ? "問題箇所は検出されませんでした（印刷可能）。"
-            : `検出完了: NG ${ngCount}件 / 予兆 ${warnCount}件`
-        );
-        // 結果を見やすいよう、元データ表示中なら自動で比較スライダーへ切替
+        const nNg = res.findings.filter((f) => f.severity === "NG").length;
+        const nWarn = res.findings.filter((f) => f.severity !== "NG").length;
+        setStatusNote(res.findings.length === 0 ? t.resultNone : t.resultSummary(nNg, nWarn));
         setPreviewMode((m) => (m === "before" ? "split" : m));
       }
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") {
-        setStatusNote("シミュレーションをキャンセルしました。");
+        setStatusNote(t.cancelledNote);
       } else {
         setUploadError(e instanceof Error ? e.message : String(e));
       }
@@ -312,14 +323,14 @@ export function App() {
       abortRef.current = null;
       setChecking(false);
     }
-  }, [job, simParams, negativeRegions]);
+  }, [job, simParams, negativeRegions, t]);
 
   const handleCancelChecks = useCallback(async () => {
     if (!job) return;
-    setStatusNote("キャンセルしています...");
+    setStatusNote(t.cancellingNote);
     abortRef.current?.abort();
     await cancelChecks(job.job_id);
-  }, [job]);
+  }, [job, t]);
 
   const renderUrl = useMemo(() => {
     if (!job) return null;
@@ -372,31 +383,28 @@ export function App() {
     [job, pageIdx]
   );
 
-  const focusBox = useCallback(
-    (bbox: [number, number, number, number]) => {
-      const stage = stageRef.current;
-      if (!stage) return;
-      const sw = stage.clientWidth;
-      const sh = stage.clientHeight;
-      const [x0, y0, x1, y1] = bbox;
-      const cx = (x0 + x1) * 0.5;
-      const cy = (y0 + y1) * 0.5;
-      const boxW = Math.max(x1 - x0, 5.0) * 2.2;
-      const boxH = Math.max(y1 - y0, 5.0) * 2.2;
-      const targetScale = clamp(
-        Math.min(sw / (boxW * BASE_PX_PER_MM), sh / (boxH * BASE_PX_PER_MM)),
-        MIN_SCALE,
-        MAX_SCALE
-      );
-      setAnimateView(true);
-      setView({
-        scale: targetScale,
-        panX: sw * 0.5 - cx * BASE_PX_PER_MM * targetScale,
-        panY: sh * 0.5 - cy * BASE_PX_PER_MM * targetScale,
-      });
-    },
-    []
-  );
+  const focusBox = useCallback((bbox: [number, number, number, number]) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    const [x0, y0, x1, y1] = bbox;
+    const cx = (x0 + x1) * 0.5;
+    const cy = (y0 + y1) * 0.5;
+    const boxW = Math.max(x1 - x0, 5.0) * 2.2;
+    const boxH = Math.max(y1 - y0, 5.0) * 2.2;
+    const targetScale = clamp(
+      Math.min(sw / (boxW * BASE_PX_PER_MM), sh / (boxH * BASE_PX_PER_MM)),
+      MIN_SCALE,
+      MAX_SCALE
+    );
+    setAnimateView(true);
+    setView({
+      scale: targetScale,
+      panX: sw * 0.5 - cx * BASE_PX_PER_MM * targetScale,
+      panY: sh * 0.5 - cy * BASE_PX_PER_MM * targetScale,
+    });
+  }, []);
 
   const stepFinding = useCallback(
     (delta: number) => {
@@ -475,7 +483,6 @@ export function App() {
     if (e.button !== 0 && e.button !== 1) return;
     if (splitDraggingRef.current) return;
 
-    // 白抜き枠ドラッグ指定モード
     if (drawNegMode && e.button === 0) {
       e.preventDefault();
       const pt = clientToMm(e.clientX, e.clientY);
@@ -564,7 +571,7 @@ export function App() {
     }
   };
 
-  // オンデマンド高精細タイル取得（1500%+ 鮮明表示 & リアルタイム物理シミュレーション表示）
+  // オンデマンド高精細タイル取得（固定 2400 dpi ワールドタイルでズーム不変）
   useEffect(() => {
     if (!job || !currentPage || !stageRef.current) {
       setTile(null);
@@ -586,14 +593,12 @@ export function App() {
       return;
     }
 
-    // 24mm ワールドタイル数（49タイル以下なら完全固定 2400 dpi 精密シミュレーション）
     const tx0 = Math.floor(visX0 / 24.0);
     const ty0 = Math.floor(visY0 / 24.0);
     const tx1 = Math.floor(Math.max(visX1 - 1e-6, visX0) / 24.0);
     const ty1 = Math.floor(Math.max(visY1 - 1e-6, visY0) / 24.0);
     setIsOverviewSim((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 49);
 
-    // 「元データ」モードで全体表示に近いときはベース画像だけで十分
     if (
       previewMode === "before" &&
       visW > currentPage.width_mm * 0.9 &&
@@ -647,7 +652,6 @@ export function App() {
             if (!cancelled) setTileLoading(false);
           });
       } else {
-        // split: Before と After/Diff の両方を同一矩形でプリロード
         const uBefore = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, reqMaxPx);
         const uSim = buildSimCropUrl(
           job.job_id,
@@ -678,7 +682,6 @@ export function App() {
   const docW = currentPage ? currentPage.width_mm * BASE_PX_PER_MM : 0;
   const docH = currentPage ? currentPage.height_mm * BASE_PX_PER_MM : 0;
 
-  // 非スケール高精細タイルのスクリーン座標
   const tileStyle = useMemo(() => {
     if (!tile) return null;
     return {
@@ -689,7 +692,6 @@ export function App() {
     };
   }, [tile, view]);
 
-  // split モードのクリップ位置（タイル基準の % に変換）
   const splitTileClipLeftPct = useMemo(() => {
     if (!tileStyle || !stageRef.current || tileStyle.width <= 0) return 50;
     const sw = stageRef.current.clientWidth;
@@ -706,8 +708,24 @@ export function App() {
       {/* 左サイドパネル: アップロード & 印刷条件プリセット & パラメータ */}
       <aside className="panel panel-left">
         <div className="brand">
-          <h1>印刷結果シミュレーター</h1>
-          <span className="badge-phase">2400 dpi</span>
+          <h1>{t.appTitle}</h1>
+          <div className="lang-switcher" role="group" aria-label="Language">
+            {(
+              [
+                ["ja", "日本語"],
+                ["en", "EN"],
+                ["vi", "VI"],
+              ] as [Lang, string][]
+            ).map(([code, label]) => (
+              <button
+                key={code}
+                className={`lang-btn ${lang === code ? "active" : ""}`}
+                onClick={() => handleChangeLang(code)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div
@@ -724,11 +742,11 @@ export function App() {
             if (f) handleFile(f);
           }}
         >
-          <p className="drop-title">PDF / .ai をドラッグ＆ドロップ</p>
-          <p className="drop-sub">正規化PDF(PackEdge)・PDF互換あり.ai対応</p>
+          <p className="drop-title">{t.dropTitle}</p>
+          <p className="drop-sub">{t.dropSub}</p>
           <div className="drop-actions">
             <label className="btn btn-primary">
-              ファイルを選択
+              {t.selectFile}
               <input
                 type="file"
                 accept=".pdf,.ai"
@@ -741,7 +759,7 @@ export function App() {
               />
             </label>
             <button className="btn btn-secondary" onClick={handleSample} disabled={busy}>
-              サンプル読込
+              {t.loadSample}
             </button>
           </div>
         </div>
@@ -758,34 +776,34 @@ export function App() {
         {/* 印刷条件プリセット */}
         <section className="section">
           <div className="section-header">
-            <h2>印刷方式プリセット</h2>
+            <h2>{t.presetSection}</h2>
           </div>
           <select
             className="preset-select"
             value={selectedPresetId}
             onChange={(e) => handlePresetChange(e.target.value)}
           >
-            {presets.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} {p.builtin ? "" : "(カスタム)"}
-              </option>
-            ))}
+            {presets.map((p) => {
+              const loc = localizePreset(p, lang);
+              return (
+                <option key={p.id} value={p.id}>
+                  {loc.name} {p.builtin ? "" : t.customTag}
+                </option>
+              );
+            })}
           </select>
-          {currentPreset?.description && (
-            <div className="preset-desc">{currentPreset.description}</div>
+          {currentPreset && localizePreset(currentPreset, lang).description && (
+            <div className="preset-desc">{localizePreset(currentPreset, lang).description}</div>
           )}
           <div className="preset-actions">
             <button className="btn btn-sm" onClick={handleSaveExistingPreset} disabled={!currentPreset}>
-              上書き保存
+              {t.overwriteSave}
             </button>
-            <button
-              className="btn btn-sm"
-              onClick={() => setShowNewPresetInput((v) => !v)}
-            >
-              新規追加
+            <button className="btn btn-sm" onClick={() => setShowNewPresetInput((v) => !v)}>
+              {t.addNew}
             </button>
             <button className="btn btn-sm" onClick={handleDeletePreset} disabled={!currentPreset}>
-              {currentPreset?.builtin ? "初期化" : "削除"}
+              {currentPreset?.builtin ? t.resetDefault : t.deleteBtn}
             </button>
           </div>
           {showNewPresetInput && (
@@ -793,12 +811,12 @@ export function App() {
               <input
                 type="text"
                 className="preset-name-input"
-                placeholder="例: 自社UVフレキソ"
+                placeholder={t.presetPlaceholder}
                 value={newPresetName}
                 onChange={(e) => setNewPresetName(e.target.value)}
               />
               <button className="btn btn-primary btn-sm" onClick={handleCreatePreset}>
-                追加
+                {t.addBtn}
               </button>
             </div>
           )}
@@ -807,14 +825,14 @@ export function App() {
         {/* 物理条件パラメータ入力 (mm) */}
         <section className="section">
           <div className="section-header">
-            <h2>印刷条件（mm）</h2>
+            <h2>{t.paramsSection}</h2>
           </div>
           <div className="sim-param-grid">
             <div className="sim-param-group">
-              <div className="sim-param-title">最小再現線幅（これ未満で欠落・カスレ）</div>
+              <div className="sim-param-title">{t.minLineTitle}</div>
               <div className="sim-param-pair">
                 <label>
-                  <span>縦</span>
+                  <span>{t.vertical}</span>
                   <input
                     type="number"
                     step={0.01}
@@ -826,7 +844,7 @@ export function App() {
                   <em>mm</em>
                 </label>
                 <label>
-                  <span>横</span>
+                  <span>{t.horizontal}</span>
                   <input
                     type="number"
                     step={0.01}
@@ -841,10 +859,10 @@ export function App() {
             </div>
 
             <div className="sim-param-group">
-              <div className="sim-param-title">最小再現抜き幅（白抜き文字が埋まる基準）</div>
+              <div className="sim-param-title">{t.minKnockoutTitle}</div>
               <div className="sim-param-pair">
                 <label>
-                  <span>縦</span>
+                  <span>{t.vertical}</span>
                   <input
                     type="number"
                     step={0.01}
@@ -856,7 +874,7 @@ export function App() {
                   <em>mm</em>
                 </label>
                 <label>
-                  <span>横</span>
+                  <span>{t.horizontal}</span>
                   <input
                     type="number"
                     step={0.01}
@@ -871,10 +889,10 @@ export function App() {
             </div>
 
             <div className="sim-param-group">
-              <div className="sim-param-title">印刷太り・滲み量（片側）</div>
+              <div className="sim-param-title">{t.gainTitle}</div>
               <div className="sim-param-pair">
                 <label>
-                  <span>縦</span>
+                  <span>{t.vertical}</span>
                   <input
                     type="number"
                     step={0.005}
@@ -886,7 +904,7 @@ export function App() {
                   <em>mm</em>
                 </label>
                 <label>
-                  <span>横</span>
+                  <span>{t.horizontal}</span>
                   <input
                     type="number"
                     step={0.005}
@@ -902,7 +920,7 @@ export function App() {
 
             <div className="sim-param-group">
               <div className="sim-param-title">
-                滲みの強さ（角丸まり）: <strong>{simParams.bleed_strength.toFixed(2)}</strong>
+                {t.bleedTitle}: <strong>{simParams.bleed_strength.toFixed(2)}</strong>
               </div>
               <input
                 type="range"
@@ -920,26 +938,24 @@ export function App() {
         {/* 白抜き（ネガ）領域指定 */}
         <section className="section">
           <div className="section-header">
-            <h2>白抜き（ネガ）領域 ({pageNegRegions.length})</h2>
+            <h2>{t.negSection(pageNegRegions.length)}</h2>
             <button
               className={`btn btn-sm ${drawNegMode ? "btn-primary" : ""}`}
               disabled={!job}
               onClick={() => setDrawNegMode((v) => !v)}
             >
-              {drawNegMode ? "枠指定を終了" : "＋ 枠を追加"}
+              {drawNegMode ? t.negEndMode : t.negAddBox}
             </button>
           </div>
-          {drawNegMode && (
-            <div className="neg-hint">プレビュー上をドラッグして白抜き文字の範囲を囲んでください</div>
-          )}
+          {drawNegMode && <div className="neg-hint">{t.negHint}</div>}
           {pageNegRegions.length === 0 ? (
-            <div className="muted-sm">指定なし（すべてポジ文字として判定）</div>
+            <div className="muted-sm">{t.negNone}</div>
           ) : (
             <ul className="neg-list">
               {pageNegRegions.map((r, idx) => (
                 <li key={r.id} className="neg-item">
                   <button className="neg-focus-btn" onClick={() => focusBox(r.bbox)}>
-                    白抜き #{idx + 1} ({(r.bbox[2] - r.bbox[0]).toFixed(1)}×
+                    {t.negLabel(idx + 1)} ({(r.bbox[2] - r.bbox[0]).toFixed(1)}×
                     {(r.bbox[3] - r.bbox[1]).toFixed(1)}mm)
                   </button>
                   <button
@@ -960,9 +976,9 @@ export function App() {
         <div className="run-footer">
           {checking ? (
             <>
-              <div className="checking-banner">2400 dpi シミュレーション＆OCR比較中...</div>
+              <div className="checking-banner">{t.runningBanner}</div>
               <button className="btn btn-danger btn-block" onClick={handleCancelChecks}>
-                処理をキャンセル
+                {t.cancelBtn}
               </button>
             </>
           ) : (
@@ -971,7 +987,7 @@ export function App() {
               disabled={!job || busy}
               onClick={handleRunSimulation}
             >
-              シミュレーション判定を実行
+              {t.runBtn}
             </button>
           )}
         </div>
@@ -989,17 +1005,17 @@ export function App() {
               ＋
             </button>
             <button className="btn btn-sm" onClick={() => fitToStage(null, true)} disabled={!job}>
-              全体表示
+              {t.fitView}
             </button>
           </div>
 
           <div className="mode-tabs">
             {(
               [
-                ["before", "元データ"],
-                ["after", "印刷シミュレーション"],
-                ["diff", "差分 (青=欠落/赤=潰れ)"],
-                ["split", "Before/After 比較"],
+                ["before", t.modeBefore],
+                ["after", t.modeAfter],
+                ["diff", t.modeDiff],
+                ["split", t.modeSplit],
               ] as [PreviewMode, string][]
             ).map(([m, label]) => (
               <button
@@ -1015,18 +1031,18 @@ export function App() {
 
           {previewMode === "split" && (
             <div className="tool-group">
-              <span className="muted-sm">右側:</span>
+              <span className="muted-sm">{t.rightSide}</span>
               <button
                 className={`btn btn-sm ${splitRightMode === "after" ? "btn-primary" : ""}`}
                 onClick={() => setSplitRightMode("after")}
               >
-                印刷結果
+                {t.splitAfterShort}
               </button>
               <button
                 className={`btn btn-sm ${splitRightMode === "diff" ? "btn-primary" : ""}`}
                 onClick={() => setSplitRightMode("diff")}
               >
-                差分
+                {t.splitDiffShort}
               </button>
             </div>
           )}
@@ -1040,15 +1056,15 @@ export function App() {
                   : { background: "#12312a", color: "#34d399" }
               }
             >
-              {isOverviewSim ? "広域概略（拡大で2400dpi精密表示）" : "2400dpi 固定精密表示"}
+              {isOverviewSim ? t.badgeOverview : t.badgeExact}
             </span>
           )}
 
-          {tileLoading && <span className="tile-loading">計算中...</span>}
+          {tileLoading && <span className="tile-loading">{t.computing}</span>}
 
           {job && job.pages.length > 1 && (
             <div className="tool-group">
-              <span>ページ:</span>
+              <span>{t.pageLabel}</span>
               {job.pages.map((p) => (
                 <button
                   key={p.index}
@@ -1072,7 +1088,7 @@ export function App() {
         >
           {!job && (
             <div className="empty-stage">
-              <p>左側のエリアから製版データ（PDF / .ai）を読み込むか、「サンプル読込」を押してください。</p>
+              <p>{t.emptyStage}</p>
             </div>
           )}
 
@@ -1087,7 +1103,7 @@ export function App() {
                   transform: `translate(${view.panX}px, ${view.panY}px) scale(${view.scale})`,
                 }}
               >
-                <img src={renderUrl} alt="製版プレビュー" className="page-img" draggable={false} />
+                <img src={renderUrl} alt="Preview" className="page-img" draggable={false} />
               </div>
 
               {/* 1500%+ 鮮明表示＆物理シミュレーション表示タイル（非スケール独立レイヤー） */}
@@ -1149,7 +1165,6 @@ export function App() {
                   viewBox={`0 0 ${currentPage.width_mm} ${currentPage.height_mm}`}
                   preserveAspectRatio="none"
                 >
-                  {/* 白抜き（ネガ）登録枠 */}
                   {pageNegRegions.map((r, i) => {
                     const [x0, y0, x1, y1] = r.bbox;
                     const sw = Math.max(0.12, 0.5 / Math.sqrt(view.scale));
@@ -1172,13 +1187,12 @@ export function App() {
                           fontSize={Math.max(1.0, 2.8 / Math.sqrt(view.scale))}
                           fontWeight="bold"
                         >
-                          白抜き #{i + 1}
+                          {t.negLabel(i + 1)}
                         </text>
                       </g>
                     );
                   })}
 
-                  {/* ドラッグ中の白抜き仮枠 */}
                   {draftNegBox && (
                     <rect
                       x={draftNegBox[0]}
@@ -1191,7 +1205,6 @@ export function App() {
                     />
                   )}
 
-                  {/* 検出された NG / WARN 指摘枠 */}
                   {visibleFindings.map((f, idx) => {
                     const [x0, y0, x1, y1] = f.bbox;
                     const color = f.severity === "NG" ? "#ef4444" : "#f59e0b";
@@ -1238,9 +1251,9 @@ export function App() {
               {/* Before / After 縦分割比較スライダーハンドル */}
               {previewMode === "split" && (
                 <>
-                  <div className="split-badge split-badge-left">元データ (Before)</div>
+                  <div className="split-badge split-badge-left">{t.splitBadgeLeft}</div>
                   <div className="split-badge split-badge-right">
-                    {splitRightMode === "after" ? "印刷シミュレーション (After)" : "差分 (青=欠落 / 赤=潰れ)"}
+                    {splitRightMode === "after" ? t.splitBadgeRightAfter : t.splitBadgeRightDiff}
                   </div>
                   <div
                     className="split-divider"
@@ -1260,13 +1273,15 @@ export function App() {
         </div>
 
         <footer className="statusbar">
-          <div className="status-left">
-            ホイール: カーソル中心ズーム ／ ドラッグ: 画面移動 ／ 右一覧クリック: 該当箇所へ自動ズーム
-          </div>
+          <div className="status-left">{t.statusHelp}</div>
           <div className="status-right">
             <span>
-              太り: 縦{simParams.gain_v_mm} / 横{simParams.gain_h_mm}mm ・ 最小線幅: 縦
-              {simParams.min_line_v_mm} / 横{simParams.min_line_h_mm}mm
+              {t.statusParams(
+                simParams.gain_v_mm,
+                simParams.gain_h_mm,
+                simParams.min_line_v_mm,
+                simParams.min_line_h_mm
+              )}
             </span>
           </div>
         </footer>
@@ -1276,24 +1291,24 @@ export function App() {
       <aside className="panel panel-right">
         {job && currentPage && (
           <section className="section">
-            <h2>データ情報</h2>
+            <h2>{t.dataInfoSection}</h2>
             <dl className="meta-list">
-              <dt>ファイル</dt>
+              <dt>{t.fileLabel}</dt>
               <dd>{job.source_name}</dd>
-              <dt>形式</dt>
+              <dt>{t.formatLabel}</dt>
               <dd>{job.source_format.toUpperCase()}</dd>
-              <dt>サイズ</dt>
+              <dt>{t.sizeLabel}</dt>
               <dd>
                 {currentPage.width_mm.toFixed(1)} × {currentPage.height_mm.toFixed(1)} mm
               </dd>
-              <dt>パス数</dt>
+              <dt>{t.pathCountLabel}</dt>
               <dd>{currentPage.object_count}</dd>
             </dl>
           </section>
         )}
 
         <section className="section">
-          <h2>表示フィルタ</h2>
+          <h2>{t.filterSection}</h2>
           <label className="overlay-toggle">
             <input
               type="checkbox"
@@ -1301,7 +1316,7 @@ export function App() {
               onChange={(e) => setVisibleSeverities((s) => ({ ...s, NG: e.target.checked }))}
             />
             <span className="dot" style={{ background: "#ef4444" }} />
-            <span>NG：印刷不可・OCR誤読 ({ngCount})</span>
+            <span>{t.filterNg(ngCount)}</span>
           </label>
           <label className="overlay-toggle">
             <input
@@ -1310,13 +1325,13 @@ export function App() {
               onChange={(e) => setVisibleSeverities((s) => ({ ...s, WARN: e.target.checked }))}
             />
             <span className="dot" style={{ background: "#f59e0b" }} />
-            <span>予兆：画線分断・白抜き穴潰れ ({warnCount})</span>
+            <span>{t.filterWarn(warnCount)}</span>
           </label>
         </section>
 
         <section className="section findings-section">
           <div className="section-header">
-            <h2>検出一覧 ({findings.length})</h2>
+            <h2>{t.findingsSection(findings.length)}</h2>
             {job && (
               <a
                 className="btn btn-primary btn-sm"
@@ -1324,31 +1339,30 @@ export function App() {
                 target="_blank"
                 rel="noreferrer"
               >
-                PDFレポート
+                {t.pdfReport}
               </a>
             )}
           </div>
           {findings.length > 0 && (
             <div className="nav-row">
               <button className="btn btn-sm" onClick={() => stepFinding(-1)}>
-                ◀ 前の指摘
+                {t.prevFinding}
               </button>
               <button className="btn btn-sm" onClick={() => stepFinding(1)}>
-                次の指摘 ▶
+                {t.nextFinding}
               </button>
             </div>
           )}
           {findings.length === 0 ? (
             <div className="empty-findings">
-              {job
-                ? "左の「シミュレーション判定を実行」を押すと、印刷で壊れる箇所だけを抽出します。"
-                : "データを読み込んでください。"}
+              {job ? t.emptyFindingsLoaded : t.emptyFindingsIdle}
             </div>
           ) : (
             <ul className="findings-list">
               {findings.map((f, idx) => {
                 const color = f.severity === "NG" ? "#ef4444" : "#f59e0b";
                 const active = f.id === selectedFindingId;
+                const loc = localizeFinding(f, lang);
                 return (
                   <li
                     key={f.id}
@@ -1360,10 +1374,10 @@ export function App() {
                       <span className="finding-num" style={{ background: color }}>
                         {idx + 1}
                       </span>
-                      <span className={`sev sev-${f.severity}`}>{SEVERITY_LABEL[f.severity]}</span>
-                      <span className="finding-title">{f.title}</span>
+                      <span className={`sev sev-${f.severity}`}>{severityLabel(f.severity)}</span>
+                      <span className="finding-title">{loc.title}</span>
                     </div>
-                    <p className="finding-reason">{f.reason}</p>
+                    <p className="finding-reason">{loc.reason}</p>
                   </li>
                 );
               })}
