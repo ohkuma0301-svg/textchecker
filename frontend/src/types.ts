@@ -1,23 +1,28 @@
-export interface ParamSpec {
-  key: string;
-  label: string;
-  unit: string;
-  default: number;
-  min: number;
-  max: number;
-  step: number;
+export interface SimParams {
+  min_line_v_mm: number;
+  min_line_h_mm: number;
+  min_knockout_v_mm: number;
+  min_knockout_h_mm: number;
+  gain_v_mm: number;
+  gain_h_mm: number;
+  bleed_strength: number;
 }
 
-export interface CheckMeta {
+export interface PrintPreset {
   id: string;
   name: string;
-  category: string;
-  color: string;
   description: string;
-  implemented: boolean;
-  phase: number;
-  params: ParamSpec[];
+  builtin: boolean;
+  params: SimParams;
 }
+
+export interface NegativeRegion {
+  id: string;
+  page: number;
+  bbox: [number, number, number, number];
+}
+
+export type PreviewMode = "before" | "after" | "diff" | "split";
 
 export interface PageInfo {
   index: number;
@@ -73,11 +78,4 @@ export interface JobSummary {
   layers: LayerInfo[];
   alerts: AlertInfo[];
   findings?: Finding[];
-}
-
-export interface InkSample {
-  x_mm: number;
-  y_mm: number;
-  overprint: boolean;
-  inks: Record<string, number>;
 }

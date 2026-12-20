@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import secrets
 import shutil
@@ -12,8 +13,10 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+import cv2
+import numpy as np
 import pymupdf
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,10 +26,17 @@ from pydantic import BaseModel, Field
 
 from ..checks import CheckCancelled, build_default_registry
 from ..ingest import IngestError, load
-from ..ingest.manuscript import parse_manuscript_bytes
 from ..model import DocumentModel, Finding
 from ..render import SeparationSet, compose_plates, find_ghostscript, render_separations, sample_ink_values
 from ..report import build_report_pdf
+from ..sim import (
+    PresetStore,
+    SimParams,
+    get_preset_store,
+    render_diff_rgb,
+    render_sim_rgb,
+    simulate_mask,
+)
 from ..testdata import generate_package_sample
 
 
@@ -39,14 +49,21 @@ class JobState:
     # (page_index, dpi, overprint) -> SeparationSet
     separations: dict[tuple[int, int, bool], SeparationSet] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
+    last_sim_params: dict[str, Any] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     sep_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class RunChecksRequest(BaseModel):
-    enabled_checks: list[str] = Field(default_factory=list)
+    enabled_checks: list[str] = Field(default_factory=lambda: ["print_sim"])
     params: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    manuscript_text: str = ""
+
+
+class PresetSaveRequest(BaseModel):
+    id: str | None = None
+    name: str
+    description: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
 
 
 def create_app(
@@ -54,8 +71,9 @@ def create_app(
     basic_auth_user: str | None = None,
     basic_auth_pass: str | None = None,
     frontend_dist: Path | None = None,
+    preset_store: PresetStore | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="製版データ 文字・組版チェッカー API", version="0.1.0")
+    app = FastAPI(title="印刷結果シミュレーター（textchecker）API", version="0.2.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -94,6 +112,7 @@ def create_app(
     root.mkdir(parents=True, exist_ok=True)
     jobs: dict[str, JobState] = {}
     registry = build_default_registry()
+    presets = preset_store or get_preset_store()
 
     # PC デスクトップ版はメモリが潤沢なため高精細上限（4096px）、クラウド無料枠は 2200px
     max_preview_px = int(os.environ.get("TC_MAX_PREVIEW_PX", "4096" if os.environ.get("TC_DESKTOP_MODE") == "1" else "2200"))
@@ -150,17 +169,27 @@ def create_app(
     def list_checks() -> list[dict[str, Any]]:
         return [p.metadata() for p in registry.all()]
 
-    @app.post("/api/manuscript/parse")
-    async def parse_manuscript(file: UploadFile = File(...)) -> dict[str, str]:
-        """txt / docx / pdf の元原稿ファイルからテキストを抽出して返す。"""
-        if not file.filename:
-            raise HTTPException(status_code=400, detail="ファイル名が指定されていません。")
-        data = await file.read()
+    @app.get("/api/presets")
+    def list_presets() -> list[dict[str, Any]]:
+        return [p.to_dict() for p in presets.list_presets()]
+
+    @app.post("/api/presets")
+    def save_preset(req: PresetSaveRequest) -> dict[str, Any]:
         try:
-            text = parse_manuscript_bytes(data, file.filename)
-        except Exception as e:
-            raise HTTPException(status_code=422, detail=f"原稿ファイルの読み込みに失敗しました: {e}") from e
-        return {"filename": Path(file.filename).name, "text": text}
+            saved = presets.save_preset(
+                preset_id=req.id,
+                name=req.name,
+                description=req.description,
+                params=SimParams.from_dict(req.params),
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return saved.to_dict()
+
+    @app.delete("/api/presets/{preset_id}")
+    def delete_preset(preset_id: str) -> dict[str, Any]:
+        deleted = presets.delete_preset(preset_id)
+        return {"id": preset_id, "deleted": deleted, "presets": [p.to_dict() for p in presets.list_presets()]}
 
     @app.post("/api/jobs")
     async def upload_job(file: UploadFile = File(...)) -> dict[str, Any]:
@@ -215,12 +244,12 @@ def create_app(
         if not job:
             raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
         job.cancel_event.clear()
+        job.last_sim_params = dict(req.params.get("print_sim", {}))
         try:
             job.findings = registry.run_selected(
                 job.doc,
-                enabled_ids=req.enabled_checks,
+                enabled_ids=req.enabled_checks or ["print_sim"],
                 params_by_check=req.params,
-                manuscript_text=req.manuscript_text,
                 cancel_event=job.cancel_event,
             )
             return {
@@ -297,6 +326,125 @@ def create_app(
             png_bytes = pix.tobytes("png")
         return Response(content=png_bytes, media_type="image/png")
 
+    @app.get("/api/jobs/{job_id}/pages/{page_idx}/sim-crop")
+    def render_sim_crop(
+        job_id: str,
+        page_idx: int,
+        x0: float = Query(...),
+        y0: float = Query(...),
+        x1: float = Query(...),
+        y1: float = Query(...),
+        mode: Literal["before", "after", "diff"] = Query("after"),
+        min_line_v_mm: float = Query(0.05),
+        min_line_h_mm: float = Query(0.05),
+        min_knockout_v_mm: float = Query(0.08),
+        min_knockout_h_mm: float = Query(0.08),
+        gain_v_mm: float = Query(0.015),
+        gain_h_mm: float = Query(0.015),
+        bleed_strength: float = Query(0.35),
+        neg_boxes: str | None = Query(None, description="JSON 配列 [[x0,y0,x1,y1], ...]"),
+        max_px: int = Query(1600, ge=256, le=2400),
+    ) -> Response:
+        """表示領域だけをオンデマンドで高解像度物理シミュレーションして PNG で返す。"""
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        if page_idx < 0 or page_idx >= len(job.doc.pages):
+            raise HTTPException(status_code=404, detail="ページが存在しません。")
+
+        pg = job.doc.pages[page_idx]
+        cx0 = max(0.0, min(pg.width_mm, x0))
+        cy0 = max(0.0, min(pg.height_mm, y0))
+        cx1 = max(cx0 + 0.2, min(pg.width_mm, x1))
+        cy1 = max(cy0 + 0.2, min(pg.height_mm, y1))
+
+        mm_to_pt = 72.0 / 25.4
+        long_mm = max(cx1 - cx0, cy1 - cy0, 0.2)
+        dpi = max(150, min(2400, int((max_px * 25.4) / long_mm)))
+
+        if mode == "before":
+            clip = pymupdf.Rect(cx0 * mm_to_pt, cy0 * mm_to_pt, cx1 * mm_to_pt, cy1 * mm_to_pt)
+            with pymupdf.open(job.pdf_path) as src:
+                pix = src[page_idx].get_pixmap(clip=clip, dpi=dpi, alpha=False)
+                return Response(content=pix.tobytes("png"), media_type="image/png")
+
+        sim_params = SimParams(
+            min_line_v_mm=min_line_v_mm,
+            min_line_h_mm=min_line_h_mm,
+            min_knockout_v_mm=min_knockout_v_mm,
+            min_knockout_h_mm=min_knockout_h_mm,
+            gain_v_mm=gain_v_mm,
+            gain_h_mm=gain_h_mm,
+            bleed_strength=bleed_strength,
+        ).clamped()
+
+        pad_mm = min(1.5, max(0.25, max(sim_params.gain_v_mm, sim_params.gain_h_mm) * 2.5 + 0.15))
+        px0 = max(0.0, cx0 - pad_mm)
+        py0 = max(0.0, cy0 - pad_mm)
+        px1 = min(pg.width_mm, cx1 + pad_mm)
+        py1 = min(pg.height_mm, cy1 + pad_mm)
+
+        clip_pad = pymupdf.Rect(px0 * mm_to_pt, py0 * mm_to_pt, px1 * mm_to_pt, py1 * mm_to_pt)
+        with pymupdf.open(job.pdf_path) as src:
+            pix = src[page_idx].get_pixmap(clip=clip_pad, dpi=dpi, alpha=False)
+            rgb_full = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+            if pix.n > 3:
+                rgb_full = rgb_full[:, :, :3]
+
+        gray = cv2.cvtColor(rgb_full, cv2.COLOR_RGB2GRAY)
+        ink_mask = (gray < 215).astype(np.uint8)
+
+        res = simulate_mask(ink_mask, sim_params, dpi=float(dpi), negative=False)
+
+        # 白抜き指定領域が重なる場合は該当矩形のみネガシミュレーションで上書き
+        if neg_boxes:
+            try:
+                parsed_boxes = json.loads(neg_boxes)
+            except Exception:
+                parsed_boxes = []
+            if isinstance(parsed_boxes, list):
+                h_px, w_px = ink_mask.shape
+                span_x = max(px1 - px0, 1e-6)
+                span_y = max(py1 - py0, 1e-6)
+                for b in parsed_boxes:
+                    if not isinstance(b, (list, tuple)) or len(b) != 4:
+                        continue
+                    bx0, by0, bx1, by1 = sorted([float(b[0]), float(b[2])])[0], sorted([float(b[1]), float(b[3])])[0], sorted([float(b[0]), float(b[2])])[1], sorted([float(b[1]), float(b[3])])[1]
+                    ix0 = max(0, int(round(((bx0 - px0) / span_x) * w_px)))
+                    iy0 = max(0, int(round(((by0 - py0) / span_y) * h_px)))
+                    ix1 = min(w_px, int(round(((bx1 - px0) / span_x) * w_px)))
+                    iy1 = min(h_px, int(round(((by1 - py0) / span_y) * h_px)))
+                    if ix1 - ix0 >= 4 and iy1 - iy0 >= 4:
+                        sub_res = simulate_mask(
+                            ink_mask[iy0:iy1, ix0:ix1],
+                            sim_params,
+                            dpi=float(dpi),
+                            negative=True,
+                        )
+                        res.after[iy0:iy1, ix0:ix1] = sub_res.after
+                        res.haze[iy0:iy1, ix0:ix1] = sub_res.haze
+                        res.dropout[iy0:iy1, ix0:ix1] = sub_res.dropout
+                        res.fill_in[iy0:iy1, ix0:ix1] = sub_res.fill_in
+
+        # 余白をトリミングして要求された [cx0, cy0, cx1, cy1] と厳密一致させる
+        h_px, w_px = ink_mask.shape
+        span_x = max(px1 - px0, 1e-6)
+        span_y = max(py1 - py0, 1e-6)
+        tx0 = max(0, min(w_px - 1, int(round(((cx0 - px0) / span_x) * w_px))))
+        ty0 = max(0, min(h_px - 1, int(round(((cy0 - py0) / span_y) * h_px))))
+        tx1 = max(tx0 + 1, min(w_px, int(round(((cx1 - px0) / span_x) * w_px))))
+        ty1 = max(ty0 + 1, min(h_px, int(round(((cy1 - py0) / span_y) * h_px))))
+
+        if mode == "after":
+            out_rgb = render_sim_rgb(res)[ty0:ty1, tx0:tx1]
+        else:
+            out_rgb = render_diff_rgb(res)[ty0:ty1, tx0:tx1]
+
+        ok, enc = cv2.imencode(".png", cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR))
+        if not ok:
+            raise HTTPException(status_code=500, detail="シミュレーション画像のエンコードに失敗しました。")
+        return Response(content=enc.tobytes(), media_type="image/png")
+
     @app.get("/api/jobs/{job_id}/pages/{page_idx}/ink")
     def get_ink_at(
         job_id: str,
@@ -326,7 +474,13 @@ def create_app(
             eff_dpi = _effective_dpi(p.width_mm, p.height_mm, 150)
             if (p.index, eff_dpi, True) in job.separations:
                 seps_by_page[p.index] = job.separations[(p.index, eff_dpi, True)]
-        pdf_bytes = build_report_pdf(job.pdf_path, job.doc, job.findings, separations=seps_by_page)
+        pdf_bytes = build_report_pdf(
+            job.pdf_path,
+            job.doc,
+            job.findings,
+            separations=seps_by_page,
+            sim_params=job.last_sim_params or None,
+        )
         stem = Path(job.doc.source_name).stem
         return Response(
             content=pdf_bytes,

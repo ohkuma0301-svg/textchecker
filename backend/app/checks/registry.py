@@ -1,9 +1,7 @@
 """チェックプラグインの登録レジストリ。
 
 登録チェック:
-1. stroke_gap: 線幅・白抜き部分の計測判定（mm）
-2. dakuten_punct: 半濁点・句読点・濁点の異常検出
-3. manuscript_diff: 元原稿とのテキスト照合
+1. print_sim: 印刷結果シミュレーション判定（Before vs After 3基準比較）
 """
 
 from __future__ import annotations
@@ -12,9 +10,7 @@ import threading
 
 from ..model import DocumentModel, Finding
 from .base import CheckContext, CheckPlugin
-from .dakuten_punct import DakutenPunctCheck
-from .manuscript_diff import ManuscriptDiffCheck
-from .stroke_gap import StrokeGapCheck
+from .print_sim import PrintSimCheck
 
 
 class CheckRegistry:
@@ -61,7 +57,5 @@ class CheckRegistry:
 
 def build_default_registry() -> CheckRegistry:
     reg = CheckRegistry()
-    reg.register(StrokeGapCheck())
-    reg.register(DakutenPunctCheck())
-    reg.register(ManuscriptDiffCheck())
+    reg.register(PrintSimCheck())
     return reg

@@ -671,3 +671,263 @@ body {
   color: #a5d6a7;
   font-family: inherit;
 }
+
+
+/* === 印刷結果シミュレーター専用スタイル === */
+.alert-info {
+  background: #172a3a;
+  border: 1px solid #0288d1;
+  color: #b3e5fc;
+}
+
+.preset-select {
+  width: 100%;
+  background: #14171c;
+  color: #e6e8ec;
+  border: 1px solid #3f4654;
+  border-radius: 5px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.preset-desc {
+  font-size: 11px;
+  color: #9aa3b2;
+  line-height: 1.35;
+}
+
+.preset-actions {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.preset-new-row {
+  display: flex;
+  gap: 6px;
+}
+
+.preset-name-input {
+  flex: 1;
+  background: #14171c;
+  color: #e6e8ec;
+  border: 1px solid #3f4654;
+  border-radius: 5px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.sim-param-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sim-param-group {
+  background: #181b21;
+  border: 1px solid #2e323c;
+  border-radius: 6px;
+  padding: 7px 8px;
+}
+
+.sim-param-title {
+  font-size: 11px;
+  color: #b0b8c5;
+  margin-bottom: 5px;
+}
+
+.sim-param-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.sim-param-pair label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.sim-param-pair input {
+  width: 58px;
+  background: #111318;
+  color: #e6e8ec;
+  border: 1px solid #3f4654;
+  border-radius: 4px;
+  padding: 3px 5px;
+  font-size: 12px;
+  text-align: right;
+}
+
+.sim-param-pair em {
+  font-style: normal;
+  color: #8b94a5;
+  font-size: 10px;
+}
+
+.bleed-slider {
+  width: 100%;
+  accent-color: #1976d2;
+}
+
+.neg-hint {
+  font-size: 11px;
+  color: #67e8f9;
+  background: #0f2933;
+  border: 1px solid #0891b2;
+  border-radius: 5px;
+  padding: 5px 7px;
+}
+
+.muted-sm {
+  font-size: 11px;
+  color: #8b94a5;
+}
+
+.neg-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.neg-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: #181b21;
+  border: 1px solid #2e323c;
+  border-radius: 5px;
+  padding: 3px 6px;
+}
+
+.neg-focus-btn {
+  background: none;
+  border: none;
+  color: #67e8f9;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 0;
+  text-align: left;
+  flex: 1;
+}
+
+.run-footer {
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+.btn-block {
+  width: 100%;
+  justify-content: center;
+  padding: 9px 12px;
+  font-weight: 600;
+}
+
+.mode-tabs {
+  display: inline-flex;
+  background: #14171c;
+  border: 1px solid #383e4d;
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.mode-tab {
+  background: transparent;
+  color: #b0b8c5;
+  border: none;
+  border-radius: 4px;
+  padding: 4px 9px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.mode-tab:hover:not(:disabled) {
+  color: #fff;
+  background: #252a34;
+}
+
+.mode-tab.active {
+  background: #1976d2;
+  color: #fff;
+  font-weight: 600;
+}
+
+.mode-tab:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.tile-loading {
+  font-size: 11px;
+  color: #90caf9;
+}
+
+.stage.drawing-neg {
+  cursor: crosshair;
+}
+
+.canvas-transform.overlay-only {
+  background: transparent;
+  box-shadow: none;
+  pointer-events: none;
+}
+
+.canvas-transform.overlay-only .finding-box {
+  pointer-events: auto;
+}
+
+.split-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(0, 0, 0, 0.7);
+  cursor: ew-resize;
+  z-index: 30;
+}
+
+.split-handle {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: #0284c7;
+  color: #fff;
+  border: 2px solid #e0f2fe;
+  border-radius: 99px;
+  padding: 5px 9px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  user-select: none;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+}
+
+.split-badge {
+  position: absolute;
+  top: 10px;
+  z-index: 25;
+  padding: 3px 9px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.82);
+  color: #f1f5f9;
+  border: 1px solid #475569;
+  pointer-events: none;
+}
+
+.split-badge-left {
+  left: 12px;
+}
+
+.split-badge-right {
+  right: 12px;
+}

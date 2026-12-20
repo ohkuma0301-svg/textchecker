@@ -24,12 +24,20 @@ def test_report_pdf_export_api(tmp_path: Path):
     assert r_sample.status_code == 200
     job_id = r_sample.json()["job_id"]
 
-    # 線幅・白抜き部分 + 半濁点・句読点チェック を実行
+    # 印刷結果シミュレーション（段ボール過酷条件で検出を発生させる）を実行
     r_run = client.post(
         f"/api/jobs/{job_id}/run",
         json={
-            "enabled_checks": ["stroke_gap", "dakuten_punct"],
-            "params": {"stroke_gap": {"stroke_ng_mm": 0.08, "gap_ng_mm": 0.10}},
+            "enabled_checks": ["print_sim"],
+            "params": {
+                "print_sim": {
+                    "min_line_v_mm": 0.25,
+                    "min_line_h_mm": 0.25,
+                    "gain_v_mm": 0.09,
+                    "gain_h_mm": 0.11,
+                    "bleed_strength": 0.8,
+                }
+            },
         },
     )
     assert r_run.status_code == 200

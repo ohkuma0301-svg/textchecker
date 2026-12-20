@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,7 @@ ROOT = Path(__file__).resolve().parent
 BACKEND = ROOT / "backend"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 TOOLS_GS = ROOT / "tools" / "gs"
-DIST_DIR = ROOT / "dist"
+DIST_DIR = ROOT / os.environ.get("TC_DIST_DIR", "dist")
 BUILD_DIR = ROOT / "build"
 
 

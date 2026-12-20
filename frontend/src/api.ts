@@ -1,4 +1,4 @@
-import type { CheckMeta, Finding, InkSample, JobSummary } from "./types";
+import type { Finding, JobSummary, NegativeRegion, PrintPreset, SimParams } from "./types";
 
 export class ApiError extends Error {
   code?: string;
@@ -28,8 +28,29 @@ async function handleJson<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function fetchChecks(): Promise<CheckMeta[]> {
-  return handleJson<CheckMeta[]>(await fetch("/api/checks"));
+export async function fetchPresets(): Promise<PrintPreset[]> {
+  return handleJson<PrintPreset[]>(await fetch("/api/presets"));
+}
+
+export async function savePreset(payload: {
+  id?: string;
+  name: string;
+  description?: string;
+  params: SimParams;
+}): Promise<PrintPreset> {
+  return handleJson<PrintPreset>(
+    await fetch("/api/presets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  );
+}
+
+export async function deletePreset(
+  presetId: string
+): Promise<{ id: string; deleted: boolean; presets: PrintPreset[] }> {
+  return handleJson(await fetch(`/api/presets/${encodeURIComponent(presetId)}`, { method: "DELETE" }));
 }
 
 export async function uploadFile(file: File): Promise<JobSummary> {
@@ -38,23 +59,14 @@ export async function uploadFile(file: File): Promise<JobSummary> {
   return handleJson<JobSummary>(await fetch("/api/jobs", { method: "POST", body: form }));
 }
 
-export async function parseManuscriptFile(file: File): Promise<{ filename: string; text: string }> {
-  const form = new FormData();
-  form.append("file", file);
-  return handleJson<{ filename: string; text: string }>(
-    await fetch("/api/manuscript/parse", { method: "POST", body: form })
-  );
-}
-
 export async function loadSampleJob(): Promise<JobSummary> {
   return handleJson<JobSummary>(await fetch("/api/jobs/sample", { method: "POST" }));
 }
 
-export async function runChecks(
+export async function runPrintSim(
   jobId: string,
-  enabledChecks: string[],
-  params: Record<string, Record<string, number>>,
-  manuscriptText = "",
+  simParams: SimParams,
+  negativeRegions: NegativeRegion[],
   signal?: AbortSignal
 ): Promise<{ job_id: string; cancelled?: boolean; findings: Finding[] }> {
   return handleJson(
@@ -63,9 +75,13 @@ export async function runChecks(
       headers: { "Content-Type": "application/json" },
       signal,
       body: JSON.stringify({
-        enabled_checks: enabledChecks,
-        params,
-        manuscript_text: manuscriptText,
+        enabled_checks: ["print_sim"],
+        params: {
+          print_sim: {
+            ...simParams,
+            negative_regions: negativeRegions.map((r) => ({ page: r.page, bbox: r.bbox })),
+          },
+        },
       }),
     })
   );
@@ -75,50 +91,41 @@ export async function cancelChecks(jobId: string): Promise<void> {
   await fetch(`/api/jobs/${jobId}/cancel`, { method: "POST" }).catch(() => {});
 }
 
-export function buildRenderUrl(
-  jobId: string,
-  pageIdx: number,
-  opts: { overprint: boolean; plates: string[] | null; grayscale: boolean; dpi?: number }
-): string {
-  const q = new URLSearchParams();
-  q.set("overprint", String(opts.overprint));
-  q.set("grayscale", String(opts.grayscale));
-  q.set("dpi", String(opts.dpi ?? 150));
-  if (opts.plates !== null) {
-    q.set("plates", opts.plates.join(","));
-  }
+export function buildRenderUrl(jobId: string, pageIdx: number, dpi = 150): string {
+  const q = new URLSearchParams({
+    overprint: "true",
+    grayscale: "false",
+    dpi: String(dpi),
+  });
   return `/api/jobs/${jobId}/pages/${pageIdx}/render?${q.toString()}`;
 }
 
-export function buildCropUrl(
+export function buildSimCropUrl(
   jobId: string,
   pageIdx: number,
   box: { x0: number; y0: number; x1: number; y1: number },
-  maxPx = 1400
+  mode: "before" | "after" | "diff",
+  simParams: SimParams,
+  negBoxes: [number, number, number, number][],
+  maxPx = 1600
 ): string {
   const q = new URLSearchParams({
     x0: box.x0.toFixed(3),
     y0: box.y0.toFixed(3),
     x1: box.x1.toFixed(3),
     y1: box.y1.toFixed(3),
+    mode,
+    min_line_v_mm: String(simParams.min_line_v_mm),
+    min_line_h_mm: String(simParams.min_line_h_mm),
+    min_knockout_v_mm: String(simParams.min_knockout_v_mm),
+    min_knockout_h_mm: String(simParams.min_knockout_h_mm),
+    gain_v_mm: String(simParams.gain_v_mm),
+    gain_h_mm: String(simParams.gain_h_mm),
+    bleed_strength: String(simParams.bleed_strength),
     max_px: String(maxPx),
   });
-  return `/api/jobs/${jobId}/pages/${pageIdx}/crop?${q.toString()}`;
-}
-
-export async function fetchInkAt(
-  jobId: string,
-  pageIdx: number,
-  xMm: number,
-  yMm: number,
-  overprint: boolean,
-  dpi = 150
-): Promise<InkSample> {
-  const q = new URLSearchParams({
-    x_mm: xMm.toFixed(2),
-    y_mm: yMm.toFixed(2),
-    overprint: String(overprint),
-    dpi: String(dpi),
-  });
-  return handleJson<InkSample>(await fetch(`/api/jobs/${jobId}/pages/${pageIdx}/ink?${q.toString()}`));
+  if (negBoxes.length > 0) {
+    q.set("neg_boxes", JSON.stringify(negBoxes));
+  }
+  return `/api/jobs/${jobId}/pages/${pageIdx}/sim-crop?${q.toString()}`;
 }

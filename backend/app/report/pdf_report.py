@@ -19,18 +19,15 @@ from ..testdata.fonts import find_font
 MM_TO_PT = 72.0 / 25.4
 
 CATEGORY_RGB: dict[str, tuple[float, float, float]] = {
-    "stroke_gap": (0.98, 0.55, 0.00),
-    "dakuten_punct": (0.91, 0.12, 0.39),
-    "manuscript_diff": (0.26, 0.63, 0.28),
+    "print_sim_ng": (0.94, 0.27, 0.27),
+    "print_sim_warn": (0.96, 0.62, 0.04),
 }
 
-SEV_JA = {"NG": "NG", "WARN": "要注意", "REVIEW": "要目視", "INFO": "情報"}
+SEV_JA = {"NG": "NG", "WARN": "予兆", "REVIEW": "要確認", "INFO": "情報"}
 
 
 def _rgb_for_finding(f: Finding) -> tuple[float, float, float]:
-    if f.check_id == "overprint_map" and f.extra.get("state") == "knockout":
-        return (0.00, 0.67, 0.76)
-    return CATEGORY_RGB.get(f.category, (0.90, 0.22, 0.21))
+    return CATEGORY_RGB.get(f.category, (0.94, 0.27, 0.27))
 
 
 def _page_preview_png(
@@ -55,6 +52,7 @@ def build_report_pdf(
     doc: DocumentModel,
     findings: list[Finding],
     separations: dict[int, SeparationSet] | None = None,
+    sim_params: dict | None = None,
 ) -> bytes:
     """指摘オーバーレイ付きプレビュー＋指摘一覧の PDF バイト列を生成する。"""
     out = pymupdf.open()
@@ -89,11 +87,20 @@ def build_report_pdf(
     inks_str = ", ".join(doc.inks.keys())
     summary_pg.insert_text((36, y), f"検出版: {inks_str}", fontname=font_name, fontsize=9, color=(0.25, 0.25, 0.3))
     y += 16
+    if sim_params:
+        cond_str = (
+            f"印刷条件: 最小線幅 縦{sim_params.get('min_line_v_mm', '-')} / 横{sim_params.get('min_line_h_mm', '-')}mm"
+            f"  |  最小抜き幅 縦{sim_params.get('min_knockout_v_mm', '-')} / 横{sim_params.get('min_knockout_h_mm', '-')}mm"
+            f"  |  太り 縦{sim_params.get('gain_v_mm', '-')} / 横{sim_params.get('gain_h_mm', '-')}mm"
+            f"  |  滲み {sim_params.get('bleed_strength', '-')}"
+        )
+        summary_pg.insert_text((36, y), cond_str, fontname=font_name, fontsize=8.5, color=(0.2, 0.25, 0.35))
+        y += 15
 
     counts = {k: sum(1 for f in findings if f.severity == k) for k in ("NG", "WARN", "REVIEW", "INFO")}
     summary_pg.insert_text(
         (36, y),
-        f"検出件数: 合計 {len(findings)} 件（NG: {counts['NG']} / 要注意: {counts['WARN']} / 要目視: {counts['REVIEW']} / 情報: {counts['INFO']}）",
+        f"検出件数: 合計 {len(findings)} 件（NG: {counts['NG']} / 予兆: {counts['WARN']}）",
         fontname=font_name,
         fontsize=10,
         color=(0.75, 0.12, 0.12) if counts["NG"] > 0 else (0.1, 0.4, 0.2),
