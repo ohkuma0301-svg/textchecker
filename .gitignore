@@ -11,3 +11,5 @@ mangoprint-jp/
 build/
 *.spec
 .pytest_cache/
+
+release-desktop/

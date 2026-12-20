@@ -96,8 +96,8 @@ def _step_a_dropout(
             return ink_mask.copy(), np.zeros_like(ink_mask)
         after_a = _anisotropic_open(ink_mask, kx, ky)
 
-        kx_hi = max(kx + 1, int(round(params.min_line_v_mm * 1.25 * px_per_mm))) if kx > 1 else 1
-        ky_hi = max(ky + 1, int(round(params.min_line_h_mm * 1.25 * px_per_mm))) if ky > 1 else 1
+        kx_hi = max(kx + 1, int(round(params.min_line_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
+        ky_hi = max(ky + 1, int(round(params.min_line_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
         strict = _anisotropic_open(ink_mask, kx_hi, ky_hi)
         haze = ((after_a > 0) & (strict == 0)).astype(np.uint8)
         return after_a, haze
@@ -110,8 +110,8 @@ def _step_a_dropout(
         return ink_mask.copy(), np.zeros_like(ink_mask)
 
     white_after = _anisotropic_open(white_mask, kx, ky)
-    kx_hi = max(kx + 1, int(round(params.min_knockout_v_mm * 1.25 * px_per_mm))) if kx > 1 else 1
-    ky_hi = max(ky + 1, int(round(params.min_knockout_h_mm * 1.25 * px_per_mm))) if ky > 1 else 1
+    kx_hi = max(kx + 1, int(round(params.min_knockout_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
+    ky_hi = max(ky + 1, int(round(params.min_knockout_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
     white_strict = _anisotropic_open(white_mask, kx_hi, ky_hi)
 
     after_a = (1 - white_after).astype(np.uint8)
@@ -222,25 +222,36 @@ def render_sim_rgb(
     paper_rgb: tuple[int, int, int] = (255, 255, 255),
     world_origin_px: tuple[int, int] = (0, 0),
 ) -> np.ndarray:
-    """印刷シミュレーション結果の RGB 画像を生成する（境界カスレ帯はワールド座標固定のかすれ調で表現）。"""
+    """印刷シミュレーション結果の RGB 画像を生成する（境界カスレ帯は一目で分かる極端な途切れ・かすれ表現）。"""
     h, w = result.after.shape
     out = np.empty((h, w, 3), dtype=np.uint8)
     out[:, :] = paper_rgb
     out[result.after > 0] = ink_rgb
 
-    # 境界カスレ帯（1.0x〜1.25x）を視覚的にかすれ表現（ワールド座標固定でズーム・パンしても揺れない）
+    # 境界カスレ帯（1.0x〜1.45x）をベタ潰れと明確に区別できるよう、強い白抜け途切れ＋薄い掠れインキで表現
     if np.any(result.haze):
         ox, oy = world_origin_px
-        yy = np.arange(oy, oy + h, dtype=np.int32)[:, None]
-        xx = np.arange(ox, ox + w, dtype=np.int32)[None, :]
-        speckle = (((xx // 2) + (yy // 2)) % 2 == 0) & (((xx + yy * 3) % 3) != 0)
-        haze_mask = (result.haze > 0) & speckle
+        yy = np.arange(oy, oy + h, dtype=np.int64)[:, None]
+        xx = np.arange(ox, ox + w, dtype=np.int64)[None, :]
+        # ワールド座標固定のマルチスケール途切れハッシュ（ズーム・パン・タイル境界でも完全連続）
+        bx = xx // 3
+        by = yy // 3
+        coarse_hash = ((bx * 73856093) ^ (by * 19349663)) & 0xFF
+        fine_hash = ((xx * 83492791) ^ (yy * 49979687)) & 0xFF
+
         if not result.negative:
-            blend = tuple(int(ink_rgb[c] * 0.45 + paper_rgb[c] * 0.55) for c in range(3))
-            out[haze_mask & (result.after > 0)] = blend
+            target = (result.haze > 0) & (result.after > 0)
+            # 約 68% を紙白へ完全に飛ばし、約 22% を薄グレー掠れ、約 10% のみインキ粒を残す
+            pale_ink = tuple(int(ink_rgb[c] * 0.32 + paper_rgb[c] * 0.68) for c in range(3))
+            mid_ink = tuple(int(ink_rgb[c] * 0.62 + paper_rgb[c] * 0.38) for c in range(3))
+            out[target] = paper_rgb
+            out[target & (coarse_hash < 92) & (fine_hash < 165)] = pale_ink
+            out[target & (coarse_hash < 42) & (fine_hash < 110)] = mid_ink
         else:
-            blend = tuple(int(ink_rgb[c] * 0.35 + paper_rgb[c] * 0.65) for c in range(3))
-            out[haze_mask & (result.after == 0)] = blend
+            target = (result.haze > 0) & (result.after == 0)
+            # 白抜きカスレ: 白抜き内部へインキがまだらに侵入して詰まりかける表現
+            clog_ink = tuple(int(ink_rgb[c] * 0.72 + paper_rgb[c] * 0.28) for c in range(3))
+            out[target & (coarse_hash < 155)] = clog_ink
 
     return out
 
@@ -251,15 +262,18 @@ def render_diff_rgb(
     paper_rgb: tuple[int, int, int] = (252, 252, 254),
     kept_rgb: tuple[int, int, int] = (35, 38, 46),
     dropout_rgb: tuple[int, int, int] = (37, 99, 235),   # 青 (#2563EB): 欠落
+    haze_rgb: tuple[int, int, int] = (96, 165, 250),     # 水色 (#60A5FA): カスレ危険域
     fill_in_rgb: tuple[int, int, int] = (239, 68, 68),   # 赤 (#EF4444): 潰れ・太り
 ) -> np.ndarray:
-    """差分オーバーレイ RGB 画像を生成する（欠落=青、潰れ・太り=赤、正常保持=濃灰）。"""
+    """差分オーバーレイ RGB 画像を生成する（欠落=青、カスレ危険域=水色、潰れ・太り=赤、正常保持=濃灰）。"""
     h, w = result.before.shape
     out = np.empty((h, w, 3), dtype=np.uint8)
     out[:, :] = paper_rgb
 
     kept = (result.before > 0) & (result.after > 0)
     out[kept] = kept_rgb
+    if np.any(result.haze):
+        out[kept & (result.haze > 0)] = haze_rgb
     out[result.dropout > 0] = dropout_rgb
     out[result.fill_in > 0] = fill_in_rgb
     return out

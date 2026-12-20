@@ -75,9 +75,10 @@ def _colorize_packed_state(
 
     if mode == "diff":
         out[:, :] = (252, 252, 254)
-        out[(state == STATE_KEPT) | (state == STATE_HAZE_POS)] = (35, 38, 46)
-        out[state == STATE_DROPOUT] = (37, 99, 235)   # 青: 欠落
-        out[state == STATE_FILL_IN] = (239, 68, 68)   # 赤: 潰れ・太り
+        out[state == STATE_KEPT] = (35, 38, 46)
+        out[state == STATE_HAZE_POS] = (96, 165, 250)  # 水色: カスレ危険域
+        out[state == STATE_DROPOUT] = (37, 99, 235)    # 青: 欠落
+        out[state == STATE_FILL_IN] = (239, 68, 68)    # 赤: 潰れ・太り
         return out
 
     # mode == "after"
@@ -91,16 +92,25 @@ def _colorize_packed_state(
     has_haze_neg = np.any(state == STATE_HAZE_NEG)
     if has_haze_pos or has_haze_neg:
         ox, oy = world_origin_px
-        yy = np.arange(oy, oy + h, dtype=np.int32)[:, None]
-        xx = np.arange(ox, ox + w, dtype=np.int32)[None, :]
-        # ワールド座標固定のかすれパターン（ズーム・パン・タイル境界を跨いでも連続・不変）
-        speckle = (((xx // 2) + (yy // 2)) % 2 == 0) & (((xx + yy * 3) % 3) != 0)
+        yy = np.arange(oy, oy + h, dtype=np.int64)[:, None]
+        xx = np.arange(ox, ox + w, dtype=np.int64)[None, :]
+        # ワールド座標固定のマルチスケール途切れパターン（ベタ潰れと一目で区別できる強いカスレ表現）
+        bx = xx // 3
+        by = yy // 3
+        coarse_hash = ((bx * 73856093) ^ (by * 19349663)) & 0xFF
+        fine_hash = ((xx * 83492791) ^ (yy * 49979687)) & 0xFF
+
         if has_haze_pos:
-            blend_pos = tuple(int(ink_rgb[c] * 0.45 + paper_rgb[c] * 0.55) for c in range(3))
-            out[(state == STATE_HAZE_POS) & speckle] = blend_pos
+            target = state == STATE_HAZE_POS
+            pale_ink = tuple(int(ink_rgb[c] * 0.32 + paper_rgb[c] * 0.68) for c in range(3))
+            mid_ink = tuple(int(ink_rgb[c] * 0.62 + paper_rgb[c] * 0.38) for c in range(3))
+            out[target] = paper_rgb
+            out[target & (coarse_hash < 92) & (fine_hash < 165)] = pale_ink
+            out[target & (coarse_hash < 42) & (fine_hash < 110)] = mid_ink
         if has_haze_neg:
-            blend_neg = tuple(int(ink_rgb[c] * 0.35 + paper_rgb[c] * 0.65) for c in range(3))
-            out[(state == STATE_HAZE_NEG) & speckle] = blend_neg
+            target = state == STATE_HAZE_NEG
+            clog_ink = tuple(int(ink_rgb[c] * 0.72 + paper_rgb[c] * 0.28) for c in range(3))
+            out[target & (coarse_hash < 155)] = clog_ink
 
     return out
 
