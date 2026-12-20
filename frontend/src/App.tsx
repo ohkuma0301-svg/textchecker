@@ -972,11 +972,11 @@ export function App() {
       {/* 中央プレビュー */}
       <main className="preview-area">
         <header className="toolbar">
-          <div className="toolbar-group">
+          <div className="tool-group">
             <button className="btn btn-sm" onClick={() => zoomByFactor(1 / 1.35)} disabled={!job}>
               −
             </button>
-            <span className="zoom-label">{Math.round(view.scale * 100)}%</span>
+            <span className="zoom-val">{Math.round(view.scale * 100)}%</span>
             <button className="btn btn-sm" onClick={() => zoomByFactor(1.35)} disabled={!job}>
               ＋
             </button>
@@ -1006,7 +1006,7 @@ export function App() {
           </div>
 
           {previewMode === "split" && (
-            <div className="toolbar-group">
+            <div className="tool-group">
               <span className="muted-sm">右側:</span>
               <button
                 className={`btn btn-sm ${splitRightMode === "after" ? "btn-primary" : ""}`}
@@ -1026,7 +1026,7 @@ export function App() {
           {tileLoading && <span className="tile-loading">計算中...</span>}
 
           {job && job.pages.length > 1 && (
-            <div className="toolbar-group">
+            <div className="tool-group">
               <span>ページ:</span>
               {job.pages.map((p) => (
                 <button
@@ -1043,7 +1043,7 @@ export function App() {
 
         <div
           ref={stageRef}
-          className={`stage ${isPanning ? "panning" : ""} ${drawNegMode ? "drawing-neg" : ""}`}
+          className={`stage ${job && !drawNegMode ? "pannable" : ""} ${isPanning ? "panning" : ""} ${drawNegMode ? "drawing-neg" : ""}`}
           onMouseDown={handleStageMouseDown}
           onMouseMove={handleStageMouseMove}
           onMouseUp={endInteraction}
@@ -1057,16 +1057,16 @@ export function App() {
 
           {job && currentPage && renderUrl && (
             <>
-              {/* ベースドキュメント（軽量 PyMuPDF 全体画像 + オーバーレイSVG） */}
+              {/* ベースドキュメント（軽量 PyMuPDF 全体画像） */}
               <div
-                className={`canvas-transform ${animateView ? "animate" : ""}`}
+                className={`canvas-wrap ${animateView ? "smooth-transform" : ""}`}
                 style={{
                   width: docW,
                   height: docH,
                   transform: `translate(${view.panX}px, ${view.panY}px) scale(${view.scale})`,
                 }}
               >
-                <img src={renderUrl} alt="製版プレビュー" className="page-image" draggable={false} />
+                <img src={renderUrl} alt="製版プレビュー" className="page-img" draggable={false} />
               </div>
 
               {/* 1500%+ 鮮明表示＆物理シミュレーション表示タイル（非スケール独立レイヤー） */}
@@ -1076,7 +1076,7 @@ export function App() {
                     <img
                       src={tile.beforeUrl}
                       alt=""
-                      className="hires-tile"
+                      className={`hires-tile-screen ${animateView ? "smooth-pos" : ""}`}
                       draggable={false}
                       style={tileStyle}
                     />
@@ -1085,7 +1085,7 @@ export function App() {
                     <img
                       src={tile.simUrl}
                       alt=""
-                      className="hires-tile"
+                      className={`hires-tile-screen ${animateView ? "smooth-pos" : ""}`}
                       draggable={false}
                       style={tileStyle}
                     />
@@ -1095,14 +1095,14 @@ export function App() {
                       <img
                         src={tile.beforeUrl}
                         alt=""
-                        className="hires-tile"
+                        className={`hires-tile-screen ${animateView ? "smooth-pos" : ""}`}
                         draggable={false}
                         style={tileStyle}
                       />
                       <img
                         src={tile.simUrl}
                         alt=""
-                        className="hires-tile"
+                        className={`hires-tile-screen ${animateView ? "smooth-pos" : ""}`}
                         draggable={false}
                         style={{
                           ...tileStyle,
@@ -1116,7 +1116,7 @@ export function App() {
 
               {/* 指摘枠・白抜き領域オーバーレイ（常に最前面に鮮明表示） */}
               <div
-                className={`canvas-transform overlay-only ${animateView ? "animate" : ""}`}
+                className={`overlay-wrap ${animateView ? "smooth-transform" : ""}`}
                 style={{
                   width: docW,
                   height: docH,
@@ -1308,7 +1308,7 @@ export function App() {
             )}
           </div>
           {findings.length > 0 && (
-            <div className="finding-nav">
+            <div className="nav-row">
               <button className="btn btn-sm" onClick={() => stepFinding(-1)}>
                 ◀ 前の指摘
               </button>
