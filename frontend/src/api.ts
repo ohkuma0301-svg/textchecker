@@ -91,12 +91,19 @@ export async function cancelChecks(jobId: string): Promise<void> {
   await fetch(`/api/jobs/${jobId}/cancel`, { method: "POST" }).catch(() => {});
 }
 
-export function buildRenderUrl(jobId: string, pageIdx: number, dpi = 150): string {
+export function buildRenderUrl(
+  jobId: string,
+  pageIdx: number,
+  opts: { plates?: string[] | null; grayscale?: boolean; dpi?: number } = {}
+): string {
   const q = new URLSearchParams({
     overprint: "true",
-    grayscale: "false",
-    dpi: String(dpi),
+    grayscale: String(Boolean(opts.grayscale)),
+    dpi: String(opts.dpi ?? 150),
   });
+  if (opts.plates !== undefined && opts.plates !== null) {
+    q.set("plates", opts.plates.join(","));
+  }
   return `/api/jobs/${jobId}/pages/${pageIdx}/render?${q.toString()}`;
 }
 
@@ -107,7 +114,7 @@ export function buildSimCropUrl(
   mode: "before" | "after" | "diff",
   simParams: SimParams,
   negBoxes: [number, number, number, number][],
-  maxPx = 1600
+  opts: { plates?: string[] | null; mono?: boolean; maxPx?: number } = {}
 ): string {
   const q = new URLSearchParams({
     x0: box.x0.toFixed(3),
@@ -122,8 +129,12 @@ export function buildSimCropUrl(
     gain_v_mm: String(simParams.gain_v_mm),
     gain_h_mm: String(simParams.gain_h_mm),
     bleed_strength: String(simParams.bleed_strength),
-    max_px: String(maxPx),
+    mono: String(Boolean(opts.mono)),
+    max_px: String(opts.maxPx ?? 1600),
   });
+  if (opts.plates !== undefined && opts.plates !== null) {
+    q.set("plates", opts.plates.join(","));
+  }
   if (negBoxes.length > 0) {
     q.set("neg_boxes", JSON.stringify(negBoxes));
   }

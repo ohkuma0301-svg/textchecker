@@ -140,7 +140,11 @@ def load(path: Path, original_name: str) -> DocumentModel:
         )
     if unresolved:
         doc.alerts.append(
-            Alert("warning", "rgb_or_unresolved_color", f"版に分解できない色指定（RGB・Lab等）が {unresolved} 箇所あります。")
+            Alert(
+                "info",
+                "rgb_converted_cmyk",
+                f"RGB・Lab等の色指定が {unresolved} 箇所あります（自動で CMYK 4版へ分解してシミュレーションします）。",
+            )
         )
     if any(p.live_text for p in doc.pages):
         n = sum(len(p.live_text) for p in doc.pages)

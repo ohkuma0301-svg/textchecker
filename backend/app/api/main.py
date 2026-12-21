@@ -279,7 +279,7 @@ def create_app(
         if page_idx < 0 or page_idx >= len(job.doc.pages):
             raise HTTPException(status_code=404, detail="ページが存在しません。")
 
-        # 通常の全版表示は PyMuPDF で高速・安全にレンダリング（Ghostscript 競合や遅延を回避）
+        # 通常の全版カラー表示は PyMuPDF で高速・安全にレンダリング
         if plates is None and not grayscale and overprint:
             pg = job.doc.pages[page_idx]
             eff_dpi = _effective_dpi(pg.width_mm, pg.height_mm, dpi)
@@ -287,8 +287,45 @@ def create_app(
                 pix = src[page_idx].get_pixmap(dpi=eff_dpi, alpha=False)
                 return Response(content=pix.tobytes("png"), media_type="image/png")
 
-        sep = _ensure_sep(job, page_idx, dpi, overprint)
         enabled = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
+        has_spots = any(i.kind == "spot" for i in job.doc.inks.values())
+
+        # 特色版がない（CMYK / RGB データ）または Ghostscript 非搭載環境は PyMuPDF csCMYK で高速分版
+        if (not has_spots or find_ghostscript() is None) and overprint:
+            pg = job.doc.pages[page_idx]
+            eff_dpi = _effective_dpi(pg.width_mm, pg.height_mm, dpi)
+            with pymupdf.open(job.pdf_path) as src:
+                pix = src[page_idx].get_pixmap(dpi=eff_dpi, colorspace=pymupdf.csCMYK, alpha=False)
+                cmyk = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 4)
+            cmyk_names = ("Cyan", "Magenta", "Yellow", "Black")
+            sel = list(cmyk_names) if enabled is None else [p for p in enabled if p in cmyk_names]
+            h, w, _ = cmyk.shape
+            if not sel:
+                rgb_out = np.full((h, w, 3), 255, dtype=np.uint8)
+            elif grayscale:
+                white_rem = np.ones((h, w), dtype=np.float32)
+                for pname in sel:
+                    idx_ch = cmyk_names.index(pname)
+                    white_rem *= 1.0 - (cmyk[:, :, idx_ch].astype(np.float32) / 255.0)
+                g_u8 = np.clip(white_rem * 255.0, 0, 255).astype(np.uint8)
+                rgb_out = np.repeat(g_u8[:, :, None], 3, axis=2)
+            else:
+                canvas = np.ones((h, w, 3), dtype=np.float32)
+                for pname in sel:
+                    idx_ch = cmyk_names.index(pname)
+                    cov = cmyk[:, :, idx_ch].astype(np.float32) / 255.0
+                    info = job.doc.inks.get(pname)
+                    r, g, b = info.display_rgb if info else (128, 128, 128)
+                    canvas[:, :, 0] *= 1.0 - cov * (1.0 - r / 255.0)
+                    canvas[:, :, 1] *= 1.0 - cov * (1.0 - g / 255.0)
+                    canvas[:, :, 2] *= 1.0 - cov * (1.0 - b / 255.0)
+                rgb_out = np.clip(canvas * 255.0, 0, 255).astype(np.uint8)
+            ok, enc = cv2.imencode(".png", cv2.cvtColor(rgb_out, cv2.COLOR_RGB2BGR))
+            if not ok:
+                raise HTTPException(status_code=500, detail="分版プレビューのエンコードに失敗しました。")
+            return Response(content=enc.tobytes(), media_type="image/png")
+
+        sep = _ensure_sep(job, page_idx, dpi, overprint)
         img = compose_plates(sep, job.doc.inks, enabled_plates=enabled, single_grayscale=grayscale)
         buf = io.BytesIO()
         img.save(buf, format="PNG")
@@ -343,9 +380,11 @@ def create_app(
         gain_h_mm: float = Query(0.015),
         bleed_strength: float = Query(0.35),
         neg_boxes: str | None = Query(None, description="JSON 配列 [[x0,y0,x1,y1], ...]"),
+        plates: str | None = Query(None, description="カンマ区切りの版名。省略時は全版"),
+        mono: bool = Query(False, description="True のとき選択版をモノクロ版表示"),
         max_px: int = Query(1600, ge=256, le=2400),
     ) -> Response:
-        """表示領域だけをオンデマンドで高解像度物理シミュレーションして PNG で返す。"""
+        """表示領域だけをオンデマンドで固定 2400 dpi 版別物理シミュレーションして PNG で返す。"""
         job = jobs.get(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
@@ -358,11 +397,13 @@ def create_app(
         cx1 = max(cx0 + 0.2, min(pg.width_mm, x1))
         cy1 = max(cy0 + 0.2, min(pg.height_mm, y1))
 
-        mm_to_pt = 72.0 / 25.4
-        long_mm = max(cx1 - cx0, cy1 - cy0, 0.2)
-        dpi = max(150, min(2400, int((max_px * 25.4) / long_mm)))
+        enabled_plates = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
 
-        if mode == "before":
+        # 全版カラーの元データ表示のみ PyMuPDF 直接クロップの超高速パスを使用
+        if mode == "before" and enabled_plates is None and not mono:
+            mm_to_pt = 72.0 / 25.4
+            long_mm = max(cx1 - cx0, cy1 - cy0, 0.2)
+            dpi = max(150, min(2400, int((max_px * 25.4) / long_mm)))
             clip = pymupdf.Rect(cx0 * mm_to_pt, cy0 * mm_to_pt, cx1 * mm_to_pt, cy1 * mm_to_pt)
             with pymupdf.open(job.pdf_path) as src:
                 pix = src[page_idx].get_pixmap(clip=clip, dpi=dpi, alpha=False)
@@ -403,6 +444,9 @@ def create_app(
             neg_boxes=parsed_neg,
             max_px=max_px,
             tile_cache=job.sim_tile_cache,
+            inks=job.doc.inks,
+            enabled_plates=enabled_plates,
+            mono=mono,
         )
 
         ok, enc = cv2.imencode(".png", cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR))

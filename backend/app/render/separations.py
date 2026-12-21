@@ -38,6 +38,8 @@ def find_ghostscript() -> str | None:
         base / "tools" / "gs" / "bin" / "gswin64c.exe",
         base / "_internal" / "tools" / "gs" / "bin" / "gswin64c.exe",
         base / "tools" / "gs" / "bin" / "gs",
+        Path("/opt/homebrew/bin/gs"),
+        Path("/usr/local/bin/gs"),
     ]
     for c in local_candidates:
         if c.exists():
@@ -181,9 +183,13 @@ def compose_plates(
     if not selected:
         return Image.new("RGB", (sep.width_px, sep.height_px), (255, 255, 255))
 
-    if single_grayscale and len(selected) == 1:
-        cov = _load_coverage(sep.plate_paths[selected[0]])
-        gray = np.clip((1.0 - cov) * 255.0, 0, 255).astype(np.uint8)
+    if single_grayscale:
+        white_remain = np.ones((sep.height_px, sep.width_px), dtype=np.float32)
+        for name in selected:
+            cov = _load_coverage(sep.plate_paths[name])
+            white_remain *= 1.0 - cov
+            del cov
+        gray = np.clip(white_remain * 255.0, 0, 255).astype(np.uint8)
         return Image.fromarray(gray, mode="L").convert("RGB")
 
     # 減法混色（メモリ効率のためチャンネル単位でインプレース計算: 大判データで 512MB 枠に収める）

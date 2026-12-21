@@ -3,10 +3,12 @@
 from .engine import (
     PX_PER_MM,
     SIM_DPI,
+    PlateSimResult,
     SimResult,
     render_diff_rgb,
     render_sim_rgb,
     simulate_mask,
+    simulate_plate_coverage,
 )
 from .presets import (
     BUILTIN_PRESETS,
@@ -20,6 +22,7 @@ from .tile_renderer import SimTileCache, render_viewport_sim
 __all__ = [
     "BUILTIN_PRESETS",
     "PX_PER_MM",
+    "PlateSimResult",
     "PresetStore",
     "PrintPreset",
     "SIM_DPI",
@@ -31,4 +34,5 @@ __all__ = [
     "render_sim_rgb",
     "render_viewport_sim",
     "simulate_mask",
+    "simulate_plate_coverage",
 ]

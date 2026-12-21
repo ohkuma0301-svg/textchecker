@@ -96,6 +96,10 @@ export function App() {
   const [splitPct, setSplitPct] = useState(50);
   const splitDraggingRef = useRef(false);
 
+  // 版別確認（CMYK + 特色 ON/OFF & カラー/モノクロ切替）
+  const [enabledPlates, setEnabledPlates] = useState<Record<string, boolean>>({});
+  const [plateMono, setPlateMono] = useState(false);
+
   // 白抜き（ネガ）領域指定
   const [negativeRegions, setNegativeRegions] = useState<NegativeRegion[]>([]);
   const [drawNegMode, setDrawNegMode] = useState(false);
@@ -207,6 +211,12 @@ export function App() {
       setUploadError(null);
       setStatusNote(null);
       setTile(null);
+      const nextPlates: Record<string, boolean> = {};
+      for (const ink of summary.inks) {
+        nextPlates[ink.name] = true;
+      }
+      setEnabledPlates(nextPlates);
+      setPlateMono(false);
       if (summary.pages[0]) {
         window.requestAnimationFrame(() => fitToStage(summary.pages[0], false));
       }
@@ -349,10 +359,50 @@ export function App() {
     await cancelChecks(job.job_id);
   }, [job, t]);
 
+  const activePlateList = useMemo(() => {
+    if (!job || job.inks.length === 0) return null;
+    const allNames = job.inks.map((i) => i.name);
+    const selected = allNames.filter((n) => enabledPlates[n] !== false);
+    if (selected.length === allNames.length) return null;
+    return selected;
+  }, [job, enabledPlates]);
+
+  const togglePlate = useCallback((name: string) => {
+    setEnabledPlates((prev) => ({ ...prev, [name]: prev[name] === false }));
+  }, []);
+
+  const soloPlate = useCallback(
+    (name: string) => {
+      if (!job) return;
+      const allNames = job.inks.map((i) => i.name);
+      const selected = allNames.filter((n) => enabledPlates[n] !== false);
+      const alreadySolo = selected.length === 1 && selected[0] === name;
+      const next: Record<string, boolean> = {};
+      for (const n of allNames) {
+        next[n] = alreadySolo ? true : n === name;
+      }
+      setEnabledPlates(next);
+    },
+    [job, enabledPlates]
+  );
+
+  const enableAllPlates = useCallback(() => {
+    if (!job) return;
+    const next: Record<string, boolean> = {};
+    for (const ink of job.inks) {
+      next[ink.name] = true;
+    }
+    setEnabledPlates(next);
+  }, [job]);
+
   const renderUrl = useMemo(() => {
     if (!job) return null;
-    return buildRenderUrl(job.job_id, pageIdx, 150);
-  }, [job, pageIdx]);
+    return buildRenderUrl(job.job_id, pageIdx, {
+      plates: activePlateList,
+      grayscale: plateMono,
+      dpi: 150,
+    });
+  }, [job, pageIdx, activePlateList, plateMono]);
 
   const visibleFindings = useMemo(
     () =>
@@ -648,6 +698,8 @@ export function App() {
 
     if (
       previewMode === "before" &&
+      activePlateList === null &&
+      !plateMono &&
       visW > currentPage.width_mm * 0.9 &&
       visH > currentPage.height_mm * 0.9
     ) {
@@ -656,7 +708,7 @@ export function App() {
     }
 
     let cancelled = false;
-    const delayMs = previewMode === "before" ? 140 : 220;
+    const delayMs = previewMode === "before" && activePlateList === null && !plateMono ? 140 : 220;
     const timer = window.setTimeout(() => {
       const padX = visW * 0.05;
       const padY = visH * 0.05;
@@ -668,6 +720,7 @@ export function App() {
       };
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
       const reqMaxPx = clamp(Math.round(Math.max(sw, sh) * dpr * 1.05), 1000, 2200);
+      const cropOpts = { plates: activePlateList, mono: plateMono, maxPx: reqMaxPx };
 
       const loadImg = (url: string) =>
         new Promise<string>((resolve, reject) => {
@@ -679,7 +732,7 @@ export function App() {
 
       setTileLoading(true);
       if (previewMode === "before") {
-        const u = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, reqMaxPx);
+        const u = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, cropOpts);
         loadImg(u)
           .then((loaded) => {
             if (!cancelled) setTile({ ...box, beforeUrl: loaded });
@@ -689,7 +742,7 @@ export function App() {
             if (!cancelled) setTileLoading(false);
           });
       } else if (previewMode === "after" || previewMode === "diff") {
-        const u = buildSimCropUrl(job.job_id, pageIdx, box, previewMode, simParams, pageNegBoxes, reqMaxPx);
+        const u = buildSimCropUrl(job.job_id, pageIdx, box, previewMode, simParams, pageNegBoxes, cropOpts);
         loadImg(u)
           .then((loaded) => {
             if (!cancelled) setTile({ ...box, simUrl: loaded });
@@ -699,7 +752,7 @@ export function App() {
             if (!cancelled) setTileLoading(false);
           });
       } else {
-        const uBefore = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, reqMaxPx);
+        const uBefore = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, cropOpts);
         const uSim = buildSimCropUrl(
           job.job_id,
           pageIdx,
@@ -707,7 +760,7 @@ export function App() {
           splitRightMode,
           simParams,
           pageNegBoxes,
-          reqMaxPx
+          cropOpts
         );
         Promise.all([loadImg(uBefore), loadImg(uSim)])
           .then(([lb, ls]) => {
@@ -724,7 +777,18 @@ export function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [job, currentPage, pageIdx, view, previewMode, splitRightMode, simParams, pageNegBoxes]);
+  }, [
+    job,
+    currentPage,
+    pageIdx,
+    view,
+    previewMode,
+    splitRightMode,
+    simParams,
+    pageNegBoxes,
+    activePlateList,
+    plateMono,
+  ]);
 
   const docW = currentPage ? currentPage.width_mm * BASE_PX_PER_MM : 0;
   const docH = currentPage ? currentPage.height_mm * BASE_PX_PER_MM : 0;
@@ -1174,6 +1238,69 @@ export function App() {
             </div>
           )}
         </header>
+
+        {/* CMYK・特色 版別確認バー（カラー / モノクロ切替＆単版ソロ対応） */}
+        {job && job.inks.length > 0 && (
+          <div className="plate-bar">
+            <span className="tool-label">{t.plateBarLabel}</span>
+
+            <div className="mode-tabs color-mono-switch">
+              <button
+                className={`mode-tab ${!plateMono ? "active" : ""}`}
+                onClick={() => setPlateMono(false)}
+              >
+                {t.plateColorMode}
+              </button>
+              <button
+                className={`mode-tab ${plateMono ? "active" : ""}`}
+                onClick={() => setPlateMono(true)}
+              >
+                {t.plateMonoMode}
+              </button>
+            </div>
+
+            <button
+              className={`btn btn-sm ${activePlateList === null ? "btn-primary" : ""}`}
+              onClick={enableAllPlates}
+            >
+              {t.plateAll}
+            </button>
+
+            <div className="plate-chips-row">
+              {job.inks.map((ink) => {
+                const isOn = enabledPlates[ink.name] !== false;
+                const isSolo =
+                  activePlateList !== null &&
+                  activePlateList.length === 1 &&
+                  activePlateList[0] === ink.name;
+                const [r, g, b] = ink.display_rgb;
+                return (
+                  <div key={ink.name} className={`plate-chip-wrap ${isOn ? "active" : ""}`}>
+                    <button
+                      className="plate-chip-main"
+                      onClick={() => togglePlate(ink.name)}
+                      onDoubleClick={() => soloPlate(ink.name)}
+                    >
+                      <span
+                        className="dot"
+                        style={{ background: `rgb(${r}, ${g}, ${b})` }}
+                      />
+                      <span>{ink.name}</span>
+                      {ink.kind === "spot" && <span className="spot-tag">S</span>}
+                    </button>
+                    <button
+                      className={`plate-solo-btn ${isSolo ? "active" : ""}`}
+                      title={t.plateSoloTip}
+                      onClick={() => soloPlate(ink.name)}
+                    >
+                      {t.plateSolo}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div
           ref={stageRef}

@@ -979,3 +979,85 @@ body {
 .ruler-status-val {
   color: #fde047;
 }
+
+
+/* === CMYK・特色 版別確認バー === */
+.plate-bar {
+  background: #1a1d24;
+  border-bottom: 1px solid #2e323c;
+  padding: 5px 10px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.color-mono-switch .mode-tab {
+  padding: 2px 8px;
+}
+
+.plate-chips-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.plate-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  background: #14171c;
+  border: 1px solid #343946;
+  border-radius: 99px;
+  overflow: hidden;
+  opacity: 0.55;
+  transition: opacity 0.12s, border-color 0.12s;
+}
+
+.plate-chip-wrap.active {
+  background: #252b38;
+  border-color: #64b5f6;
+  opacity: 1;
+}
+
+.plate-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  border: none;
+  color: #e6e8ec;
+  padding: 3px 6px 3px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.spot-tag {
+  background: #7c3aed;
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+}
+
+.plate-solo-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: none;
+  border-left: 1px solid #343946;
+  color: #9aa3b2;
+  padding: 3px 6px;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.plate-solo-btn:hover {
+  background: #334155;
+  color: #fff;
+}
+
+.plate-solo-btn.active {
+  background: #0284c7;
+  color: #fff;
+  font-weight: 700;
+}

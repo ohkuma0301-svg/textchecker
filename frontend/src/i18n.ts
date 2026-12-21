@@ -101,6 +101,12 @@ export interface Messages {
   rulerClear: string;
   rulerHint: string;
   rulerReadout: (dist: string, dx: string, dy: string) => string;
+  plateBarLabel: string;
+  plateAll: string;
+  plateSolo: string;
+  plateSoloTip: string;
+  plateColorMode: string;
+  plateMonoMode: string;
 }
 
 const MESSAGES: Record<Lang, Messages> = {
@@ -183,6 +189,12 @@ const MESSAGES: Record<Lang, Messages> = {
     rulerClear: "クリア",
     rulerHint: "ドラッグで2点間の実寸を計測（Shift押下で水平・垂直固定）",
     rulerReadout: (d, dx, dy) => `実寸: ${d} mm（横 ${dx} / 縦 ${dy} mm）`,
+    plateBarLabel: "版別表示:",
+    plateAll: "全版",
+    plateSolo: "単",
+    plateSoloTip: "この版だけを単版表示（再クリックで全版へ戻す）",
+    plateColorMode: "カラー",
+    plateMonoMode: "モノクロ",
   },
   en: {
     appTitle: "Print Result Simulator",
@@ -263,6 +275,12 @@ const MESSAGES: Record<Lang, Messages> = {
     rulerClear: "Clear",
     rulerHint: "Drag to measure real distance in mm (hold Shift for H/V snap)",
     rulerReadout: (d, dx, dy) => `Dist: ${d} mm (W ${dx} / H ${dy} mm)`,
+    plateBarLabel: "Plates:",
+    plateAll: "All",
+    plateSolo: "Solo",
+    plateSoloTip: "Solo this plate (click again to show all)",
+    plateColorMode: "Color",
+    plateMonoMode: "Mono",
   },
   vi: {
     appTitle: "Mô phỏng Kết quả In",
@@ -343,6 +361,12 @@ const MESSAGES: Record<Lang, Messages> = {
     rulerClear: "Xóa",
     rulerHint: "Kéo chuột để đo kích thước thực theo mm (giữ Shift để khóa ngang/dọc)",
     rulerReadout: (d, dx, dy) => `Kích thước: ${d} mm (Ngang ${dx} / Dọc ${dy} mm)`,
+    plateBarLabel: "Bản in:",
+    plateAll: "Tất cả",
+    plateSolo: "Đơn",
+    plateSoloTip: "Chỉ hiển thị bản này (bấm lại để hiện tất cả)",
+    plateColorMode: "Màu",
+    plateMonoMode: "Đơn sắc",
   },
 };
 

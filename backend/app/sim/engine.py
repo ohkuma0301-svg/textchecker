@@ -26,10 +26,22 @@ class SimResult:
     before: np.ndarray    # 元のインキマスク (1=インキ, 0=紙白)
     after_a: np.ndarray   # Step A 後のインキマスク
     after: np.ndarray     # Step B 後（最終印刷結果）のインキマスク
-    haze: np.ndarray      # Step A 境界帯（1.0x〜1.25x）のかすれ・不安定領域マスク
+    haze: np.ndarray      # Step A 境界帯（1.0x〜1.45x）のかすれ・不安定領域マスク
     dropout: np.ndarray   # 欠落マスク (before==1 & after==0) -> 青
     fill_in: np.ndarray   # 潰れ・太りマスク (before==0 & after==1) -> 赤
     dpi: float = SIM_DPI
+    negative: bool = False
+
+
+@dataclass
+class PlateSimResult:
+    """1版（CMYK または 特色）の中間調保持・物理シミュレーション結果（0..255 uint8 網%マップ）。"""
+
+    before: np.ndarray    # 元の網% (0=紙白, 255=ベタ100%)
+    after: np.ndarray     # シミュレート後の網% (0..255)
+    haze: np.ndarray      # カスレ境界強度 (0..255)
+    dropout: np.ndarray   # 欠落マスク (uint8 0/1: 網%が大幅低下した領域)
+    fill_in: np.ndarray   # 潰れ・太りマスク (uint8 0/1: 網%が大幅増加した領域)
     negative: bool = False
 
 
@@ -211,6 +223,122 @@ def simulate_mask(
         dropout=dropout,
         fill_in=fill_in,
         dpi=dpi,
+        negative=negative,
+    )
+
+
+def simulate_plate_coverage(
+    cov_u8: np.ndarray,
+    params: SimParams,
+    *,
+    dpi: float = SIM_DPI,
+    negative: bool = False,
+) -> PlateSimResult:
+    """1版（0=紙白 〜 255=インキ100%）に対して中間調を保持したまま 2400 dpi 物理シミュレーションを実行する。
+
+    - 2値領域（0 と 255）では従来の 2値シミュレーションと数学的に完全一致する。
+    - 薄い地色（例: M15%）の上の濃い文字（例: M100%）でも、地色を潰さず文字エッジだけを正確に太らせ・カスレさせる。
+    """
+    p = params.clamped()
+    px_per_mm = float(dpi) / 25.4
+    before = np.asarray(cov_u8, dtype=np.uint8)
+
+    if before.size == 0 or int(before.min()) == int(before.max()):
+        zeros = np.zeros_like(before, dtype=np.uint8)
+        return PlateSimResult(
+            before=before.copy(),
+            after=before.copy(),
+            haze=zeros,
+            dropout=zeros,
+            fill_in=zeros,
+            negative=negative,
+        )
+
+    cov_f = before.astype(np.float32) / 255.0
+
+    # --- Step A: グレースケール異方性 Opening（中間調背景を保ったまま極細画線のみ周囲地色へ落とす） ---
+    if not negative:
+        kx = max(1, int(round(p.min_line_v_mm * px_per_mm)))
+        ky = max(1, int(round(p.min_line_h_mm * px_per_mm)))
+        if kx <= 1 and ky <= 1:
+            after_a = cov_f.copy()
+            haze_f = np.zeros_like(cov_f)
+        else:
+            after_a = _anisotropic_open(cov_f, kx, ky)
+            kx_hi = max(kx + 1, int(round(p.min_line_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
+            ky_hi = max(ky + 1, int(round(p.min_line_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
+            strict = _anisotropic_open(cov_f, kx_hi, ky_hi)
+            haze_f = np.clip(after_a - strict, 0.0, 1.0)
+    else:
+        white_f = 1.0 - cov_f
+        kx = max(1, int(round(p.min_knockout_v_mm * px_per_mm)))
+        ky = max(1, int(round(p.min_knockout_h_mm * px_per_mm)))
+        if kx <= 1 and ky <= 1:
+            after_a = cov_f.copy()
+            haze_f = np.zeros_like(cov_f)
+        else:
+            white_after = _anisotropic_open(white_f, kx, ky)
+            kx_hi = max(kx + 1, int(round(p.min_knockout_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
+            ky_hi = max(ky + 1, int(round(p.min_knockout_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
+            white_strict = _anisotropic_open(white_f, kx_hi, ky_hi)
+            after_a = 1.0 - white_after
+            haze_f = np.clip(white_after - white_strict, 0.0, 1.0)
+
+    # --- Step B: 局所コントラスト保持・異方性ガウシアン＋erf 校正しきい値 ---
+    gx = max(0.0, p.gain_v_mm * px_per_mm)
+    gy = max(0.0, p.gain_h_mm * px_per_mm)
+    if gx < 1e-4 and gy < 1e-4:
+        after_f = after_a
+    else:
+        s = max(0.0, min(1.0, p.bleed_strength))
+        k = 0.8 + 1.2 * s
+        pos_gains = [g for g in (gx, gy) if g >= 1e-4]
+        min_g = min(pos_gains)
+        if min_g * k < 0.65:
+            k = 0.65 / min_g
+
+        sigma_x = gx * k if gx >= 1e-4 else 0.0
+        sigma_y = gy * k if gy >= 1e-4 else 0.0
+        kx_odd = max(3, int(math.ceil(sigma_x * 4.0)) * 2 + 1) if sigma_x > 0 else 1
+        ky_odd = max(3, int(math.ceil(sigma_y * 4.0)) * 2 + 1) if sigma_y > 0 else 1
+        t_thresh = 0.5 * (1.0 - math.erf(1.0 / (math.sqrt(2.0) * k)))
+
+        blurred = cv2.GaussianBlur(
+            after_a,
+            (kx_odd, ky_odd),
+            sigmaX=sigma_x,
+            sigmaY=sigma_y,
+            borderType=cv2.BORDER_REPLICATE,
+        )
+
+        # 膨張近傍の局所上限・下限を取得して、中間調背景を保ったままエッジだけを厳密に gain_mm 分膨張させる
+        rx = max(1, int(math.ceil(gx * 1.6)) + 1) if gx >= 1e-4 else 0
+        ry = max(1, int(math.ceil(gy * 1.6)) + 1) if gy >= 1e-4 else 0
+        nb_kernel = make_anisotropic_ellipse_kernel(rx * 2 + 1, ry * 2 + 1)
+        local_hi = cv2.dilate(after_a, nb_kernel, borderType=cv2.BORDER_REPLICATE)
+        local_lo = cv2.erode(after_a, nb_kernel, borderType=cv2.BORDER_REPLICATE)
+        delta = local_hi - local_lo
+
+        after_f = after_a.copy()
+        edge_mask = delta > 0.04
+        if np.any(edge_mask):
+            norm = (blurred[edge_mask] - local_lo[edge_mask]) / delta[edge_mask]
+            after_f[edge_mask] = np.where(norm >= t_thresh, local_hi[edge_mask], local_lo[edge_mask])
+
+    after_u8 = np.clip(np.rint(after_f * 255.0), 0, 255).astype(np.uint8)
+    haze_u8 = np.clip(np.rint(haze_f * 255.0), 0, 255).astype(np.uint8)
+
+    # 差分マスク: 12% (約 30/255) 以上の網%低下を欠落、12% 以上の網%増加を潰れ・太りとする
+    diff_i16 = after_u8.astype(np.int16) - before.astype(np.int16)
+    dropout = (diff_i16 <= -30).astype(np.uint8)
+    fill_in = (diff_i16 >= 30).astype(np.uint8)
+
+    return PlateSimResult(
+        before=before,
+        after=after_u8,
+        haze=haze_u8,
+        dropout=dropout,
+        fill_in=fill_in,
         negative=negative,
     )
 
