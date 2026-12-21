@@ -112,7 +112,10 @@ def render_separations(
         f"-sOutputFile={out_prefix}",
         str(pdf_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    run_kwargs: dict = {"capture_output": True, "text": True, "check": False}
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    proc = subprocess.run(cmd, **run_kwargs)
     if proc.returncode != 0:
         raise RuntimeError(f"Ghostscript 実行エラー (code={proc.returncode}): {proc.stderr or proc.stdout}")
 

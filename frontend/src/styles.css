@@ -1061,3 +1061,115 @@ body {
   color: #fff;
   font-weight: 700;
 }
+
+
+/* === Photoshop 風チャンネルパネル === */
+.ps-channels-section {
+  background: #171a21;
+  border: 1px solid #2e323c;
+  border-radius: 6px;
+  padding: 8px;
+}
+
+.ps-channel-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #2b303b;
+  border-radius: 5px;
+  overflow: hidden;
+  background: #12141a;
+}
+
+.ps-channel-row {
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid #222630;
+  min-height: 29px;
+}
+
+.ps-channel-row:last-child {
+  border-bottom: none;
+}
+
+.ps-channel-row.selected {
+  background: #1e3a5f;
+}
+
+.ps-channel-row.hidden .ps-ch-name {
+  opacity: 0.45;
+}
+
+.ps-composite-row {
+  border-bottom: 1px solid #383e4d;
+  background: #191d26;
+}
+
+.ps-eye-btn {
+  width: 28px;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  border-right: 1px solid #262b36;
+  color: #e2e8f0;
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.ps-eye-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.ps-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: transparent;
+  border: none;
+  color: #e6e8ec;
+  padding: 4px 8px;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ps-row-main:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.ps-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  flex-shrink: 0;
+}
+
+.ps-swatch-composite {
+  background: conic-gradient(#00aeef 0deg 90deg, #ec008c 90deg 180deg, #fff200 180deg 270deg, #222 270deg 360deg);
+}
+
+.ps-ch-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-key-hint {
+  font-size: 10px;
+  color: #64748b;
+  font-family: monospace;
+}
+
+.ps-channels-hint {
+  margin-top: 5px;
+  font-size: 10px;
+  color: #8b94a5;
+  line-height: 1.35;
+}

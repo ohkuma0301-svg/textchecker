@@ -147,6 +147,7 @@ export function App() {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const tileBlobUrlsRef = useRef<string[]>([]);
 
   // 初期プリセット取得
   useEffect(() => {
@@ -668,10 +669,18 @@ export function App() {
     }
   };
 
-  // オンデマンド高精細タイル取得（固定 2400 dpi ワールドタイルでズーム不変）
+  // オンデマンド高精細タイル取得（AbortController で古いリクエストを即中断し、チャンネル切替を瞬時に反映）
   useEffect(() => {
+    const clearOldBlobs = () => {
+      for (const u of tileBlobUrlsRef.current) {
+        URL.revokeObjectURL(u);
+      }
+      tileBlobUrlsRef.current = [];
+    };
+
     if (!job || !currentPage || !stageRef.current) {
       setTile(null);
+      clearOldBlobs();
       return;
     }
     const sw = stageRef.current.clientWidth;
@@ -690,11 +699,13 @@ export function App() {
       return;
     }
 
+    const hasSpotInks = job.inks.some((i) => i.kind === "spot");
+    const exactLimit = hasSpotInks ? 9 : 49;
     const tx0 = Math.floor(visX0 / 24.0);
     const ty0 = Math.floor(visY0 / 24.0);
     const tx1 = Math.floor(Math.max(visX1 - 1e-6, visX0) / 24.0);
     const ty1 = Math.floor(Math.max(visY1 - 1e-6, visY0) / 24.0);
-    setIsOverviewSim((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 49);
+    setIsOverviewSim((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > exactLimit);
 
     if (
       previewMode === "before" &&
@@ -708,7 +719,8 @@ export function App() {
     }
 
     let cancelled = false;
-    const delayMs = previewMode === "before" && activePlateList === null && !plateMono ? 140 : 220;
+    const ac = new AbortController();
+    const delayMs = previewMode === "before" && activePlateList === null && !plateMono ? 120 : 180;
     const timer = window.setTimeout(() => {
       const padX = visW * 0.05;
       const padY = visH * 0.05;
@@ -719,34 +731,42 @@ export function App() {
         y1: Math.min(currentPage.height_mm, visY1 + padY),
       };
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
-      const reqMaxPx = clamp(Math.round(Math.max(sw, sh) * dpr * 1.05), 1000, 2200);
+      const reqMaxPx = clamp(Math.round(Math.max(sw, sh) * dpr * 1.05), 1000, 2000);
       const cropOpts = { plates: activePlateList, mono: plateMono, maxPx: reqMaxPx };
 
-      const loadImg = (url: string) =>
-        new Promise<string>((resolve, reject) => {
-          const img = new Image();
-          img.onload = () => resolve(url);
-          img.onerror = reject;
-          img.src = url;
-        });
+      const fetchBlobUrl = async (url: string): Promise<string> => {
+        const resp = await fetch(url, { signal: ac.signal });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        return URL.createObjectURL(blob);
+      };
+
+      const applyTile = (nextTile: TileBox, newUrls: string[]) => {
+        if (cancelled) {
+          for (const u of newUrls) URL.revokeObjectURL(u);
+          return;
+        }
+        const prevUrls = tileBlobUrlsRef.current;
+        tileBlobUrlsRef.current = newUrls;
+        setTile(nextTile);
+        window.setTimeout(() => {
+          for (const u of prevUrls) URL.revokeObjectURL(u);
+        }, 500);
+      };
 
       setTileLoading(true);
       if (previewMode === "before") {
         const u = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, cropOpts);
-        loadImg(u)
-          .then((loaded) => {
-            if (!cancelled) setTile({ ...box, beforeUrl: loaded });
-          })
+        fetchBlobUrl(u)
+          .then((loaded) => applyTile({ ...box, beforeUrl: loaded }, [loaded]))
           .catch(() => {})
           .finally(() => {
             if (!cancelled) setTileLoading(false);
           });
       } else if (previewMode === "after" || previewMode === "diff") {
         const u = buildSimCropUrl(job.job_id, pageIdx, box, previewMode, simParams, pageNegBoxes, cropOpts);
-        loadImg(u)
-          .then((loaded) => {
-            if (!cancelled) setTile({ ...box, simUrl: loaded });
-          })
+        fetchBlobUrl(u)
+          .then((loaded) => applyTile({ ...box, simUrl: loaded }, [loaded]))
           .catch(() => {})
           .finally(() => {
             if (!cancelled) setTileLoading(false);
@@ -762,10 +782,8 @@ export function App() {
           pageNegBoxes,
           cropOpts
         );
-        Promise.all([loadImg(uBefore), loadImg(uSim)])
-          .then(([lb, ls]) => {
-            if (!cancelled) setTile({ ...box, beforeUrl: lb, simUrl: ls });
-          })
+        Promise.all([fetchBlobUrl(uBefore), fetchBlobUrl(uSim)])
+          .then(([lb, ls]) => applyTile({ ...box, beforeUrl: lb, simUrl: ls }, [lb, ls]))
           .catch(() => {})
           .finally(() => {
             if (!cancelled) setTileLoading(false);
@@ -775,6 +793,7 @@ export function App() {
 
     return () => {
       cancelled = true;
+      ac.abort();
       window.clearTimeout(timer);
     };
   }, [
@@ -814,17 +833,31 @@ export function App() {
     setSimParams((prev) => ({ ...prev, [key]: Number.isFinite(value) ? value : 0 }));
   };
 
-  // Esc キーで定規モード・計測線を解除
+  // Esc / Photoshop 互換チャンネルショートカット (2=合成, 3-9=各版単版, M=カラー⇔モノクロ)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "Escape") {
         if (rulerMode) setRulerMode(false);
         if (drawNegMode) setDrawNegMode(false);
+        return;
+      }
+      if (!job || job.inks.length === 0) return;
+      if (e.key === "m" || e.key === "M") {
+        setPlateMono((v) => !v);
+      } else if (e.key === "2") {
+        enableAllPlates();
+      } else if (e.key >= "3" && e.key <= "9") {
+        const idx = parseInt(e.key, 10) - 3;
+        if (idx >= 0 && idx < job.inks.length) {
+          soloPlate(job.inks[idx].name);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [rulerMode, drawNegMode]);
+  }, [rulerMode, drawNegMode, job, enableAllPlates, soloPlate]);
 
   const formatMm = (v: number): string => (v < 1.0 ? v.toFixed(3) : v.toFixed(2));
 
@@ -1239,69 +1272,6 @@ export function App() {
           )}
         </header>
 
-        {/* CMYK・特色 版別確認バー（カラー / モノクロ切替＆単版ソロ対応） */}
-        {job && job.inks.length > 0 && (
-          <div className="plate-bar">
-            <span className="tool-label">{t.plateBarLabel}</span>
-
-            <div className="mode-tabs color-mono-switch">
-              <button
-                className={`mode-tab ${!plateMono ? "active" : ""}`}
-                onClick={() => setPlateMono(false)}
-              >
-                {t.plateColorMode}
-              </button>
-              <button
-                className={`mode-tab ${plateMono ? "active" : ""}`}
-                onClick={() => setPlateMono(true)}
-              >
-                {t.plateMonoMode}
-              </button>
-            </div>
-
-            <button
-              className={`btn btn-sm ${activePlateList === null ? "btn-primary" : ""}`}
-              onClick={enableAllPlates}
-            >
-              {t.plateAll}
-            </button>
-
-            <div className="plate-chips-row">
-              {job.inks.map((ink) => {
-                const isOn = enabledPlates[ink.name] !== false;
-                const isSolo =
-                  activePlateList !== null &&
-                  activePlateList.length === 1 &&
-                  activePlateList[0] === ink.name;
-                const [r, g, b] = ink.display_rgb;
-                return (
-                  <div key={ink.name} className={`plate-chip-wrap ${isOn ? "active" : ""}`}>
-                    <button
-                      className="plate-chip-main"
-                      onClick={() => togglePlate(ink.name)}
-                      onDoubleClick={() => soloPlate(ink.name)}
-                    >
-                      <span
-                        className="dot"
-                        style={{ background: `rgb(${r}, ${g}, ${b})` }}
-                      />
-                      <span>{ink.name}</span>
-                      {ink.kind === "spot" && <span className="spot-tag">S</span>}
-                    </button>
-                    <button
-                      className={`plate-solo-btn ${isSolo ? "active" : ""}`}
-                      title={t.plateSoloTip}
-                      onClick={() => soloPlate(ink.name)}
-                    >
-                      {t.plateSolo}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
         <div
           ref={stageRef}
           className={`stage ${job && !drawNegMode && !rulerMode ? "pannable" : ""} ${isPanning ? "panning" : ""} ${drawNegMode || rulerMode ? "drawing-neg" : ""}`}
@@ -1608,8 +1578,93 @@ export function App() {
         </footer>
       </main>
 
-      {/* 右サイドパネル: データ情報・フィルタ・検出結果一覧 */}
+      {/* 右サイドパネル: Photoshop風チャンネルパネル・データ情報・フィルタ・検出結果一覧 */}
       <aside className="panel panel-right">
+        {job && job.inks.length > 0 && (
+          <section className="section ps-channels-section">
+            <div className="section-header">
+              <h2>{t.channelsTitle}</h2>
+              <div className="mode-tabs color-mono-switch">
+                <button
+                  className={`mode-tab ${!plateMono ? "active" : ""}`}
+                  onClick={() => setPlateMono(false)}
+                >
+                  {t.plateColorMode}
+                </button>
+                <button
+                  className={`mode-tab ${plateMono ? "active" : ""}`}
+                  onClick={() => setPlateMono(true)}
+                >
+                  {t.plateMonoMode}
+                </button>
+              </div>
+            </div>
+
+            <div className="ps-channel-list">
+              {/* 最上段: 合成（全版）行 — Photoshop の CMYK 合成チャンネル相当 */}
+              <div
+                className={`ps-channel-row ps-composite-row ${activePlateList === null ? "selected" : ""}`}
+              >
+                <button
+                  className={`ps-eye-btn ${activePlateList === null ? "on" : ""}`}
+                  onClick={enableAllPlates}
+                  title={t.channelsComposite}
+                >
+                  {activePlateList === null ? "👁" : ""}
+                </button>
+                <button className="ps-row-main" onClick={enableAllPlates}>
+                  <span className="ps-swatch ps-swatch-composite" />
+                  <span className="ps-ch-name">{t.channelsComposite}</span>
+                  <span className="ps-key-hint">2</span>
+                </button>
+              </div>
+
+              {/* 各版チャンネル行（CMYK + 特色） */}
+              {job.inks.map((ink, idx) => {
+                const isOn = enabledPlates[ink.name] !== false;
+                const isSolo =
+                  activePlateList !== null &&
+                  activePlateList.length === 1 &&
+                  activePlateList[0] === ink.name;
+                const [r, g, b] = ink.display_rgb;
+                const keyNum = idx < 7 ? String(idx + 3) : null;
+                return (
+                  <div
+                    key={ink.name}
+                    className={`ps-channel-row ${isSolo ? "selected" : ""} ${isOn ? "visible" : "hidden"}`}
+                  >
+                    <button
+                      className={`ps-eye-btn ${isOn ? "on" : ""}`}
+                      onClick={() => togglePlate(ink.name)}
+                      aria-label={`Toggle ${ink.name}`}
+                    >
+                      {isOn ? "👁" : ""}
+                    </button>
+                    <button
+                      className="ps-row-main"
+                      title={t.plateSoloTip}
+                      onClick={() => soloPlate(ink.name)}
+                    >
+                      <span
+                        className="ps-swatch"
+                        style={{
+                          background: plateMono
+                            ? "linear-gradient(135deg, #18181b 50%, #f4f4f5 50%)"
+                            : `rgb(${r}, ${g}, ${b})`,
+                        }}
+                      />
+                      <span className="ps-ch-name">{ink.name}</span>
+                      {ink.kind === "spot" && <span className="spot-tag">{t.spotBadge}</span>}
+                      {keyNum && <span className="ps-key-hint">{keyNum}</span>}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="ps-channels-hint">{t.channelsHint}</div>
+          </section>
+        )}
+
         {job && currentPage && (
           <section className="section">
             <h2>{t.dataInfoSection}</h2>

@@ -107,6 +107,10 @@ export interface Messages {
   plateSoloTip: string;
   plateColorMode: string;
   plateMonoMode: string;
+  channelsTitle: string;
+  channelsComposite: string;
+  channelsHint: string;
+  spotBadge: string;
 }
 
 const MESSAGES: Record<Lang, Messages> = {
@@ -195,6 +199,10 @@ const MESSAGES: Record<Lang, Messages> = {
     plateSoloTip: "この版だけを単版表示（再クリックで全版へ戻す）",
     plateColorMode: "カラー",
     plateMonoMode: "モノクロ",
+    channelsTitle: "チャンネル",
+    channelsComposite: "合成（全版）",
+    channelsHint: "行クリック: 単版 ／ 👁: ON・OFF ／ Mキー: カラー⇔モノクロ",
+    spotBadge: "特色",
   },
   en: {
     appTitle: "Print Result Simulator",
@@ -281,6 +289,10 @@ const MESSAGES: Record<Lang, Messages> = {
     plateSoloTip: "Solo this plate (click again to show all)",
     plateColorMode: "Color",
     plateMonoMode: "Mono",
+    channelsTitle: "Channels",
+    channelsComposite: "Composite (All)",
+    channelsHint: "Click row: Solo | 👁: Toggle | M key: Color/Mono",
+    spotBadge: "Spot",
   },
   vi: {
     appTitle: "Mô phỏng Kết quả In",
@@ -367,6 +379,10 @@ const MESSAGES: Record<Lang, Messages> = {
     plateSoloTip: "Chỉ hiển thị bản này (bấm lại để hiện tất cả)",
     plateColorMode: "Màu",
     plateMonoMode: "Đơn sắc",
+    channelsTitle: "Kênh màu (Channels)",
+    channelsComposite: "Tổng hợp (Tất cả)",
+    channelsHint: "Bấm dòng: Xem đơn | 👁: Bật/Tắt | Phím M: Màu/Đơn sắc",
+    spotBadge: "Pha",
   },
 };
 
