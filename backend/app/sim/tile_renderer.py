@@ -22,9 +22,11 @@ import sys
 import tempfile
 import threading
 from typing import Literal
+import urllib.parse
 
 import cv2
 import numpy as np
+import pikepdf
 from PIL import Image
 import pymupdf
 
@@ -110,24 +112,30 @@ def _extract_rect_plates_ghostscript(
     dpi: float,
     known_spots: list[str],
 ) -> dict[str, np.ndarray]:
-    """Ghostscript tiffsep (-dUseCropBox) で矩形を CMYK＋特色の全版 0..255 網%マップに分離する。"""
+    """Ghostscript tiffsep (-dUseCropBox) で矩形を CMYK＋特色の全版 0..255 網%マップに分離する。
+
+    pikepdf で元 PDF の /OCProperties（Illustrator の非表示レイヤー設定等）を 100% 保持したまま
+    対象ページの CropBox だけを切り替えて Ghostscript へ渡す。
+    """
     disp_rect = pymupdf.Rect(px0 * MM_TO_PT, py0 * MM_TO_PT, px1 * MM_TO_PT, py1 * MM_TO_PT)
 
     with tempfile.TemporaryDirectory(prefix="tc_simtile_") as td_str:
         td = Path(td_str)
         crop_pdf = td / "crop.pdf"
         with pymupdf.open(pdf_path) as src:
-            out_doc = pymupdf.open()
-            out_doc.insert_pdf(src, from_page=page_idx, to_page=page_idx)
-            pg0 = out_doc[0]
-            # 表示座標 -> 未回転 PDF 座標へ変換して CropBox を設定
-            unrot_rect = disp_rect * pg0.derotation_matrix
-            mb = pg0.mediabox
-            clipped_crop = unrot_rect & mb
-            if clipped_crop.is_empty or clipped_crop.width < 0.2 or clipped_crop.height < 0.2:
-                clipped_crop = mb
-            pg0.set_cropbox(clipped_crop)
-            out_doc.save(crop_pdf)
+            mpg = src[page_idx]
+            unrot = disp_rect * mpg.derotation_matrix
+
+        with pikepdf.open(pdf_path) as pk:
+            pk_page = pk.pages[page_idx]
+            mb = [float(v) for v in pk_page.obj.get("/MediaBox", [0, 0, 595, 842])]
+            mx0, my0, mx1, my1 = min(mb[0], mb[2]), min(mb[1], mb[3]), max(mb[0], mb[2]), max(mb[1], mb[3])
+            pdf_x0 = max(mx0, min(mx1, mx0 + unrot.x0))
+            pdf_x1 = max(pdf_x0 + 0.2, min(mx1, mx0 + unrot.x1))
+            pdf_y0 = max(my0, min(my1, my1 - unrot.y1))
+            pdf_y1 = max(pdf_y0 + 0.2, min(my1, my1 - unrot.y0))
+            pk_page.CropBox = pikepdf.Array([pdf_x0, pdf_y0, pdf_x1, pdf_y1])
+            pk.save(crop_pdf)
 
         out_prefix = td / "sep.tif"
         cmd = [
@@ -137,6 +145,8 @@ def _extract_rect_plates_ghostscript(
             "-dNOPAUSE",
             "-sDEVICE=tiffsep",
             f"-r{int(round(dpi))}",
+            f"-dFirstPage={page_idx + 1}",
+            f"-dLastPage={page_idx + 1}",
             "-dUseCropBox",
             "-dNumRenderingThreads=4",
             "-sCompression=pack",
@@ -163,7 +173,8 @@ def _extract_rect_plates_ghostscript(
             ink_name: str | None = None
             m_paren = re.match(r"^sep\((.+)\)\.tif$", f.name)
             if m_paren:
-                ink_name = m_paren.group(1)
+                # Ghostscript 10.x は非ASCII特色名を URL エンコードして出力する (%E3%82%B9%E3%83%9F -> スミ)
+                ink_name = urllib.parse.unquote(m_paren.group(1))
             else:
                 m_s = re.match(r"^sep\.s(\d+)\.tif$", f.name)
                 if m_s:
@@ -332,14 +343,19 @@ def _composite_subtile_rgb(
     h = sy1 - sy0
     w = sx1 - sx0
 
-    if not selected_plates:
+    # doc.inks に未登録でも Ghostscript が分離した未知版がある場合、ユーザーが明示的にOFFにしていなければ保持する
+    known_names = set(inks.keys())
+    extra_unlisted = [p for p in tile.plates.keys() if p not in known_names and tile.plates.get(p) is not None]
+    effective_plates = list(selected_plates) + (extra_unlisted if selected_plates else [])
+
+    if not effective_plates:
         return np.full((h, w, 3), 255, dtype=np.uint8)
 
     if mode in ("before", "after"):
         if mono:
             # モノクロ版表示: 選択版の合成網%を白(0%)〜黒(100%)で鮮明表示
             white_remain = np.ones((h, w), dtype=np.float32)
-            for pname in selected_plates:
+            for pname in effective_plates:
                 ps = tile.plates.get(pname)
                 if ps is None:
                     continue
@@ -358,7 +374,7 @@ def _composite_subtile_rgb(
 
         # カラー版表示: 各版のインキ色で減法混色合成（背景と文字が色ごとに分離し同化しない）
         canvas = np.ones((h, w, 3), dtype=np.float32)
-        for pname in selected_plates:
+        for pname in effective_plates:
             ps = tile.plates.get(pname)
             if ps is None:
                 continue
@@ -372,7 +388,7 @@ def _composite_subtile_rgb(
                     world_origin_px,
                 )
             info = inks.get(pname)
-            r, g, b = info.display_rgb if info else (128, 128, 128)
+            r, g, b = info.display_rgb if info else (35, 35, 40)
             canvas[:, :, 0] *= 1.0 - cov_f * (1.0 - r / 255.0)
             canvas[:, :, 1] *= 1.0 - cov_f * (1.0 - g / 255.0)
             canvas[:, :, 2] *= 1.0 - cov_f * (1.0 - b / 255.0)
@@ -381,7 +397,7 @@ def _composite_subtile_rgb(
     # mode == "diff": 選択版ごとの欠落(青)・カスレ危険域(水色)・潰れ/太り(赤)を合成表示
     if mono:
         white_remain = np.ones((h, w), dtype=np.float32)
-        for pname in selected_plates:
+        for pname in effective_plates:
             ps = tile.plates.get(pname)
             if ps is None:
                 continue
@@ -391,13 +407,13 @@ def _composite_subtile_rgb(
         out = np.repeat(gray[:, :, None], 3, axis=2)
     else:
         canvas = np.ones((h, w, 3), dtype=np.float32)
-        for pname in selected_plates:
+        for pname in effective_plates:
             ps = tile.plates.get(pname)
             if ps is None:
                 continue
             cov_f = ps.before[sy0:sy1, sx0:sx1].astype(np.float32) * (0.55 / 255.0)
             info = inks.get(pname)
-            r, g, b = info.display_rgb if info else (128, 128, 128)
+            r, g, b = info.display_rgb if info else (35, 35, 40)
             canvas[:, :, 0] *= 1.0 - cov_f * (1.0 - r / 255.0)
             canvas[:, :, 1] *= 1.0 - cov_f * (1.0 - g / 255.0)
             canvas[:, :, 2] *= 1.0 - cov_f * (1.0 - b / 255.0)
@@ -407,7 +423,7 @@ def _composite_subtile_rgb(
     any_drop = np.zeros((h, w), dtype=bool)
     any_fill = np.zeros((h, w), dtype=bool)
 
-    for pname in selected_plates:
+    for pname in effective_plates:
         ps = tile.plates.get(pname)
         if ps is None:
             continue

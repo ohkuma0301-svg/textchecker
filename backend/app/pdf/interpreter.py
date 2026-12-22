@@ -519,7 +519,29 @@ class ContentInterpreter:
                 if str(g.get("/S", "")) == "/Transparency":
                     # 透明グループ自体は合成結果に影響しない場合も多いが、注意として記録
                     pass
-            res = xobj.get("/Resources", parent_resources)
+            own_res = xobj.get("/Resources")
+            if own_res is None:
+                res = parent_resources
+            elif parent_resources is None:
+                res = own_res
+            else:
+                # Form XObject が独自の /Resources を持つ場合も、親の /ColorSpace・/ExtGState 等を継承する
+                merged = pikepdf.Dictionary()
+                for sub_key in ("/ColorSpace", "/ExtGState", "/XObject", "/Pattern", "/Shading", "/Properties"):
+                    p_sub = parent_resources.get(sub_key)
+                    o_sub = own_res.get(sub_key)
+                    if p_sub is not None and o_sub is not None:
+                        d = pikepdf.Dictionary()
+                        for k, v in p_sub.items():
+                            d[k] = v
+                        for k, v in o_sub.items():
+                            d[k] = v
+                        merged[sub_key] = d
+                    elif o_sub is not None:
+                        merged[sub_key] = o_sub
+                    elif p_sub is not None:
+                        merged[sub_key] = p_sub
+                res = merged
             oc_name = self._oc_of(xobj)
             new_stack = list(oc_stack) + ([oc_name] if oc_name else [])
             self._exec(xobj, res, sub_gs, new_stack)

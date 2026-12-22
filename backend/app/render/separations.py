@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -132,7 +133,7 @@ def render_separations(
             continue
         m_paren = re.match(r"^sep\((.+)\)\.tif$", f.name)
         if m_paren:
-            ink_name = m_paren.group(1)
+            ink_name = urllib.parse.unquote(m_paren.group(1))
             if ink_name not in plates:
                 plates[ink_name] = f
             continue
@@ -181,7 +182,12 @@ def compose_plates(
     - enabled_plates が None の場合は全版を表示。
     - single_grayscale=True かつ有効版が1枚のときはグレースケール（黒=100%, 白=0%）で表示。
     """
-    selected = list(sep.plate_paths.keys()) if enabled_plates is None else [p for p in enabled_plates if p in sep.plate_paths]
+    if enabled_plates is None:
+        selected = list(sep.plate_paths.keys())
+    else:
+        known = set(inks.keys())
+        extra_unlisted = [p for p in sep.plate_paths.keys() if p not in known]
+        selected = [p for p in enabled_plates if p in sep.plate_paths] + (extra_unlisted if enabled_plates else [])
 
     if not selected:
         return Image.new("RGB", (sep.width_px, sep.height_px), (255, 255, 255))

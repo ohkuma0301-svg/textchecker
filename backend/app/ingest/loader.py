@@ -84,6 +84,45 @@ def _live_text(path: Path, page_index: int, base) -> list[LiveTextSpan]:
     return spans
 
 
+def _scan_resources_spots(
+    resources,
+    resolver: ColorSpaceResolver,
+    spot_display: dict[str, tuple[int, int, int]],
+    visited: set[tuple[int, int]],
+    depth: int = 0,
+) -> None:
+    """ページおよび入れ子 Form XObject / Pattern / Shading の /ColorSpace から特色版を漏れなく収集する。"""
+    if resources is None or depth > 12:
+        return
+    try:
+        cs_dict = resources.get("/ColorSpace")
+        if cs_dict is not None:
+            for _, cs_obj in cs_dict.items():
+                cs = resolver.resolve(cs_obj, resources)
+                spot_display.update(cs.spot_display)
+        xobjs = resources.get("/XObject")
+        if xobjs is not None:
+            for _, xobj in xobjs.items():
+                try:
+                    og = xobj.objgen if getattr(xobj, "is_indirect", False) else None
+                    if og is not None:
+                        if og in visited:
+                            continue
+                        visited.add(og)
+                    sub = str(xobj.get("/Subtype", ""))
+                    if sub == "/Form":
+                        _scan_resources_spots(xobj.get("/Resources"), resolver, spot_display, visited, depth + 1)
+                    elif sub == "/Image":
+                        csobj = xobj.get("/ColorSpace")
+                        if csobj is not None:
+                            cs = resolver.resolve(csobj, resources)
+                            spot_display.update(cs.spot_display)
+                except Exception:  # noqa: BLE001
+                    continue
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def load(path: Path, original_name: str) -> DocumentModel:
     det = detect(path, original_name)
     if det.kind in ("unsupported", "ai_no_pdf", "ai_legacy"):
@@ -99,7 +138,9 @@ def load(path: Path, original_name: str) -> DocumentModel:
 
     with pikepdf.open(path) as pdf:
         doc.layers = _layers(pdf)
+        visited_xobjs: set[tuple[int, int]] = set()
         for i, page in enumerate(pdf.pages):
+            _scan_resources_spots(page.obj.get("/Resources"), resolver, spot_display, visited_xobjs)
             media = [float(v) for v in page.obj.get("/MediaBox", [0, 0, 595, 842])]
             rotate = int(page.obj.get("/Rotate", 0)) % 360
             base = display_matrix((media[0], media[1], media[2], media[3]), rotate)

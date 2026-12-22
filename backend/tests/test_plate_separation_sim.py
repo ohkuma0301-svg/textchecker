@@ -213,3 +213,74 @@ def test_spot_color_plate_separation_in_sim_crop(tmp_path: Path) -> None:
     right_spot_px = img[h // 2, int(w * 0.75)]
     assert left_cyan_px.mean() > 245, f"特色単版にCMYKシアンが混入: {left_cyan_px}"
     assert right_spot_px.mean() < 60, f"特色単版にPANTONE 871 Cが出ない: {right_spot_px}"
+
+
+def test_hiding_cyan_keeps_black_and_japanese_spot_and_respects_hidden_ocg(tmp_path: Path) -> None:
+    """Cyan を非表示にしても、非表示レイヤー(OCG=OFF)の白版が勝手に現れず、
+    Black および日本語名の特色（スミ）が消えずに黒く表示されること。
+    """
+    if find_ghostscript() is None:
+        return
+
+    import pikepdf
+
+    pdf_path = tmp_path / "ocg_and_jp_spot.pdf"
+    db = DocBuilder()
+    p = db.new_page(60.0, 40.0)
+    # 全面に黄色背景
+    p.rect(2.0, 2.0, 56.0, 36.0, color=CMYK(y=1.0))
+    # 左に CMYK Black (K=100%)
+    p.rect(8.0, 12.0, 14.0, 14.0, color=CMYK(k=1.0))
+    # 右に日本語名の特色「スミ」
+    p.rect(34.0, 12.0, 14.0, 14.0, color=Spot("スミ", 1.0, (0.0, 0.0, 0.0, 1.0)))
+    # 最前面に非表示レイヤーの白ベタ（OCG が壊れると黒文字を白く塗り潰してしまう）
+    with p.layer("白版_非表示"):
+        p.rect(5.0, 5.0, 50.0, 30.0, color=CMYK(c=0.0, m=0.0, y=0.0, k=0.0))
+    db.save(pdf_path)
+
+    with pikepdf.open(pdf_path, allow_overwriting_input=True) as pk:
+        ocgs = list(pk.Root.OCProperties.OCGs)
+        pk.Root.OCProperties.D.OFF = pikepdf.Array(ocgs)
+        pk.save(pdf_path)
+
+    app = create_app(
+        storage_root=tmp_path / "jobs",
+        preset_store=PresetStore(path=tmp_path / "presets.json"),
+    )
+    client = TestClient(app)
+    with open(pdf_path, "rb") as f:
+        up = client.post("/api/jobs", files={"file": ("ocg_and_jp_spot.pdf", f, "application/pdf")})
+    assert up.status_code == 200
+    body = up.json()
+    job_id = body["job_id"]
+    assert any(i["name"] == "スミ" for i in body["inks"])
+
+    # Cyan だけ非表示（Magenta, Yellow, Black, スミ は ON）
+    r = client.get(
+        f"/api/jobs/{job_id}/pages/0/sim-crop",
+        params={
+            "x0": 2.0,
+            "y0": 2.0,
+            "x1": 58.0,
+            "y1": 38.0,
+            "mode": "before",
+            "plates": "Magenta,Yellow,Black,スミ",
+            "mono": "false",
+            "max_px": 600,
+        },
+    )
+    assert r.status_code == 200
+    img = _decode_png(r.content)
+    h, w, _ = img.shape
+    # (15, 19) -> 左の CMYK Black は黒のまま残る
+    black_px = img[h // 2, int(w * 0.23)]
+    # (41, 19) -> 右の日本語特色「スミ」も黒のまま残る
+    spot_px = img[h // 2, int(w * 0.70)]
+    # (30, 8) -> 非表示白レイヤーが勝手にONにならず、黄色背景がそのまま残る
+    yellow_bg_px = img[int(h * 0.2), int(w * 0.5)]
+
+    assert black_px.mean() < 60, f"Cyan非表示でCMYK黒が消えた: {black_px}"
+    assert spot_px.mean() < 60, f"Cyan非表示で日本語特色『スミ』が消えた: {spot_px}"
+    assert int(yellow_bg_px[0]) > 200 and int(yellow_bg_px[1]) > 180 and int(yellow_bg_px[2]) < 80, (
+        f"非表示レイヤー(OCG=OFF)の白が勝手に現れた: {yellow_bg_px}"
+    )
