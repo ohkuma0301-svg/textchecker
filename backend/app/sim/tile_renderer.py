@@ -43,9 +43,39 @@ WORLD_TILE_MM: float = 24.0
 MM_TO_PT: float = 72.0 / 25.4
 # PyMuPDF(CMYK/RGB) 時の 2400 dpi 最大タイル数（7×7 = 49 タイル ≒ 168mm × 168mm）
 MAX_EXACT_TILES: int = 49
-# Ghostscript(特色あり) 時は1回の起動でまとめて切り出すため、3×3 = 9 タイル（72mm × 72mm）まで完全 2400 dpi
+# Ghostscript(特色あり) 時: デスクトップは 4×4 = 16 タイル（96mm × 96mm）まで完全 2400 dpi、クラウドは 9 タイル
 MAX_EXACT_TILES_GS: int = 9
-OVERVIEW_FIXED_DPI: float = 360.0
+MAX_EXACT_TILES_GS_DESKTOP: int = 16
+# 広域〜中倍率（100%〜400%）でも微小文字が一切潰れないよう、AA4＋高解像度スーパーサンプリング上限を設定
+OVERVIEW_FIXED_DPI: float = 600.0
+OVERVIEW_FIXED_DPI_DESKTOP: float = 1200.0
+
+
+def _is_desktop_mode() -> bool:
+    return os.environ.get("TC_DESKTOP_MODE") == "1"
+
+
+def _exact_tile_limit(use_gs: bool) -> int:
+    if not use_gs:
+        return MAX_EXACT_TILES
+    return MAX_EXACT_TILES_GS_DESKTOP if _is_desktop_mode() else MAX_EXACT_TILES_GS
+
+
+def _calc_overview_dpi(view_w_mm: float, view_h_mm: float, max_px: int, use_gs: bool) -> float:
+    """中倍率・広域表示で文字潰れを防ぐスーパーサンプリング DPI を決定する。
+
+    - デスクトップ版は表示幅の最大 2倍相当（3600〜4200px, 最大 1200 dpi）＋ GS 4×4 アンチエイリアスで描画し、
+      cv2.INTER_AREA で縮小することで 100%〜400% のどの倍率でも極小漢字を鮮明・正確に再現する。
+    - クラウド無料枠は 512MB メモリ枠内に収めつつ最大 2400px / 600 dpi + AA4 を確保する。
+    """
+    long_mm = max(view_w_mm, view_h_mm, 0.2)
+    if _is_desktop_mode():
+        cap_px = min(4200, max(int(max_px * 2), 3600))
+        max_dpi = OVERVIEW_FIXED_DPI_DESKTOP
+    else:
+        cap_px = min(2400, max(int(max_px * 1.35), 2000)) if use_gs else min(2800, max(int(max_px * 1.5), 2200))
+        max_dpi = OVERVIEW_FIXED_DPI
+    return min(max_dpi, max(150.0, (cap_px * 25.4) / long_mm))
 
 
 @dataclass
@@ -155,9 +185,11 @@ def _extract_rect_plates_ghostscript(
             "-dNumRenderingThreads=4",
             "-sCompression=pack",
             "-dOverprint=/enable",
-            f"-sOutputFile={out_prefix}",
-            str(crop_pdf),
         ]
+        # 中倍率〜広域（1800 dpi 未満）は 4×4 サブピクセルアンチエイリアスを有効化し、微小文字の画線潰れ・ジャギーを完全に防ぐ
+        if dpi < 1800.0:
+            cmd.extend(["-dGraphicsAlphaBits=4", "-dTextAlphaBits=4"])
+        cmd.extend([f"-sOutputFile={out_prefix}", str(crop_pdf)])
         run_kwargs: dict = {"capture_output": True, "text": True, "check": False}
         if sys.platform == "win32":
             run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -262,12 +294,16 @@ def _simulate_rect_multiplate(
                 local_neg_rects.append((ix0, iy0, ix1, iy1))
 
     sim_plates: dict[str, PlateTileSlice | None] = {}
+    non_empty_items: list[tuple[str, np.ndarray]] = []
     for pname, cov_u8 in raw_plates.items():
         # 空版（全面 0%）は None にしてメモリ＆計算時間をゼロに
         if int(cov_u8.max()) == 0:
             sim_plates[pname] = None
-            continue
+        else:
+            non_empty_items.append((pname, cov_u8))
 
+    def _sim_one_plate(item: tuple[str, np.ndarray]) -> tuple[str, PlateTileSlice | None]:
+        pname, cov_u8 = item
         res = simulate_plate_coverage(cov_u8, sim_params, dpi=dpi, negative=False)
         neg_haze = np.zeros((h_px, w_px), dtype=np.uint8)
 
@@ -280,15 +316,23 @@ def _simulate_rect_multiplate(
         b_crop = res.before[ty0:ty1, tx0:tx1]
         a_crop = res.after[ty0:ty1, tx0:tx1]
         if int(b_crop.max()) == 0 and int(a_crop.max()) == 0:
-            sim_plates[pname] = None
-            continue
+            return pname, None
 
-        sim_plates[pname] = PlateTileSlice(
+        return pname, PlateTileSlice(
             before=b_crop.copy(),
             after=a_crop.copy(),
             haze=res.haze[ty0:ty1, tx0:tx1].copy(),
             neg_haze=neg_haze[ty0:ty1, tx0:tx1].copy(),
         )
+
+    if len(non_empty_items) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(non_empty_items))) as pool:
+            for pname, pslice in pool.map(_sim_one_plate, non_empty_items):
+                sim_plates[pname] = pslice
+    else:
+        for item in non_empty_items:
+            pname, pslice = _sim_one_plate(item)
+            sim_plates[pname] = pslice
 
     return MultiPlateTile(height=out_h, width=out_w, plates=sim_plates)
 
@@ -516,7 +560,7 @@ def render_viewport_sim(
     )
     known_spots = [name for name, info in inks.items() if info.kind == "spot"]
     use_gs = bool(known_spots and find_ghostscript())
-    exact_tile_limit = MAX_EXACT_TILES_GS if use_gs else MAX_EXACT_TILES
+    exact_tile_limit = _exact_tile_limit(use_gs)
 
     norm_neg = tuple(
         sorted(
@@ -545,11 +589,9 @@ def render_viewport_sim(
     ty_end = int(math.floor(max(cy1 - 1e-6, cy0) / WORLD_TILE_MM))
     num_tiles = (tx_end - tx_start + 1) * (ty_end - ty_start + 1)
 
-    # 広域俯瞰: 1回の分版＋シミュレートで全版をキャッシュし、チャンネル切替を瞬時(<30ms)にする
+    # 広域〜中倍率: 1回の AA4＋スーパーサンプリング分版＋シミュレートで全版をキャッシュし、文字潰れなし＆瞬時切替
     if num_tiles > exact_tile_limit:
-        long_mm = max(view_w_mm, view_h_mm)
-        cap_px = min(max_px, 1400) if use_gs else max_px
-        overview_dpi = min(OVERVIEW_FIXED_DPI, max(120.0, (cap_px * 25.4) / long_mm))
+        overview_dpi = _calc_overview_dpi(view_w_mm, view_h_mm, max_px, use_gs)
         ov_key = (
             "overview",
             page_idx,
@@ -795,7 +837,7 @@ def prepare_viewport_sim(
     all_ink_names = list(inks.keys()) if inks else list(PROCESS_INKS)
     known_spots = [name for name, info in inks.items() if info.kind == "spot"]
     use_gs = bool(known_spots and find_ghostscript())
-    exact_tile_limit = MAX_EXACT_TILES_GS if use_gs else MAX_EXACT_TILES
+    exact_tile_limit = _exact_tile_limit(use_gs)
 
     # 1回 render_viewport_sim をダミー空選択ではなく最小コストで実行すると全版キャッシュが埋まる
     # まずキャッシュを確実に埋めるため、空でない全版チェック付きで計算
@@ -842,9 +884,7 @@ def prepare_viewport_sim(
 
     active: set[str] = set()
     if is_overview:
-        long_mm = max(view_w_mm, view_h_mm)
-        cap_px = min(max_px, 1400) if use_gs else max_px
-        overview_dpi = min(OVERVIEW_FIXED_DPI, max(120.0, (cap_px * 25.4) / long_mm))
+        overview_dpi = _calc_overview_dpi(view_w_mm, view_h_mm, max_px, use_gs)
         ov_key = (
             "overview",
             page_idx,

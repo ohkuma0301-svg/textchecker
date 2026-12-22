@@ -419,3 +419,67 @@ def test_shift_jis_spot_names_white_and_sumi_end_to_end(tmp_path: Path) -> None:
     r_wm = client.get(f"/api/jobs/{job_id}/pages/0/plate-layer", params={"plate": "白", "mono": "true"})
     img_wm = _decode_png(r_wm.content)
     assert img_wm[img_wm.shape[0] // 2, int(img_wm.shape[1] * 0.25)].mean() < 50
+
+
+def test_medium_zoom_overview_preserves_thin_gaps_with_aa4_no_crushing(tmp_path: Path, monkeypatch) -> None:
+    """中倍率（251% 相当: 180mm 表示範囲）でも特色版が 4×4 アンチエイリアス＋高解像度で描画され、
+    0.18mm の狭い白抜き隙間が潰れず、滑らかな階調で正確に表示されること。
+    """
+    if find_ghostscript() is None:
+        return
+
+    monkeypatch.setenv("TC_DESKTOP_MODE", "1")
+    pdf_path = tmp_path / "medium_zoom_thin_lines.pdf"
+    db = DocBuilder()
+    # 大判パッケージ（300mm × 300mm）の中央に特色「黒」で 0.16mm 細線＋0.18mm 隙間の縞を配置
+    p = db.new_page(300.0, 300.0)
+    spot_k = Spot("黒", 1.0, (0.0, 0.0, 0.0, 1.0))
+    for i in range(6):
+        y = 140.0 + i * 0.34  # 線幅 0.16mm + 隙間 0.18mm = ピッチ 0.34mm
+        p.rect(120.0, y, 60.0, 0.16, color=spot_k)
+    db.save(pdf_path)
+
+    app = create_app(
+        storage_root=tmp_path / "jobs",
+        preset_store=PresetStore(path=tmp_path / "presets.json"),
+    )
+    client = TestClient(app)
+    with open(pdf_path, "rb") as f:
+        up = client.post("/api/jobs", files={"file": ("medium_zoom_thin_lines.pdf", f, "application/pdf")})
+    assert up.status_code == 200
+    job_id = up.json()["job_id"]
+
+    # 251% 相当の広域（180mm × 180mm）を取得（overview パスを通る）
+    r = client.get(
+        f"/api/jobs/{job_id}/pages/0/sim-crop",
+        params={
+            "x0": 60.0,
+            "y0": 60.0,
+            "x1": 240.0,
+            "y1": 240.0,
+            "mode": "before",
+            "plates": "黒",
+            "mono": "false",
+            "max_px": 1800,
+        },
+    )
+    assert r.status_code == 200
+    used_dpi = int(r.headers.get("X-Sim-Dpi", "0"))
+    assert used_dpi >= 450, f"デスクトップ中倍率の解像度が低すぎる: {used_dpi} dpi"
+
+    img = _decode_png(r.content)
+    gray = img.mean(axis=2)
+    # 縞領域 (x=130..170mm, y=139.5..142.5mm) を切り出して、アンチエイリアス階調と白隙間の分離を確認
+    h, w = gray.shape
+    y0 = int(round((139.5 - 60.0) / 180.0 * h))
+    y1 = int(round((142.5 - 60.0) / 180.0 * h))
+    x0 = int(round((130.0 - 60.0) / 180.0 * w))
+    x1 = int(round((170.0 - 60.0) / 180.0 * w))
+    profile = gray[y0:y1, x0:x1].mean(axis=1)
+    # 6本の黒線と5本の白隙間が潰れずに山谷として分離していること
+    assert float(profile.min()) < 90.0, f"黒線が描画されていない: min={profile.min()}"
+    # 黒線間の内部プロファイルに明るい白隙間が存在する（全面黒潰れしない）
+    dark_idx = np.where(profile < 140.0)[0]
+    assert len(dark_idx) >= 6
+    inner = profile[dark_idx[0] : dark_idx[-1] + 1]
+    assert float(inner.max()) > 170.0, f"中倍率で0.18mmの白抜き隙間が潰れた: inner_max={inner.max()}"

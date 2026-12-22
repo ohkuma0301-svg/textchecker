@@ -167,10 +167,10 @@ def create_app(
                 return job.base_plate_covs[page_idx]
 
             pg = job.doc.pages[page_idx]
-            # デスクトップ版は最大 2400px（鮮明）、クラウドは 1600px
-            base_cap_px = 2400 if os.environ.get("TC_DESKTOP_MODE") == "1" else 1600
+            # デスクトップ版は最大 3600px（全体表示でも微小文字が潰れない鮮明解像度）、クラウドは 1800px
+            base_cap_px = 3600 if os.environ.get("TC_DESKTOP_MODE") == "1" else 1800
             long_mm = max(pg.width_mm, pg.height_mm, 1.0)
-            eff_dpi = max(72, min(200, int((base_cap_px * 25.4) / long_mm)))
+            eff_dpi = max(72, min(250, int((base_cap_px * 25.4) / long_mm)))
 
             covs: dict[str, np.ndarray] = {}
             gs = find_ghostscript()

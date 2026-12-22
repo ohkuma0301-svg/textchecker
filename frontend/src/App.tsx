@@ -728,18 +728,18 @@ export function App() {
     }
 
     const hasSpotInks = job.inks.some((i) => i.kind === "spot");
-    const exactLimit = hasSpotInks ? 9 : 49;
+    const exactLimit = hasSpotInks ? 16 : 49;
     const tx0 = Math.floor(visibleBox.x0 / 24.0);
     const ty0 = Math.floor(visibleBox.y0 / 24.0);
     const tx1 = Math.floor(Math.max(visibleBox.x1 - 1e-6, visibleBox.x0) / 24.0);
     const ty1 = Math.floor(Math.max(visibleBox.y1 - 1e-6, visibleBox.y0) / 24.0);
     setIsOverviewSim((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > exactLimit);
 
-    // 「元データ」モードで全体表示に近いときは、事前分版済みのベース全版レイヤーだけで鮮明＆0ms切替
+    // 「元データ」モードでほぼページ全体を表示しているときのみベース全版レイヤーを使用（少しでも拡大したら即高精細AA4タイルへ）
     if (
       previewMode === "before" &&
-      visibleBox.visW > currentPage.width_mm * 0.72 &&
-      visibleBox.visH > currentPage.height_mm * 0.72
+      visibleBox.visW > currentPage.width_mm * 0.88 &&
+      visibleBox.visH > currentPage.height_mm * 0.88
     ) {
       setTileStack(null);
       return;
@@ -756,7 +756,7 @@ export function App() {
     const timer = window.setTimeout(async () => {
       const box = { x0: visibleBox.x0, y0: visibleBox.y0, x1: visibleBox.x1, y1: visibleBox.y1 };
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
-      const reqMaxPx = clamp(Math.round(Math.max(visibleBox.sw, visibleBox.sh) * dpr * 1.05), 900, 1800);
+      const reqMaxPx = clamp(Math.round(Math.max(visibleBox.sw, visibleBox.sh) * dpr * 1.25), 1400, 2400);
 
       const fetchBlobUrl = async (url: string): Promise<string> => {
         const resp = await fetch(url, { signal: ac.signal });
@@ -883,7 +883,7 @@ export function App() {
     const timer = window.setTimeout(async () => {
       const box = { x0: visibleBox.x0, y0: visibleBox.y0, x1: visibleBox.x1, y1: visibleBox.y1 };
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
-      const reqMaxPx = clamp(Math.round(Math.max(visibleBox.sw, visibleBox.sh) * dpr * 1.05), 900, 1800);
+      const reqMaxPx = clamp(Math.round(Math.max(visibleBox.sw, visibleBox.sh) * dpr * 1.25), 1400, 2400);
       const u = buildSimCropUrl(job.job_id, pageIdx, box, "diff", simParams, pageNegBoxes, {
         plates: activePlateList,
         mono: plateMono,
