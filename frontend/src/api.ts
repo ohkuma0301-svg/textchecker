@@ -107,6 +107,48 @@ export function buildRenderUrl(
   return `/api/jobs/${jobId}/pages/${pageIdx}/render?${q.toString()}`;
 }
 
+export function buildPlateLayerUrl(
+  jobId: string,
+  pageIdx: number,
+  plate: string,
+  mono: boolean
+): string {
+  const q = new URLSearchParams({
+    plate,
+    mono: String(mono),
+  });
+  return `/api/jobs/${jobId}/pages/${pageIdx}/plate-layer?${q.toString()}`;
+}
+
+export async function prepareSimViewport(
+  jobId: string,
+  pageIdx: number,
+  box: { x0: number; y0: number; x1: number; y1: number },
+  simParams: SimParams,
+  negBoxes: [number, number, number, number][],
+  maxPx = 1600,
+  signal?: AbortSignal
+): Promise<{ active_plates: string[]; dpi: number; overview: boolean }> {
+  const q = new URLSearchParams({
+    x0: box.x0.toFixed(3),
+    y0: box.y0.toFixed(3),
+    x1: box.x1.toFixed(3),
+    y1: box.y1.toFixed(3),
+    min_line_v_mm: String(simParams.min_line_v_mm),
+    min_line_h_mm: String(simParams.min_line_h_mm),
+    min_knockout_v_mm: String(simParams.min_knockout_v_mm),
+    min_knockout_h_mm: String(simParams.min_knockout_h_mm),
+    gain_v_mm: String(simParams.gain_v_mm),
+    gain_h_mm: String(simParams.gain_h_mm),
+    bleed_strength: String(simParams.bleed_strength),
+    max_px: String(maxPx),
+  });
+  if (negBoxes.length > 0) {
+    q.set("neg_boxes", JSON.stringify(negBoxes));
+  }
+  return handleJson(await fetch(`/api/jobs/${jobId}/pages/${pageIdx}/sim-prepare?${q.toString()}`, { signal }));
+}
+
 export function buildSimCropUrl(
   jobId: string,
   pageIdx: number,

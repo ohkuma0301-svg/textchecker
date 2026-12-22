@@ -111,6 +111,7 @@ export interface Messages {
   channelsComposite: string;
   channelsHint: string;
   spotBadge: string;
+  separatingBanner: string;
 }
 
 const MESSAGES: Record<Lang, Messages> = {
@@ -203,6 +204,7 @@ const MESSAGES: Record<Lang, Messages> = {
     channelsComposite: "合成（全版）",
     channelsHint: "行クリック: 単版 ／ 👁: ON・OFF ／ Mキー: カラー⇔モノクロ",
     spotBadge: "特色",
+    separatingBanner: "全チャンネル（CMYK・特色）を一括分版して読み込んでいます...",
   },
   en: {
     appTitle: "Print Result Simulator",
@@ -293,6 +295,7 @@ const MESSAGES: Record<Lang, Messages> = {
     channelsComposite: "Composite (All)",
     channelsHint: "Click row: Solo | 👁: Toggle | M key: Color/Mono",
     spotBadge: "Spot",
+    separatingBanner: "Separating all CMYK & Spot channels upfront...",
   },
   vi: {
     appTitle: "Mô phỏng Kết quả In",
@@ -383,6 +386,7 @@ const MESSAGES: Record<Lang, Messages> = {
     channelsComposite: "Tổng hợp (Tất cả)",
     channelsHint: "Bấm dòng: Xem đơn | 👁: Bật/Tắt | Phím M: Màu/Đơn sắc",
     spotBadge: "Pha",
+    separatingBanner: "Đang tách sẵn toàn bộ các kênh màu CMYK & màu pha...",
   },
 };
 

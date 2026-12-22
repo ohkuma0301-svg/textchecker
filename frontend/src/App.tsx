@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
-  buildRenderUrl,
+  buildPlateLayerUrl,
   buildSimCropUrl,
   cancelChecks,
   deletePreset,
   fetchPresets,
   loadSampleJob,
+  prepareSimViewport,
   runPrintSim,
   savePreset,
   uploadFile,
@@ -47,13 +48,23 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
-interface TileBox {
+interface TileStack {
   x0: number;
   y0: number;
   x1: number;
   y1: number;
-  beforeUrl?: string;
-  simUrl?: string;
+  beforeColor?: Record<string, string>;
+  beforeMono?: Record<string, string>;
+  afterColor?: Record<string, string>;
+  afterMono?: Record<string, string>;
+}
+
+interface DiffTile {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  url: string;
 }
 
 export function App() {
@@ -134,8 +145,9 @@ export function App() {
     moved: boolean;
   }>({ active: false, startX: 0, startY: 0, origPanX: 0, origPanY: 0, moved: false });
 
-  // 1500%+ 鮮明タイル（非スケール独立レイヤーで描画）
-  const [tile, setTile] = useState<TileBox | null>(null);
+  // 1500%+ 鮮明タイル（全版を乗算合成スタックで保持し、チャンネル切替を 0ms に）
+  const [tileStack, setTileStack] = useState<TileStack | null>(null);
+  const [diffTile, setDiffTile] = useState<DiffTile | null>(null);
   const [tileLoading, setTileLoading] = useState(false);
   const [isOverviewSim, setIsOverviewSim] = useState(false);
 
@@ -148,6 +160,7 @@ export function App() {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const tileBlobUrlsRef = useRef<string[]>([]);
+  const diffBlobUrlRef = useRef<string | null>(null);
 
   // 初期プリセット取得
   useEffect(() => {
@@ -211,7 +224,8 @@ export function App() {
       setRulerLine(null);
       setUploadError(null);
       setStatusNote(null);
-      setTile(null);
+      setTileStack(null);
+      setDiffTile(null);
       const nextPlates: Record<string, boolean> = {};
       for (const ink of summary.inks) {
         nextPlates[ink.name] = true;
@@ -396,14 +410,15 @@ export function App() {
     setEnabledPlates(next);
   }, [job]);
 
-  const renderUrl = useMemo(() => {
-    if (!job) return null;
-    return buildRenderUrl(job.job_id, pageIdx, {
-      plates: activePlateList,
-      grayscale: plateMono,
-      dpi: 150,
-    });
-  }, [job, pageIdx, activePlateList, plateMono]);
+  // 全版の事前分版済みベースレイヤーURL（カラー＆モノクロ両方。初回読込後にブラウザ内キャッシュされ0ms切替）
+  const basePlateLayers = useMemo(() => {
+    if (!job) return [];
+    return job.inks.map((ink) => ({
+      name: ink.name,
+      colorUrl: buildPlateLayerUrl(job.job_id, pageIdx, ink.name, false),
+      monoUrl: buildPlateLayerUrl(job.job_id, pageIdx, ink.name, true),
+    }));
+  }, [job, pageIdx]);
 
   const visibleFindings = useMemo(
     () =>
@@ -669,70 +684,79 @@ export function App() {
     }
   };
 
-  // オンデマンド高精細タイル取得（AbortController で古いリクエストを即中断し、チャンネル切替を瞬時に反映）
-  useEffect(() => {
-    const clearOldBlobs = () => {
-      for (const u of tileBlobUrlsRef.current) {
-        URL.revokeObjectURL(u);
-      }
-      tileBlobUrlsRef.current = [];
-    };
-
-    if (!job || !currentPage || !stageRef.current) {
-      setTile(null);
-      clearOldBlobs();
-      return;
-    }
-    const sw = stageRef.current.clientWidth;
-    const sh = stageRef.current.clientHeight;
-    if (sw <= 0 || sh <= 0) return;
-
+  // 現在の表示領域（mm）
+  const visibleBox = useMemo(() => {
+    const stage = stageRef.current;
+    if (!job || !currentPage || !stage) return null;
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    if (sw <= 0 || sh <= 0) return null;
     const visX0 = Math.max(0, -view.panX / (BASE_PX_PER_MM * view.scale));
     const visY0 = Math.max(0, -view.panY / (BASE_PX_PER_MM * view.scale));
     const visX1 = Math.min(currentPage.width_mm, (sw - view.panX) / (BASE_PX_PER_MM * view.scale));
     const visY1 = Math.min(currentPage.height_mm, (sh - view.panY) / (BASE_PX_PER_MM * view.scale));
-
     const visW = visX1 - visX0;
     const visH = visY1 - visY0;
-    if (visW <= 0.2 || visH <= 0.2) {
-      setTile(null);
+    if (visW <= 0.2 || visH <= 0.2) return null;
+    const padX = visW * 0.05;
+    const padY = visH * 0.05;
+    return {
+      visW,
+      visH,
+      sw,
+      sh,
+      x0: Math.max(0, visX0 - padX),
+      y0: Math.max(0, visY0 - padY),
+      x1: Math.min(currentPage.width_mm, visX1 + padX),
+      y1: Math.min(currentPage.height_mm, visY1 + padY),
+    };
+  }, [job, currentPage, view]);
+
+  // 1) 全版乗算スタック用 2400 dpi 高精細タイル取得
+  // ※ activePlateList / plateMono を依存配列に含めないため、チャンネル ON/OFF や カラー⇔モノクロ切替では
+  //   一切通信が発生せず 0ms で切り替わる！
+  useEffect(() => {
+    const clearOldBlobs = () => {
+      for (const u of tileBlobUrlsRef.current) URL.revokeObjectURL(u);
+      tileBlobUrlsRef.current = [];
+    };
+
+    if (!job || !currentPage || !visibleBox) {
+      setTileStack(null);
+      clearOldBlobs();
       return;
     }
 
     const hasSpotInks = job.inks.some((i) => i.kind === "spot");
     const exactLimit = hasSpotInks ? 9 : 49;
-    const tx0 = Math.floor(visX0 / 24.0);
-    const ty0 = Math.floor(visY0 / 24.0);
-    const tx1 = Math.floor(Math.max(visX1 - 1e-6, visX0) / 24.0);
-    const ty1 = Math.floor(Math.max(visY1 - 1e-6, visY0) / 24.0);
+    const tx0 = Math.floor(visibleBox.x0 / 24.0);
+    const ty0 = Math.floor(visibleBox.y0 / 24.0);
+    const tx1 = Math.floor(Math.max(visibleBox.x1 - 1e-6, visibleBox.x0) / 24.0);
+    const ty1 = Math.floor(Math.max(visibleBox.y1 - 1e-6, visibleBox.y0) / 24.0);
     setIsOverviewSim((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > exactLimit);
 
+    // 「元データ」モードで全体表示に近いときは、事前分版済みのベース全版レイヤーだけで鮮明＆0ms切替
     if (
       previewMode === "before" &&
-      activePlateList === null &&
-      !plateMono &&
-      visW > currentPage.width_mm * 0.9 &&
-      visH > currentPage.height_mm * 0.9
+      visibleBox.visW > currentPage.width_mm * 0.72 &&
+      visibleBox.visH > currentPage.height_mm * 0.72
     ) {
-      setTile(null);
+      setTileStack(null);
+      return;
+    }
+
+    // 差分単体モードでは乗算スタック不要（下の diff 用 effect が処理）
+    if (previewMode === "diff") {
+      setTileStack(null);
       return;
     }
 
     let cancelled = false;
     const ac = new AbortController();
-    const delayMs = previewMode === "before" && activePlateList === null && !plateMono ? 120 : 180;
-    const timer = window.setTimeout(() => {
-      const padX = visW * 0.05;
-      const padY = visH * 0.05;
-      const box = {
-        x0: Math.max(0, visX0 - padX),
-        y0: Math.max(0, visY0 - padY),
-        x1: Math.min(currentPage.width_mm, visX1 + padX),
-        y1: Math.min(currentPage.height_mm, visY1 + padY),
-      };
+    const timer = window.setTimeout(async () => {
+      const box = { x0: visibleBox.x0, y0: visibleBox.y0, x1: visibleBox.x1, y1: visibleBox.y1 };
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
-      const reqMaxPx = clamp(Math.round(Math.max(sw, sh) * dpr * 1.05), 1000, 2000);
-      const cropOpts = { plates: activePlateList, mono: plateMono, maxPx: reqMaxPx };
+      const reqMaxPx = clamp(Math.round(Math.max(visibleBox.sw, visibleBox.sh) * dpr * 1.05), 900, 1800);
 
       const fetchBlobUrl = async (url: string): Promise<string> => {
         const resp = await fetch(url, { signal: ac.signal });
@@ -741,55 +765,150 @@ export function App() {
         return URL.createObjectURL(blob);
       };
 
-      const applyTile = (nextTile: TileBox, newUrls: string[]) => {
-        if (cancelled) {
-          for (const u of newUrls) URL.revokeObjectURL(u);
-          return;
-        }
-        const prevUrls = tileBlobUrlsRef.current;
-        tileBlobUrlsRef.current = newUrls;
-        setTile(nextTile);
-        window.setTimeout(() => {
-          for (const u of prevUrls) URL.revokeObjectURL(u);
-        }, 500);
-      };
+      const createdUrls: string[] = [];
+      const needBefore = previewMode === "before" || previewMode === "split";
+      const needAfter =
+        previewMode === "after" || (previewMode === "split" && splitRightMode === "after");
 
       setTileLoading(true);
-      if (previewMode === "before") {
-        const u = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, cropOpts);
-        fetchBlobUrl(u)
-          .then((loaded) => applyTile({ ...box, beforeUrl: loaded }, [loaded]))
-          .catch(() => {})
-          .finally(() => {
-            if (!cancelled) setTileLoading(false);
-          });
-      } else if (previewMode === "after" || previewMode === "diff") {
-        const u = buildSimCropUrl(job.job_id, pageIdx, box, previewMode, simParams, pageNegBoxes, cropOpts);
-        fetchBlobUrl(u)
-          .then((loaded) => applyTile({ ...box, simUrl: loaded }, [loaded]))
-          .catch(() => {})
-          .finally(() => {
-            if (!cancelled) setTileLoading(false);
-          });
-      } else {
-        const uBefore = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, cropOpts);
-        const uSim = buildSimCropUrl(
+      try {
+        // 1回だけサーバ側キャッシュを準備し、この範囲にインクが存在する非空版リストを取得
+        const prep = await prepareSimViewport(
           job.job_id,
           pageIdx,
           box,
-          splitRightMode,
           simParams,
           pageNegBoxes,
-          cropOpts
+          reqMaxPx,
+          ac.signal
         );
-        Promise.all([fetchBlobUrl(uBefore), fetchBlobUrl(uSim)])
-          .then(([lb, ls]) => applyTile({ ...box, beforeUrl: lb, simUrl: ls }, [lb, ls]))
-          .catch(() => {})
-          .finally(() => {
-            if (!cancelled) setTileLoading(false);
-          });
+        if (cancelled) return;
+        setIsOverviewSim(prep.overview);
+        const platesToLoad = prep.active_plates;
+
+        const beforeColor: Record<string, string> = {};
+        const beforeMono: Record<string, string> = {};
+        const afterColor: Record<string, string> = {};
+        const afterMono: Record<string, string> = {};
+
+        const tasks: Promise<void>[] = [];
+        for (const pname of platesToLoad) {
+          if (needBefore) {
+            const uC = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, {
+              plates: [pname],
+              mono: false,
+              maxPx: reqMaxPx,
+            });
+            const uM = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, {
+              plates: [pname],
+              mono: true,
+              maxPx: reqMaxPx,
+            });
+            tasks.push(
+              fetchBlobUrl(uC).then((u) => {
+                createdUrls.push(u);
+                beforeColor[pname] = u;
+              }),
+              fetchBlobUrl(uM).then((u) => {
+                createdUrls.push(u);
+                beforeMono[pname] = u;
+              })
+            );
+          }
+          if (needAfter) {
+            const uC = buildSimCropUrl(job.job_id, pageIdx, box, "after", simParams, pageNegBoxes, {
+              plates: [pname],
+              mono: false,
+              maxPx: reqMaxPx,
+            });
+            const uM = buildSimCropUrl(job.job_id, pageIdx, box, "after", simParams, pageNegBoxes, {
+              plates: [pname],
+              mono: true,
+              maxPx: reqMaxPx,
+            });
+            tasks.push(
+              fetchBlobUrl(uC).then((u) => {
+                createdUrls.push(u);
+                afterColor[pname] = u;
+              }),
+              fetchBlobUrl(uM).then((u) => {
+                createdUrls.push(u);
+                afterMono[pname] = u;
+              })
+            );
+          }
+        }
+
+        await Promise.all(tasks);
+        if (cancelled) {
+          for (const u of createdUrls) URL.revokeObjectURL(u);
+          return;
+        }
+        const prevUrls = tileBlobUrlsRef.current;
+        tileBlobUrlsRef.current = createdUrls;
+        setTileStack({
+          ...box,
+          beforeColor: needBefore ? beforeColor : undefined,
+          beforeMono: needBefore ? beforeMono : undefined,
+          afterColor: needAfter ? afterColor : undefined,
+          afterMono: needAfter ? afterMono : undefined,
+        });
+        window.setTimeout(() => {
+          for (const u of prevUrls) URL.revokeObjectURL(u);
+        }, 500);
+      } catch {
+        for (const u of createdUrls) URL.revokeObjectURL(u);
+      } finally {
+        if (!cancelled) setTileLoading(false);
       }
-    }, delayMs);
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      ac.abort();
+      window.clearTimeout(timer);
+    };
+  }, [job, currentPage, pageIdx, visibleBox, previewMode, splitRightMode, simParams, pageNegBoxes]);
+
+  // 2) 差分（青=欠落/赤=潰れ）オーバーレイ用タイル取得（キャッシュ済みタイルから約30msで合成）
+  useEffect(() => {
+    const needDiff = previewMode === "diff" || (previewMode === "split" && splitRightMode === "diff");
+    if (!job || !currentPage || !visibleBox || !needDiff) {
+      setDiffTile(null);
+      return;
+    }
+
+    let cancelled = false;
+    const ac = new AbortController();
+    const timer = window.setTimeout(async () => {
+      const box = { x0: visibleBox.x0, y0: visibleBox.y0, x1: visibleBox.x1, y1: visibleBox.y1 };
+      const dpr = Math.min(2.0, window.devicePixelRatio || 1);
+      const reqMaxPx = clamp(Math.round(Math.max(visibleBox.sw, visibleBox.sh) * dpr * 1.05), 900, 1800);
+      const u = buildSimCropUrl(job.job_id, pageIdx, box, "diff", simParams, pageNegBoxes, {
+        plates: activePlateList,
+        mono: plateMono,
+        maxPx: reqMaxPx,
+      });
+      setTileLoading(true);
+      try {
+        const resp = await fetch(u, { signal: ac.signal });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        if (cancelled) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        const prev = diffBlobUrlRef.current;
+        diffBlobUrlRef.current = blobUrl;
+        setDiffTile({ ...box, url: blobUrl });
+        if (prev) window.setTimeout(() => URL.revokeObjectURL(prev), 500);
+      } catch {
+        // ignore aborted
+      } finally {
+        if (!cancelled) setTileLoading(false);
+      }
+    }, 100);
 
     return () => {
       cancelled = true;
@@ -800,7 +919,7 @@ export function App() {
     job,
     currentPage,
     pageIdx,
-    view,
+    visibleBox,
     previewMode,
     splitRightMode,
     simParams,
@@ -812,22 +931,40 @@ export function App() {
   const docW = currentPage ? currentPage.width_mm * BASE_PX_PER_MM : 0;
   const docH = currentPage ? currentPage.height_mm * BASE_PX_PER_MM : 0;
 
-  const tileStyle = useMemo(() => {
-    if (!tile) return null;
-    return {
-      left: view.panX + tile.x0 * BASE_PX_PER_MM * view.scale,
-      top: view.panY + tile.y0 * BASE_PX_PER_MM * view.scale,
-      width: (tile.x1 - tile.x0) * BASE_PX_PER_MM * view.scale,
-      height: (tile.y1 - tile.y0) * BASE_PX_PER_MM * view.scale,
-    };
-  }, [tile, view]);
+  const boxToScreenStyle = useCallback(
+    (b: { x0: number; y0: number; x1: number; y1: number } | null) => {
+      if (!b) return null;
+      return {
+        left: view.panX + b.x0 * BASE_PX_PER_MM * view.scale,
+        top: view.panY + b.y0 * BASE_PX_PER_MM * view.scale,
+        width: (b.x1 - b.x0) * BASE_PX_PER_MM * view.scale,
+        height: (b.y1 - b.y0) * BASE_PX_PER_MM * view.scale,
+      };
+    },
+    [view]
+  );
 
-  const splitTileClipLeftPct = useMemo(() => {
-    if (!tileStyle || !stageRef.current || tileStyle.width <= 0) return 50;
-    const sw = stageRef.current.clientWidth;
-    const dividerX = (splitPct / 100) * sw;
-    return clamp(((dividerX - tileStyle.left) / tileStyle.width) * 100, 0, 100);
-  }, [tileStyle, splitPct]);
+  const stackTileStyle = useMemo(() => boxToScreenStyle(tileStack), [tileStack, boxToScreenStyle]);
+  const diffTileStyle = useMemo(() => boxToScreenStyle(diffTile), [diffTile, boxToScreenStyle]);
+
+  const computeSplitClipLeftPct = useCallback(
+    (st: { left: number; width: number } | null) => {
+      if (!st || !stageRef.current || st.width <= 0) return 50;
+      const sw = stageRef.current.clientWidth;
+      const dividerX = (splitPct / 100) * sw;
+      return clamp(((dividerX - st.left) / st.width) * 100, 0, 100);
+    },
+    [splitPct]
+  );
+
+  const splitStackClipPct = useMemo(
+    () => computeSplitClipLeftPct(stackTileStyle),
+    [stackTileStyle, computeSplitClipLeftPct]
+  );
+  const splitDiffClipPct = useMemo(
+    () => computeSplitClipLeftPct(diffTileStyle),
+    [diffTileStyle, computeSplitClipLeftPct]
+  );
 
   const updateParam = (key: keyof SimParams, value: number) => {
     setSimParams((prev) => ({ ...prev, [key]: Number.isFinite(value) ? value : 0 }));
@@ -930,6 +1067,7 @@ export function App() {
           </div>
         </div>
 
+        {busy && <div className="checking-banner">{t.separatingBanner}</div>}
         {uploadError && <div className="alert alert-error">{uploadError}</div>}
         {statusNote && <div className="alert alert-info">{statusNote}</div>}
 
@@ -1286,9 +1424,9 @@ export function App() {
             </div>
           )}
 
-          {job && currentPage && renderUrl && (
+          {job && currentPage && basePlateLayers.length > 0 && (
             <>
-              {/* ベースドキュメント（軽量 PyMuPDF 全体画像） */}
+              {/* ベースドキュメント: 全チャンネルを事前分版して乗算合成スタック配置（0ms サクサク切替） */}
               <div
                 className={`canvas-wrap ${animateView ? "smooth-transform" : ""}`}
                 style={{
@@ -1297,53 +1435,121 @@ export function App() {
                   transform: `translate(${view.panX}px, ${view.panY}px) scale(${view.scale})`,
                 }}
               >
-                <img src={renderUrl} alt="Preview" className="page-img" draggable={false} />
+                <div className="plate-stack-layer">
+                  {basePlateLayers.map((layer) => {
+                    const isOn = enabledPlates[layer.name] !== false;
+                    return (
+                      <React.Fragment key={layer.name}>
+                        <img
+                          src={layer.colorUrl}
+                          alt=""
+                          className="plate-layer-img"
+                          draggable={false}
+                          style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
+                        />
+                        <img
+                          src={layer.monoUrl}
+                          alt=""
+                          className="plate-layer-img"
+                          draggable={false}
+                          style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
+                        />
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
               </div>
 
-              {/* 1500%+ 鮮明表示＆物理シミュレーション表示タイル（非スケール独立レイヤー） */}
-              {tile && tileStyle && (
+              {/* 1500%+ 鮮明表示＆物理シミュレーション表示タイル（全版乗算スタックで拡大中も 0ms 切替） */}
+              {tileStack && stackTileStyle && (
                 <>
-                  {previewMode === "before" && tile.beforeUrl && (
-                    <img
-                      src={tile.beforeUrl}
-                      alt=""
-                      className={`hires-tile-screen ${animateView ? "smooth-pos" : ""}`}
-                      draggable={false}
-                      style={tileStyle}
-                    />
-                  )}
-                  {(previewMode === "after" || previewMode === "diff") && tile.simUrl && (
-                    <img
-                      src={tile.simUrl}
-                      alt=""
-                      className={`hires-tile-screen ${animateView ? "smooth-pos" : ""}`}
-                      draggable={false}
-                      style={tileStyle}
-                    />
-                  )}
-                  {previewMode === "split" && tile.beforeUrl && tile.simUrl && (
-                    <>
-                      <img
-                        src={tile.beforeUrl}
-                        alt=""
-                        className={`hires-tile-screen ${animateView ? "smooth-pos" : ""}`}
-                        draggable={false}
-                        style={tileStyle}
-                      />
-                      <img
-                        src={tile.simUrl}
-                        alt=""
-                        className={`hires-tile-screen ${animateView ? "smooth-pos" : ""}`}
-                        draggable={false}
+                  {(previewMode === "before" || previewMode === "split") &&
+                    tileStack.beforeColor &&
+                    tileStack.beforeMono && (
+                      <div
+                        className={`hires-tile-stack ${animateView ? "smooth-pos" : ""}`}
+                        style={stackTileStyle}
+                      >
+                        {Object.keys(tileStack.beforeColor).map((pname) => {
+                          const isOn = enabledPlates[pname] !== false;
+                          return (
+                            <React.Fragment key={pname}>
+                              <img
+                                src={tileStack.beforeColor![pname]}
+                                alt=""
+                                className="plate-layer-img"
+                                draggable={false}
+                                style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
+                              />
+                              <img
+                                src={tileStack.beforeMono![pname]}
+                                alt=""
+                                className="plate-layer-img"
+                                draggable={false}
+                                style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
+                              />
+                            </React.Fragment>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                  {(previewMode === "after" ||
+                    (previewMode === "split" && splitRightMode === "after")) &&
+                    tileStack.afterColor &&
+                    tileStack.afterMono && (
+                      <div
+                        className={`hires-tile-stack ${animateView ? "smooth-pos" : ""}`}
                         style={{
-                          ...tileStyle,
-                          clipPath: `inset(0 0 0 ${splitTileClipLeftPct}%)`,
+                          ...stackTileStyle,
+                          ...(previewMode === "split"
+                            ? { clipPath: `inset(0 0 0 ${splitStackClipPct}%)` }
+                            : {}),
                         }}
-                      />
-                    </>
-                  )}
+                      >
+                        {Object.keys(tileStack.afterColor).map((pname) => {
+                          const isOn = enabledPlates[pname] !== false;
+                          return (
+                            <React.Fragment key={pname}>
+                              <img
+                                src={tileStack.afterColor![pname]}
+                                alt=""
+                                className="plate-layer-img"
+                                draggable={false}
+                                style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
+                              />
+                              <img
+                                src={tileStack.afterMono![pname]}
+                                alt=""
+                                className="plate-layer-img"
+                                draggable={false}
+                                style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
+                              />
+                            </React.Fragment>
+                          );
+                        })}
+                      </div>
+                    )}
                 </>
               )}
+
+              {/* 差分（青=欠落/赤=潰れ）オーバーレイタイル */}
+              {diffTile &&
+                diffTileStyle &&
+                (previewMode === "diff" || (previewMode === "split" && splitRightMode === "diff")) && (
+                  <img
+                    src={diffTile.url}
+                    alt=""
+                    className={`hires-tile-screen ${animateView ? "smooth-pos" : ""}`}
+                    draggable={false}
+                    style={{
+                      ...diffTileStyle,
+                      ...(previewMode === "split"
+                        ? { clipPath: `inset(0 0 0 ${splitDiffClipPct}%)` }
+                        : {}),
+                    }}
+                  />
+                )}
 
               {/* 指摘枠・白抜き領域オーバーレイ（常に最前面に鮮明表示） */}
               <div

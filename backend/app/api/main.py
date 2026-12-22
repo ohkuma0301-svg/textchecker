@@ -26,17 +26,28 @@ from pydantic import BaseModel, Field
 
 from ..checks import CheckCancelled, build_default_registry
 from ..ingest import IngestError, load
-from ..model import DocumentModel, Finding
-from ..render import SeparationSet, compose_plates, find_ghostscript, render_separations, sample_ink_values
+from ..model import PROCESS_INKS, DocumentModel, Finding, InkInfo
+from ..render import (
+    SeparationSet,
+    compose_plates,
+    find_ghostscript,
+    infer_plate_display_rgb,
+    is_white_ink_name,
+    render_separations,
+    render_single_plate_layer,
+    sample_ink_values,
+)
 from ..report import build_report_pdf
 from ..sim import (
     PresetStore,
     SimParams,
     SimTileCache,
     get_preset_store,
+    prepare_viewport_sim,
     render_viewport_sim,
 )
 from ..testdata import generate_package_sample
+from PIL import Image
 
 
 @dataclass
@@ -47,6 +58,9 @@ class JobState:
     doc: DocumentModel
     # (page_index, dpi, overprint) -> SeparationSet
     separations: dict[tuple[int, int, bool], SeparationSet] = field(default_factory=dict)
+    # page_index -> {plate_name: uint8 0..255 coverage}（アップロード時に1回だけ全版分版してメモリ保持）
+    base_plate_covs: dict[int, dict[str, np.ndarray]] = field(default_factory=dict)
+    base_plate_size: dict[int, tuple[int, int]] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     last_sim_params: dict[str, Any] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event)
@@ -144,6 +158,65 @@ def create_app(
                     raise HTTPException(status_code=500, detail=f"版別レンダリングに失敗しました: {e}") from e
             return job.separations[key]
 
+    def _ensure_base_plates(job: JobState, page_idx: int) -> dict[str, np.ndarray]:
+        """ページの全版（CMYK＋特色）を1回だけ分版してメモリに常駐させ、未知特色版も doc.inks へ登録する。"""
+        if page_idx < 0 or page_idx >= len(job.doc.pages):
+            raise HTTPException(status_code=404, detail="ページが存在しません。")
+        with job.sep_lock:
+            if page_idx in job.base_plate_covs:
+                return job.base_plate_covs[page_idx]
+
+            pg = job.doc.pages[page_idx]
+            # デスクトップ版は最大 2400px（鮮明）、クラウドは 1600px
+            base_cap_px = 2400 if os.environ.get("TC_DESKTOP_MODE") == "1" else 1600
+            long_mm = max(pg.width_mm, pg.height_mm, 1.0)
+            eff_dpi = max(72, min(200, int((base_cap_px * 25.4) / long_mm)))
+
+            covs: dict[str, np.ndarray] = {}
+            gs = find_ghostscript()
+            if gs is not None:
+                spots = [i.name for i in job.doc.inks.values() if i.kind == "spot"]
+                try:
+                    sep = render_separations(
+                        job.pdf_path,
+                        job.work_dir / "seps",
+                        page_index=page_idx,
+                        dpi=eff_dpi,
+                        overprint=True,
+                        known_spots=spots,
+                    )
+                    job.separations[(page_idx, eff_dpi, True)] = sep
+                    for pname, tif_path in sep.plate_paths.items():
+                        # Ghostscript が実際に分離した未知の特色版（白版・スミ 等）を自動で doc.inks に登録
+                        if pname not in job.doc.inks:
+                            rgb = infer_plate_display_rgb(sep, pname, job.doc.inks)
+                            kind = "process" if pname in PROCESS_INKS else "spot"
+                            job.doc.inks[pname] = InkInfo(pname, kind, rgb)
+                        elif job.doc.inks[pname].kind == "spot":
+                            if is_white_ink_name(pname):
+                                job.doc.inks[pname] = InkInfo(pname, "spot", (255, 255, 255))
+                            elif job.doc.inks[pname].display_rgb == (128, 128, 128):
+                                rgb = infer_plate_display_rgb(sep, pname, {})
+                                job.doc.inks[pname] = InkInfo(pname, "spot", rgb)
+                        with Image.open(tif_path) as im:
+                            arr = 255 - np.asarray(im.convert("L"), dtype=np.uint8)
+                        covs[pname] = arr
+                    job.base_plate_size[page_idx] = (sep.width_px, sep.height_px)
+                except Exception:  # noqa: BLE001
+                    covs = {}
+
+            if not covs:
+                # Ghostscript 非搭載または失敗時は PyMuPDF csCMYK で全4版を抽出（RGBも自動CMYK分解）
+                with pymupdf.open(job.pdf_path) as src:
+                    pix = src[page_idx].get_pixmap(dpi=eff_dpi, colorspace=pymupdf.csCMYK, alpha=False)
+                    cmyk = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 4)
+                for idx_c, pname in enumerate(PROCESS_INKS):
+                    covs[pname] = cmyk[:, :, idx_c].copy()
+                job.base_plate_size[page_idx] = (pix.width, pix.height)
+
+            job.base_plate_covs[page_idx] = covs
+            return covs
+
     def _create_job_from_file(file_path: Path, original_name: str, work_dir: Path) -> JobState:
         try:
             doc = load(file_path, original_name)
@@ -155,6 +228,9 @@ def create_app(
         job_id = uuid.uuid4().hex[:12]
         job = JobState(id=job_id, pdf_path=file_path, work_dir=work_dir, doc=doc)
         jobs[job_id] = job
+        # 初期読込時に1ページ目の全チャンネル（CMYK＋特色）を一括分版しておく
+        if doc.pages:
+            _ensure_base_plates(job, 0)
         return job
 
     @app.get("/api/health")
@@ -459,6 +535,108 @@ def create_app(
                 "X-Sim-Dpi": str(int(round(used_dpi))),
                 "X-Sim-Overview": "1" if is_overview else "0",
             },
+        )
+
+    @app.get("/api/jobs/{job_id}/pages/{page_idx}/plate-layer")
+    def get_base_plate_layer(
+        job_id: str,
+        page_idx: int,
+        plate: str = Query(...),
+        mono: bool = Query(False),
+    ) -> Response:
+        """事前分版済み1版分の乗算合成用PNGをメモリから即座に返す（Photoshop風0ms切替用）。"""
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        covs = _ensure_base_plates(job, page_idx)
+        w, h = job.base_plate_size.get(page_idx, (16, 16))
+        cov_u8 = covs.get(plate)
+        if cov_u8 is None:
+            rgb = np.full((h, w, 3), 255, dtype=np.uint8)
+        else:
+            info = job.doc.inks.get(plate)
+            if info is not None:
+                disp_rgb = info.display_rgb
+            elif is_white_ink_name(plate):
+                disp_rgb = (255, 255, 255)
+            else:
+                disp_rgb = (160, 160, 160)
+            rgb = render_single_plate_layer(cov_u8, disp_rgb, mono=mono)
+
+        ok, enc = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        if not ok:
+            raise HTTPException(status_code=500, detail="版レイヤーのエンコードに失敗しました。")
+        return Response(
+            content=enc.tobytes(),
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/api/jobs/{job_id}/pages/{page_idx}/sim-prepare")
+    def prepare_sim_viewport(
+        job_id: str,
+        page_idx: int,
+        x0: float = Query(...),
+        y0: float = Query(...),
+        x1: float = Query(...),
+        y1: float = Query(...),
+        min_line_v_mm: float = Query(0.05),
+        min_line_h_mm: float = Query(0.05),
+        min_knockout_v_mm: float = Query(0.08),
+        min_knockout_h_mm: float = Query(0.08),
+        gain_v_mm: float = Query(0.015),
+        gain_h_mm: float = Query(0.015),
+        bleed_strength: float = Query(0.35),
+        neg_boxes: str | None = Query(None),
+        max_px: int = Query(1600, ge=256, le=2400),
+    ) -> dict[str, Any]:
+        """表示領域の2400dpiマルチ版タイルを1回だけ計算キャッシュし、非空の版リストを返す。"""
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        if page_idx < 0 or page_idx >= len(job.doc.pages):
+            raise HTTPException(status_code=404, detail="ページが存在しません。")
+        pg = job.doc.pages[page_idx]
+        cx0 = max(0.0, min(pg.width_mm, x0))
+        cy0 = max(0.0, min(pg.height_mm, y0))
+        cx1 = max(cx0 + 0.2, min(pg.width_mm, x1))
+        cy1 = max(cy0 + 0.2, min(pg.height_mm, y1))
+
+        sim_params = SimParams(
+            min_line_v_mm=min_line_v_mm,
+            min_line_h_mm=min_line_h_mm,
+            min_knockout_v_mm=min_knockout_v_mm,
+            min_knockout_h_mm=min_knockout_h_mm,
+            gain_v_mm=gain_v_mm,
+            gain_h_mm=gain_h_mm,
+            bleed_strength=bleed_strength,
+        ).clamped()
+
+        parsed_neg: list[tuple[float, float, float, float]] = []
+        if neg_boxes:
+            try:
+                raw_boxes = json.loads(neg_boxes)
+                if isinstance(raw_boxes, list):
+                    for b in raw_boxes:
+                        if isinstance(b, (list, tuple)) and len(b) == 4:
+                            parsed_neg.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
+            except Exception:
+                parsed_neg = []
+
+        return prepare_viewport_sim(
+            pdf_path=job.pdf_path,
+            page_idx=page_idx,
+            page_w_mm=pg.width_mm,
+            page_h_mm=pg.height_mm,
+            cx0=cx0,
+            cy0=cy0,
+            cx1=cx1,
+            cy1=cy1,
+            sim_params=sim_params,
+            neg_boxes=parsed_neg,
+            max_px=max_px,
+            tile_cache=job.sim_tile_cache,
+            inks=job.doc.inks,
         )
 
     @app.get("/api/jobs/{job_id}/pages/{page_idx}/ink")

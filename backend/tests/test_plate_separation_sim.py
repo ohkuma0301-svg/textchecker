@@ -284,3 +284,138 @@ def test_hiding_cyan_keeps_black_and_japanese_spot_and_respects_hidden_ocg(tmp_p
     assert int(yellow_bg_px[0]) > 200 and int(yellow_bg_px[1]) > 180 and int(yellow_bg_px[2]) < 80, (
         f"非表示レイヤー(OCG=OFF)の白が勝手に現れた: {yellow_bg_px}"
     )
+
+
+def test_white_spot_ink_stays_white_in_color_and_black_in_mono_and_plate_layer_api(tmp_path: Path) -> None:
+    """白版（特色『白』）はカラーモードで黒くならず白のまま、モノクロモードでは黒く版確認でき、
+    /plate-layer と /sim-prepare が正常に動作すること。
+    """
+    if find_ghostscript() is None:
+        return
+
+    pdf_path = tmp_path / "white_spot.pdf"
+    db = DocBuilder()
+    p = db.new_page(60.0, 40.0)
+    # 黄色背景の上に特色「白」(alternate CMYK 0,0,0,0 -> RGB 255,255,255) の白丸（矩形）を配置
+    p.rect(2.0, 2.0, 56.0, 36.0, color=CMYK(y=1.0))
+    p.rect(20.0, 10.0, 20.0, 20.0, color=Spot("白", 1.0, (0.0, 0.0, 0.0, 0.0)))
+    db.save(pdf_path)
+
+    app = create_app(
+        storage_root=tmp_path / "jobs",
+        preset_store=PresetStore(path=tmp_path / "presets.json"),
+    )
+    client = TestClient(app)
+    with open(pdf_path, "rb") as f:
+        up = client.post("/api/jobs", files={"file": ("white_spot.pdf", f, "application/pdf")})
+    assert up.status_code == 200
+    body = up.json()
+    job_id = body["job_id"]
+    white_ink = next((i for i in body["inks"] if i["name"] == "白"), None)
+    assert white_ink is not None, f"特色『白』が登録されていない: {body['inks']}"
+    assert white_ink["display_rgb"] == [255, 255, 255], f"白版の表示色が白でない: {white_ink}"
+
+    # 1) /plate-layer: 白版のカラーレイヤーは乗算合成で黒くならない白 (255,255,255)
+    r_wc = client.get(f"/api/jobs/{job_id}/pages/0/plate-layer", params={"plate": "白", "mono": "false"})
+    assert r_wc.status_code == 200
+    img_wc = _decode_png(r_wc.content)
+    assert img_wc[img_wc.shape[0] // 2, img_wc.shape[1] // 2].mean() > 250, "白版のカラーレイヤーが黒くなっている!"
+
+    # 2) /plate-layer: 白版のモノクロレイヤーは中央が黒くくっきり版確認できる
+    r_wm = client.get(f"/api/jobs/{job_id}/pages/0/plate-layer", params={"plate": "白", "mono": "true"})
+    assert r_wm.status_code == 200
+    img_wm = _decode_png(r_wm.content)
+    assert img_wm[img_wm.shape[0] // 2, img_wm.shape[1] // 2].mean() < 50, "白版のモノクロレイヤーが見えない!"
+
+    # 3) /sim-prepare: 非空版リストに Yellow と 白 が含まれ、Cyan は含まれない
+    r_prep = client.get(
+        f"/api/jobs/{job_id}/pages/0/sim-prepare",
+        params={"x0": 5.0, "y0": 5.0, "x1": 55.0, "y1": 35.0, "max_px": 600},
+    )
+    assert r_prep.status_code == 200
+    active = r_prep.json()["active_plates"]
+    assert "Yellow" in active and "白" in active
+    assert "Cyan" not in active
+
+    # 4) Cyan を非表示にしても白丸が黒くならないこと
+    r_noc = client.get(
+        f"/api/jobs/{job_id}/pages/0/sim-crop",
+        params={
+            "x0": 5.0,
+            "y0": 5.0,
+            "x1": 55.0,
+            "y1": 35.0,
+            "mode": "before",
+            "plates": "Magenta,Yellow,Black,白",
+            "mono": "false",
+            "max_px": 600,
+        },
+    )
+    assert r_noc.status_code == 200
+    img_noc = _decode_png(r_noc.content)
+    assert img_noc[img_noc.shape[0] // 2, img_noc.shape[1] // 2].mean() > 245, "Cyan非表示で白丸が黒くなった!"
+
+
+def test_shift_jis_spot_names_white_and_sumi_end_to_end(tmp_path: Path) -> None:
+    """Illustrator(Shift-JIS) 特色名『白』『スミ』が Ghostscript 10.x の二重UTF-8化
+    (%C2%94%C2%92 等) を経ても文字化けせず正しく復号・色推定・分版されること。
+    """
+    import pikepdf
+    from app.render.separations import decode_gs_plate_name
+
+    assert decode_gs_plate_name("%C2%94%C2%92") == "白"
+    assert decode_gs_plate_name("%C2%83X%C2%83~") == "スミ"
+    assert decode_gs_plate_name("%E7%99%BD") == "白"
+    assert decode_gs_plate_name("C=20 M=100 Y=100 K=0 3") == "C=20 M=100 Y=100 K=0 3"
+
+    if find_ghostscript() is None:
+        return
+
+    pdf_path = tmp_path / "sjis_spots.pdf"
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(170, 113))  # ~60 x 40 mm
+    fn_w = pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0, 0, 0, 0], C1=[0, 0, 0, 0], N=1)
+    fn_k = pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0, 0, 0, 0], C1=[0, 0, 0, 1], N=1)
+    cs_white = pikepdf.Array(
+        [pikepdf.Name.Separation, pikepdf.Name("/" + "白".encode("cp932").decode("latin-1")), pikepdf.Name.DeviceCMYK, fn_w]
+    )
+    cs_sumi = pikepdf.Array(
+        [pikepdf.Name.Separation, pikepdf.Name("/" + "スミ".encode("cp932").decode("latin-1")), pikepdf.Name.DeviceCMYK, fn_k]
+    )
+    page["/Resources"] = pikepdf.Dictionary(ColorSpace=pikepdf.Dictionary(CSW=cs_white, CSS=cs_sumi))
+    page["/Contents"] = pdf.make_stream(
+        b"0 0 1 0 k 0 0 170 113 re f "
+        b"/CSW cs 1 scn 15 25 55 60 re f "
+        b"/CSS cs 1 scn 95 25 55 60 re f"
+    )
+    pdf.save(pdf_path)
+
+    app = create_app(
+        storage_root=tmp_path / "jobs",
+        preset_store=PresetStore(path=tmp_path / "presets.json"),
+    )
+    client = TestClient(app)
+    with open(pdf_path, "rb") as f:
+        up = client.post("/api/jobs", files={"file": ("sjis_spots.pdf", f, "application/pdf")})
+    assert up.status_code == 200
+    body = up.json()
+    job_id = body["job_id"]
+    inks_by_name = {i["name"]: i for i in body["inks"]}
+    assert "白" in inks_by_name, f"Shift-JIS白版が復号できていない: {list(inks_by_name)}"
+    assert "スミ" in inks_by_name, f"Shift-JISスミ版が復号できていない: {list(inks_by_name)}"
+    assert inks_by_name["白"]["display_rgb"] == [255, 255, 255]
+    assert sum(inks_by_name["スミ"]["display_rgb"]) < 120
+
+    # plate-layer で スミ版が黒、白版がカラーで白・モノクロで黒になること
+    r_sc = client.get(f"/api/jobs/{job_id}/pages/0/plate-layer", params={"plate": "スミ", "mono": "false"})
+    assert r_sc.status_code == 200
+    img_sc = _decode_png(r_sc.content)
+    assert img_sc[img_sc.shape[0] // 2, int(img_sc.shape[1] * 0.72)].mean() < 60
+
+    r_wc = client.get(f"/api/jobs/{job_id}/pages/0/plate-layer", params={"plate": "白", "mono": "false"})
+    img_wc = _decode_png(r_wc.content)
+    assert img_wc[img_wc.shape[0] // 2, int(img_wc.shape[1] * 0.25)].mean() > 250
+
+    r_wm = client.get(f"/api/jobs/{job_id}/pages/0/plate-layer", params={"plate": "白", "mono": "true"})
+    img_wm = _decode_png(r_wm.content)
+    assert img_wm[img_wm.shape[0] // 2, int(img_wm.shape[1] * 0.25)].mean() < 50

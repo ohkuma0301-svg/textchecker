@@ -22,13 +22,17 @@ def name_str(n) -> str:
     s = str(n)
     if s.startswith("/"):
         s = s[1:]
-    # pikepdf は #xx を復号済み。UTF-8 の特色名が latin-1 で解釈された場合を補正
+    # pikepdf は #xx を復号済み。UTF-8 / Shift-JIS(CP932) の特色名が latin-1 で解釈された場合を補正
     try:
         b = s.encode("latin-1")
-        s2 = b.decode("utf-8")
-        if s2 != s:
-            return s2
-    except (UnicodeEncodeError, UnicodeDecodeError):
+        for enc in ("utf-8", "cp932"):
+            try:
+                s2 = b.decode(enc)
+                if s2 != s:
+                    return s2
+            except UnicodeDecodeError:
+                continue
+    except UnicodeEncodeError:
         pass
     return s
 

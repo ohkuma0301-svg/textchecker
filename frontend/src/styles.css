@@ -1173,3 +1173,43 @@ body {
   color: #8b94a5;
   line-height: 1.35;
 }
+
+
+/* === Photoshop 風 0ms 乗算合成チャンネルレイヤー === */
+.plate-stack-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  isolation: isolate;
+  background: #ffffff;
+  pointer-events: none;
+}
+
+.plate-layer-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  mix-blend-mode: multiply;
+  user-select: none;
+  pointer-events: none;
+}
+
+.hires-tile-stack {
+  position: absolute;
+  isolation: isolate;
+  background: #ffffff;
+  overflow: hidden;
+  user-select: none;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.hires-tile-stack.smooth-pos {
+  transition: left 0.22s cubic-bezier(0.2, 0.8, 0.2, 1),
+    top 0.22s cubic-bezier(0.2, 0.8, 0.2, 1),
+    width 0.22s cubic-bezier(0.2, 0.8, 0.2, 1),
+    height 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}

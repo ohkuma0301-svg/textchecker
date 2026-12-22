@@ -31,7 +31,11 @@ from PIL import Image
 import pymupdf
 
 from ..model import PROCESS_INKS, InkInfo
-from ..render.separations import find_ghostscript
+from ..render.separations import (
+    decode_gs_plate_name,
+    find_ghostscript,
+    is_white_ink_name,
+)
 from .engine import SIM_DPI, simulate_plate_coverage
 from .presets import SimParams
 
@@ -150,7 +154,6 @@ def _extract_rect_plates_ghostscript(
             "-dUseCropBox",
             "-dNumRenderingThreads=4",
             "-sCompression=pack",
-            "-dSimulateOverprint=true",
             "-dOverprint=/enable",
             f"-sOutputFile={out_prefix}",
             str(crop_pdf),
@@ -173,8 +176,8 @@ def _extract_rect_plates_ghostscript(
             ink_name: str | None = None
             m_paren = re.match(r"^sep\((.+)\)\.tif$", f.name)
             if m_paren:
-                # Ghostscript 10.x は非ASCII特色名を URL エンコードして出力する (%E3%82%B9%E3%83%9F -> スミ)
-                ink_name = urllib.parse.unquote(m_paren.group(1))
+                # Ghostscript 10.x の UTF-8 / CP932(Shift-JIS) URL エンコード特色名を正しく復号
+                ink_name = decode_gs_plate_name(m_paren.group(1))
             else:
                 m_s = re.match(r"^sep\.s(\d+)\.tif$", f.name)
                 if m_s:
@@ -343,13 +346,18 @@ def _composite_subtile_rgb(
     h = sy1 - sy0
     w = sx1 - sx0
 
-    # doc.inks に未登録でも Ghostscript が分離した未知版がある場合、ユーザーが明示的にOFFにしていなければ保持する
-    known_names = set(inks.keys())
-    extra_unlisted = [p for p in tile.plates.keys() if p not in known_names and tile.plates.get(p) is not None]
-    effective_plates = list(selected_plates) + (extra_unlisted if selected_plates else [])
+    effective_plates = list(selected_plates)
 
     if not effective_plates:
         return np.full((h, w, 3), 255, dtype=np.uint8)
+
+    def _plate_rgb(pname: str) -> tuple[int, int, int]:
+        info = inks.get(pname)
+        if info is not None:
+            return info.display_rgb
+        if is_white_ink_name(pname):
+            return (255, 255, 255)
+        return (160, 160, 160)
 
     if mode in ("before", "after"):
         if mono:
@@ -387,8 +395,7 @@ def _composite_subtile_rgb(
                     ps.neg_haze[sy0:sy1, sx0:sx1],
                     world_origin_px,
                 )
-            info = inks.get(pname)
-            r, g, b = info.display_rgb if info else (35, 35, 40)
+            r, g, b = _plate_rgb(pname)
             canvas[:, :, 0] *= 1.0 - cov_f * (1.0 - r / 255.0)
             canvas[:, :, 1] *= 1.0 - cov_f * (1.0 - g / 255.0)
             canvas[:, :, 2] *= 1.0 - cov_f * (1.0 - b / 255.0)
@@ -412,8 +419,7 @@ def _composite_subtile_rgb(
             if ps is None:
                 continue
             cov_f = ps.before[sy0:sy1, sx0:sx1].astype(np.float32) * (0.55 / 255.0)
-            info = inks.get(pname)
-            r, g, b = info.display_rgb if info else (35, 35, 40)
+            r, g, b = _plate_rgb(pname)
             canvas[:, :, 0] *= 1.0 - cov_f * (1.0 - r / 255.0)
             canvas[:, :, 1] *= 1.0 - cov_f * (1.0 - g / 255.0)
             canvas[:, :, 2] *= 1.0 - cov_f * (1.0 - b / 255.0)
@@ -765,3 +771,122 @@ def render_viewport_sim(
         out_canvas[dy0:dy1, dx0:dx1] = sub_rgb
 
     return out_canvas, SIM_DPI, False
+
+
+def prepare_viewport_sim(
+    *,
+    pdf_path: Path,
+    page_idx: int,
+    page_w_mm: float,
+    page_h_mm: float,
+    cx0: float,
+    cy0: float,
+    cx1: float,
+    cy1: float,
+    sim_params: SimParams,
+    neg_boxes: list[tuple[float, float, float, float]],
+    max_px: int,
+    tile_cache: SimTileCache,
+    inks: dict[str, InkInfo],
+) -> dict:
+    """指定表示領域のマルチ版タイルを1回だけ計算・キャッシュし、インクが存在する版名一覧を返す。"""
+    view_w_mm = max(cx1 - cx0, 0.2)
+    view_h_mm = max(cy1 - cy0, 0.2)
+    all_ink_names = list(inks.keys()) if inks else list(PROCESS_INKS)
+    known_spots = [name for name, info in inks.items() if info.kind == "spot"]
+    use_gs = bool(known_spots and find_ghostscript())
+    exact_tile_limit = MAX_EXACT_TILES_GS if use_gs else MAX_EXACT_TILES
+
+    # 1回 render_viewport_sim をダミー空選択ではなく最小コストで実行すると全版キャッシュが埋まる
+    # まずキャッシュを確実に埋めるため、空でない全版チェック付きで計算
+    _, used_dpi, is_overview = render_viewport_sim(
+        pdf_path=pdf_path,
+        page_idx=page_idx,
+        page_w_mm=page_w_mm,
+        page_h_mm=page_h_mm,
+        cx0=cx0,
+        cy0=cy0,
+        cx1=cx1,
+        cy1=cy1,
+        mode="before",
+        sim_params=sim_params,
+        neg_boxes=neg_boxes,
+        max_px=max_px,
+        tile_cache=tile_cache,
+        inks=inks,
+        enabled_plates=[],  # タイル計算＆キャッシュのみ実行し、合成コストは最小化
+        mono=False,
+    )
+
+    # キャッシュ済みタイルからこの表示領域に実際に存在する非空版を抽出
+    norm_neg = tuple(
+        sorted(
+            (
+                round(min(b[0], b[2]), 3),
+                round(min(b[1], b[3]), 3),
+                round(max(b[0], b[2]), 3),
+                round(max(b[1], b[3]), 3),
+            )
+            for b in neg_boxes
+        )
+    )
+    params_key = (
+        round(sim_params.min_line_v_mm, 4),
+        round(sim_params.min_line_h_mm, 4),
+        round(sim_params.min_knockout_v_mm, 4),
+        round(sim_params.min_knockout_h_mm, 4),
+        round(sim_params.gain_v_mm, 4),
+        round(sim_params.gain_h_mm, 4),
+        round(sim_params.bleed_strength, 4),
+    )
+
+    active: set[str] = set()
+    if is_overview:
+        long_mm = max(view_w_mm, view_h_mm)
+        cap_px = min(max_px, 1400) if use_gs else max_px
+        overview_dpi = min(OVERVIEW_FIXED_DPI, max(120.0, (cap_px * 25.4) / long_mm))
+        ov_key = (
+            "overview",
+            page_idx,
+            round(cx0, 1),
+            round(cy0, 1),
+            round(cx1, 1),
+            round(cy1, 1),
+            int(round(overview_dpi)),
+            params_key,
+            norm_neg,
+        )
+        ov_tile = tile_cache.get(ov_key)
+        if ov_tile is not None:
+            for pname, ps in ov_tile.plates.items():
+                if ps is not None:
+                    active.add(pname)
+    else:
+        tx_start = max(0, int(math.floor(cx0 / WORLD_TILE_MM)))
+        ty_start = max(0, int(math.floor(cy0 / WORLD_TILE_MM)))
+        tx_end = int(math.floor(max(cx1 - 1e-6, cx0) / WORLD_TILE_MM))
+        ty_end = int(math.floor(max(cy1 - 1e-6, cy0) / WORLD_TILE_MM))
+        for ty in range(ty_start, ty_end + 1):
+            tile_y0 = ty * WORLD_TILE_MM
+            tile_y1 = min(page_h_mm, (ty + 1) * WORLD_TILE_MM)
+            for tx in range(tx_start, tx_end + 1):
+                tile_x0 = tx * WORLD_TILE_MM
+                tile_x1 = min(page_w_mm, (tx + 1) * WORLD_TILE_MM)
+                local_neg = tuple(
+                    b
+                    for b in norm_neg
+                    if b[2] > tile_x0 - 2.0 and b[0] < tile_x1 + 2.0 and b[3] > tile_y0 - 2.0 and b[1] < tile_y1 + 2.0
+                )
+                ckey = ("tile", page_idx, tx, ty, params_key, local_neg)
+                t = tile_cache.get(ckey)
+                if t is not None:
+                    for pname, ps in t.plates.items():
+                        if ps is not None:
+                            active.add(pname)
+
+    ordered_active = [n for n in all_ink_names if n in active]
+    return {
+        "active_plates": ordered_active,
+        "dpi": int(round(used_dpi)),
+        "overview": is_overview,
+    }
