@@ -507,8 +507,45 @@ export function localizeFinding(f: Finding, lang: Lang): { title: string; reason
 
   const ex = f.extra || {};
   const sub = String(ex.sub_type || "");
+  const plate = typeof ex.plate === "string" && ex.plate ? ex.plate : "";
+  const platePrefix = plate ? `[${plate}] ` : "";
+  const collapsed = typeof ex.collapsed_holes === "number" ? ex.collapsed_holes : 0;
+  const maxShrink = typeof ex.max_hole_shrink_pct === "number" ? ex.max_hole_shrink_pct : 0;
+  const lostPct = typeof ex.lost_area_pct === "number" ? ex.lost_area_pct : 0;
+  const bridged = typeof ex.bridged_merges === "number" ? ex.bridged_merges : 0;
+  const isNeg = Boolean(ex.negative);
 
-  if (f.severity === "NG" || sub === "ocr_degraded") {
+  if (sub === "severe_crush") {
+    if (lang === "en") {
+      return {
+        title: "Unprintable Risk (Severe Ink Clogging)",
+        reason: `${platePrefix}${collapsed} enclosed counter hole(s) completely clogged (max -${maxShrink.toFixed(0)}%), making text illegible.`,
+      };
+    }
+    return {
+      title: "Nguy cơ không in được (Bít mực nghiêm trọng)",
+      reason: `${platePrefix}${collapsed} lỗ trống bên trong chữ bị bít hoàn toàn (tối đa -${maxShrink.toFixed(0)}%), chữ không thể đọc.`,
+    };
+  }
+
+  if (sub === "severe_loss") {
+    if (lang === "en") {
+      return {
+        title: isNeg ? "Unprintable Risk (Knockout Completely Filled)" : "Unprintable Risk (Severe Stroke Dropout)",
+        reason: isNeg
+          ? `${platePrefix}Knockout text nearly filled in (lost -${lostPct.toFixed(0)}%).`
+          : `${platePrefix}Most strokes dropped out or broken (area -${lostPct.toFixed(0)}%).`,
+      };
+    }
+    return {
+      title: isNeg ? "Nguy cơ không in được (Chữ âm bản bị bít)" : "Nguy cơ không in được (Mất nét nghiêm trọng)",
+      reason: isNeg
+        ? `${platePrefix}Chữ âm bản gần như bị mực lấp hoàn toàn (-${lostPct.toFixed(0)}%).`
+        : `${platePrefix}Phần lớn nét chữ bị mất hoặc đứt đoạn (-${lostPct.toFixed(0)}%).`,
+    };
+  }
+
+  if (sub === "ocr_degraded" || (f.severity === "NG" && (ex.ocr_before || ex.ocr_after))) {
     const before = String(ex.ocr_before ?? "");
     const after = String(ex.ocr_after ?? "");
     const cb = typeof ex.conf_before === "number" ? Math.round(ex.conf_before * 100) : null;
@@ -518,11 +555,11 @@ export function localizeFinding(f: Finding, lang: Lang): { title: string; reason
       const title = "Unprintable Risk (OCR Misread / Unreadable)";
       let reason = "";
       if (!after) {
-        reason = `Unreadable after print (Original: "${before}" ${cb ?? ""}% → Unreadable)`;
+        reason = `${platePrefix}Unreadable after print (Original: "${before}" ${cb ?? ""}% → Unreadable)`;
       } else if (before !== after) {
-        reason = `OCR misread after print (Original: "${before}" → Simulated: "${after}")`;
+        reason = `${platePrefix}OCR misread after print (Original: "${before}" → Simulated: "${after}")`;
       } else {
-        reason = `Legibility dropped sharply ("${before}" confidence ${cb ?? ""}% → ${ca ?? ""}%)`;
+        reason = `${platePrefix}Legibility dropped sharply ("${before}" confidence ${cb ?? ""}% → ${ca ?? ""}%)`;
       }
       return { title, reason };
     }
@@ -530,65 +567,72 @@ export function localizeFinding(f: Finding, lang: Lang): { title: string; reason
     const title = "Nguy cơ không in được (OCR đọc sai / mất chữ)";
     let reason = "";
     if (!after) {
-      reason = `Không thể đọc sau khi in (Gốc: "${before}" ${cb ?? ""}% → Không đọc được)`;
+      reason = `${platePrefix}Không thể đọc sau khi in (Gốc: "${before}" ${cb ?? ""}% → Không đọc được)`;
     } else if (before !== after) {
-      reason = `OCR đọc sai sau khi in (Gốc: "${before}" → Mô phỏng: "${after}")`;
+      reason = `${platePrefix}OCR đọc sai sau khi in (Gốc: "${before}" → Mô phỏng: "${after}")`;
     } else {
-      reason = `Độ rõ nét giảm mạnh ("${before}" độ tin cậy ${cb ?? ""}% → ${ca ?? ""}%)`;
+      reason = `${platePrefix}Độ rõ nét giảm mạnh ("${before}" độ tin cậy ${cb ?? ""}% → ${ca ?? ""}%)`;
     }
     return { title, reason };
   }
 
   // WARN: Quality Warning
-  const collapsed = typeof ex.collapsed_holes === "number" ? ex.collapsed_holes : 0;
-  const maxShrink = typeof ex.max_hole_shrink_pct === "number" ? ex.max_hole_shrink_pct : 0;
-  const lostPct = typeof ex.lost_area_pct === "number" ? ex.lost_area_pct : 0;
-  const isNeg = Boolean(ex.negative);
-
   if (lang === "en") {
+    if (sub === "bridging") {
+      return {
+        title: "Quality Warn (Stroke Bridging / Merging)",
+        reason: `${platePrefix}Adjacent strokes merged due to ink gain (${bridged} merged junction(s)).`,
+      };
+    }
     if (sub === "breakup_and_hole") {
       return {
         title: "Quality Warn (Stroke Breakup & Counter Clogging)",
-        reason: `Stroke dropout/breakup (area -${lostPct.toFixed(0)}%) and enclosed counter shrinkage (-${maxShrink.toFixed(0)}%).`,
+        reason: `${platePrefix}Stroke dropout/breakup (area -${lostPct.toFixed(0)}%) and enclosed counter shrinkage (-${maxShrink.toFixed(0)}%).`,
       };
     }
     if (sub === "breakup") {
       return {
         title: isNeg ? "Quality Warn (Knockout Fill-in / Breakup)" : "Quality Warn (Stroke Breakup / Dropout)",
         reason: isNeg
-          ? `Knockout stroke narrowed or filled in (remaining ${(100 - lostPct).toFixed(0)}%).`
-          : `Stroke disconnected or partially dropped out (area -${lostPct.toFixed(0)}%).`,
+          ? `${platePrefix}Knockout stroke narrowed or filled in (remaining ${(100 - lostPct).toFixed(0)}%).`
+          : `${platePrefix}Stroke disconnected or partially dropped out (area -${lostPct.toFixed(0)}%).`,
       };
     }
     return {
       title: "Quality Warn (Counter Hole Clogging / Shrinkage)",
       reason:
         collapsed > 0
-          ? `${collapsed} enclosed counter hole(s) completely clogged (max -${maxShrink.toFixed(0)}%).`
-          : `Enclosed counter hole severely shrunk (max -${maxShrink.toFixed(0)}%).`,
+          ? `${platePrefix}${collapsed} enclosed counter hole(s) completely clogged (max -${maxShrink.toFixed(0)}%).`
+          : `${platePrefix}Enclosed counter hole severely shrunk (max -${maxShrink.toFixed(0)}%).`,
     };
   }
 
   // Vietnamese
+  if (sub === "bridging") {
+    return {
+      title: "Cảnh báo chất lượng (Dính nét / Bết mực)",
+      reason: `${platePrefix}Các nét chữ liền kề bị dính vào nhau do mực nở (${bridged} vị trí).`,
+    };
+  }
   if (sub === "breakup_and_hole") {
     return {
       title: "Cảnh báo chất lượng (Đứt nét & Bít lỗ chữ)",
-      reason: `Nét chữ bị đứt/mất (-${lostPct.toFixed(0)}%) và lỗ trống bên trong bị thu hẹp (-${maxShrink.toFixed(0)}%).`,
+      reason: `${platePrefix}Nét chữ bị đứt/mất (-${lostPct.toFixed(0)}%) và lỗ trống bên trong bị thu hẹp (-${maxShrink.toFixed(0)}%).`,
     };
   }
   if (sub === "breakup") {
     return {
       title: isNeg ? "Cảnh báo chất lượng (Bít nét chữ âm bản)" : "Cảnh báo chất lượng (Đứt nét / Mất nét)",
       reason: isNeg
-        ? `Nét chữ âm bản bị mực lấp hoặc đứt đoạn (còn lại ${(100 - lostPct).toFixed(0)}%).`
-        : `Nét chữ bị đứt đoạn hoặc mất một phần (-${lostPct.toFixed(0)}%).`,
+        ? `${platePrefix}Chữ âm bản bị mực lấp hoặc đứt đoạn (còn lại ${(100 - lostPct).toFixed(0)}%).`
+        : `${platePrefix}Nét chữ bị đứt đoạn hoặc mất một phần (-${lostPct.toFixed(0)}%).`,
     };
   }
   return {
     title: "Cảnh báo chất lượng (Bít / Thu hẹp lỗ trống chữ)",
     reason:
       collapsed > 0
-        ? `${collapsed} lỗ trống bên trong chữ bị bít hoàn toàn (tối đa -${maxShrink.toFixed(0)}%).`
-        : `Lỗ trống bên trong chữ bị thu hẹp nghiêm trọng (tối đa -${maxShrink.toFixed(0)}%).`,
+        ? `${platePrefix}${collapsed} lỗ trống bên trong chữ bị bít hoàn toàn (tối đa -${maxShrink.toFixed(0)}%).`
+        : `${platePrefix}Lỗ trống bên trong chữ bị thu hẹp nghiêm trọng (tối đa -${maxShrink.toFixed(0)}%).`,
   };
 }

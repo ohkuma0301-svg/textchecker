@@ -321,3 +321,117 @@ def test_cancel_event_aborts_immediately() -> None:
     ctx = CheckContext(params={"enable_ocr": False}, cancel_event=ev)
     with pytest.raises(CheckCancelled):
         PrintSimCheck().run(doc, ctx)
+
+
+def test_healthy_large_text_ignores_ocr_jitter_no_false_ng(tmp_path: Path) -> None:
+    """物理劣化のない正常な14pt見出しでOCRが1文字揺れてもNG誤検出にならない。"""
+    pdf_path = tmp_path / "healthy_header.pdf"
+    db = DocBuilder()
+    p = db.new_page(120.0, 40.0)
+    p.text_block(["図番:261106i-mb"], x=10.0, y=10.0, size_pt=14.0)
+    db.save(pdf_path)
+
+    doc = load_document(pdf_path, pdf_path.name)
+    # 物理劣化がない状態で Before が1文字揺れて After で正しく読まれたケースを再現
+    jitter_ocr = _DummyOcr([("図番:261106i-mら", 0.90), ("図番:261106i-mb", 0.94)])
+    ctx = CheckContext(
+        params={
+            "min_line_v_mm": 0.08,
+            "min_line_h_mm": 0.08,
+            "gain_v_mm": 0.035,
+            "gain_h_mm": 0.035,
+            "bleed_strength": 0.50,
+            "enable_ocr": True,
+        },
+        shared={"ocr_adapter": jitter_ocr},
+    )
+    findings = PrintSimCheck().run(doc, ctx)
+    ng = [f for f in findings if f.severity == "NG"]
+    assert ng == [], f"物理劣化のない大見出しでOCR揺れNGが誤発火した: {ng}"
+
+
+def test_plate_raster_catches_rotated_small_kanji_and_clears_large_header(tmp_path: Path) -> None:
+    """2400 dpi 分版直接判定API経路で、大見出しは検出ゼロ、90°回転の極小漢字潰れはNG/WARNで検出。"""
+    from fastapi.testclient import TestClient
+    from app.api.main import app
+    from app.testdata.pdfwriter import CMYK, K, Spot, get_outliner
+
+    pdf_path = tmp_path / "carton_rotated_gravure.pdf"
+    spot_kuro = Spot("黒", 1.0, (0.0, 0.0, 0.0, 1.0))
+
+    db = DocBuilder()
+    p = db.new_page(140.0, 180.0)
+    # 背景黄色 + 4版トンボ
+    p.rect(15.0, 50.0, 110.0, 115.0, CMYK(y=0.9))
+    reg = CMYK(c=1.0, m=1.0, y=1.0, k=1.0)
+    p.rect(4.0, 4.0, 8.0, 0.12, reg)
+    p.rect(4.0, 4.0, 0.12, 8.0, reg)
+
+    # 上部: 正常な 14pt 見出し（特色「黒」）
+    p.text_block(
+        ["図番:261106i-mb", "品名:サイコロキャラメル 金 Cタイプ"],
+        x=15.0,
+        y=8.0,
+        size_pt=14.0,
+        color=spot_kuro,
+        leading=1.35,
+    )
+
+    # 中央: 90°反時計回り回転の 5.7pt 成分表示テキスト（特色「黒」）
+    ol = get_outliner("gothic")
+    rot_lines = [
+        "●歯科治療材がとれる場合がありますので、ご注意",
+        "製造者 道南食品株式会社 賞味期限 枠外右部に記載",
+    ]
+    for li, text in enumerate(rot_lines):
+        col_x_mm = 70.0 + li * (5.7 * K * 1.35)
+        tx = col_x_mm / K
+        ty = (p.h_mm - 155.0) / K
+        body = []
+        cur_x = 0.0
+        for ch in text:
+            g = ol.outline(ch, 5.7, cur_x, 0.0, vertical=False)
+            cur_x += g.advance_pt
+            if g.ops:
+                body.append(g.ops)
+        p.ops.append(f"q {p._gs(False)} {p._fill_ops(spot_kuro)} 0 1 -1 0 {tx:.4f} {ty:.4f} cm")
+        for b in body:
+            p.ops.append(b + " f")
+        p.ops.append("Q")
+
+    db.save(pdf_path)
+
+    client = TestClient(app)
+    with pdf_path.open("rb") as f:
+        up = client.post("/api/jobs", files={"file": (pdf_path.name, f, "application/pdf")})
+    assert up.status_code == 200, up.text
+    job_id = up.json()["job_id"]
+
+    run = client.post(
+        f"/api/jobs/{job_id}/run",
+        json={
+            "params": {
+                "print_sim": {
+                    "min_line_v_mm": 0.08,
+                    "min_line_h_mm": 0.08,
+                    "min_knockout_v_mm": 0.15,
+                    "min_knockout_h_mm": 0.15,
+                    "gain_v_mm": 0.035,
+                    "gain_h_mm": 0.035,
+                    "bleed_strength": 0.50,
+                    "enable_ocr": True,
+                    "target_plates": ["Black", "黒"],
+                }
+            }
+        },
+    )
+    assert run.status_code == 200, run.text
+    findings = run.json()["findings"]
+
+    header_findings = [f for f in findings if f["bbox"][1] < 40.0]
+    rotated_findings = [f for f in findings if f["bbox"][1] >= 70.0]
+    rotated_ng = [f for f in rotated_findings if f["severity"] == "NG"]
+
+    assert header_findings == [], f"正常な14pt見出しで誤検出が発生: {header_findings}"
+    assert len(rotated_ng) >= 1, f"90°回転の極小潰れ漢字でNGが検出されなかった: {rotated_findings}"
+    assert len(rotated_findings) >= 3, f"90°回転の極小潰れ漢字の検出件数が少なすぎる: {rotated_findings}"

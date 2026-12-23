@@ -369,6 +369,11 @@ def create_app(
                 params_by_check=req.params,
                 cancel_event=job.cancel_event,
                 progress_cb=_on_check_progress,
+                initial_shared={
+                    "pdf_path": job.pdf_path,
+                    "base_plate_covs": job.base_plate_covs,
+                    "tile_cache": job.sim_tile_cache,
+                },
             )
             with job.progress_lock:
                 total_done = int(job.check_progress.get("total", 0))

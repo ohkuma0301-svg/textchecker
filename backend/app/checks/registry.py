@@ -35,8 +35,9 @@ class CheckRegistry:
         manuscript_text: str = "",
         cancel_event: threading.Event | None = None,
         progress_cb: Callable[[int, int, int, str], None] | None = None,
+        initial_shared: dict | None = None,
     ) -> list[Finding]:
-        shared: dict = {}
+        shared: dict = dict(initial_shared) if initial_shared else {}
         findings: list[Finding] = []
         seq = 1
         for cid in enabled_ids:
