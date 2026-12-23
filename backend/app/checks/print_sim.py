@@ -411,7 +411,10 @@ class PrintSimCheck(CheckPlugin):
             None if raw_target_plates is None else {str(p) for p in raw_target_plates if p}
         )
         if target_plate_set is not None and len(target_plate_set) == 0:
+            ctx.report_progress(100, 0, 0, "done")
             return []
+
+        ctx.report_progress(3, 0, 0, "extract")
 
         ocr: OcrAdapter | None = None
         if enable_ocr:
@@ -427,18 +430,28 @@ class PrintSimCheck(CheckPlugin):
             lines = extract_text_lines(doc)
             ctx.shared["text_lines"] = lines
 
+        total_lines = len(lines)
+        if total_lines == 0:
+            ctx.report_progress(100, 0, 0, "done")
+            return []
+        ctx.report_progress(8, 0, total_lines, "simulate")
+
         obj_maps = [{o.id: o for o in p.objects} for p in doc.pages]
         pad_mm = max(0.35, max(params.gain_v_mm, params.gain_h_mm) * 2.5 + 0.15)
 
         findings: list[Finding] = []
 
-        for line in lines:
+        for line_idx, line in enumerate(lines):
             ctx.check_cancelled()
             omap = obj_maps[line.page]
             bundles: list[_GlyphSimBundle] = []
+            n_glyphs = max(1, len(line.glyphs))
 
-            for g in line.glyphs:
+            for g_idx, g in enumerate(line.glyphs):
                 ctx.check_cancelled()
+                if g_idx > 0 and g_idx % 8 == 0:
+                    frac = (line_idx + (g_idx / n_glyphs) * 0.75) / total_lines
+                    ctx.report_progress(min(97, 8 + int(frac * 90)), line_idx, total_lines, "simulate")
                 objs = [omap[oid] for oid in g.object_ids if oid in omap]
                 if not objs:
                     continue
@@ -489,6 +502,8 @@ class PrintSimCheck(CheckPlugin):
                 )
 
             if not bundles:
+                pct = min(98, 8 + int(round(((line_idx + 1) / total_lines) * 90)))
+                ctx.report_progress(pct, line_idx + 1, total_lines, "simulate")
                 continue
 
             # (c) Before vs After OCR 再読込比較 -> NG（最優先）
@@ -496,6 +511,8 @@ class PrintSimCheck(CheckPlugin):
             ocr_extra: dict[str, Any] = {}
             if ocr is not None:
                 ctx.check_cancelled()
+                ocr_pct = min(98, 8 + int(((line_idx + 0.8) / total_lines) * 90))
+                ctx.report_progress(ocr_pct, line_idx, total_lines, "ocr")
                 before_img, after_img = _assemble_line_ocr_images(line, bundles)
                 text_before, conf_before = ocr.recognize_line(before_img)
                 norm_before = _norm_ocr_text(text_before)
@@ -613,4 +630,8 @@ class PrintSimCheck(CheckPlugin):
                         )
                     )
 
+            pct_done = min(98, 8 + int(round(((line_idx + 1) / total_lines) * 90)))
+            ctx.report_progress(pct_done, line_idx + 1, total_lines, "simulate")
+
+        ctx.report_progress(100, total_lines, total_lines, "done")
         return findings

@@ -9,7 +9,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from ..model import DocumentModel, Finding
 
@@ -37,10 +37,18 @@ class CheckContext:
     manuscript_text: str = ""
     shared: dict[str, Any] = field(default_factory=dict)
     cancel_event: threading.Event | None = None
+    progress_cb: Callable[[int, int, int, str], None] | None = None
 
     def check_cancelled(self) -> None:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise CheckCancelled()
+
+    def report_progress(self, percent: int, done: int = 0, total: int = 0, stage: str = "") -> None:
+        if self.progress_cb is not None:
+            try:
+                self.progress_cb(max(0, min(100, int(percent))), int(done), int(total), stage)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class CheckPlugin(ABC):

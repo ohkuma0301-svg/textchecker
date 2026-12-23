@@ -80,6 +80,24 @@ def test_sim_run_and_sim_crop_modes(tmp_path: Path) -> None:
     assert body["cancelled"] is False
     assert isinstance(body["findings"], list)
 
+    # /progress: 自動判定完了後は running=False, percent=100, stage="done" であること
+    prog_res = client.get(f"/api/jobs/{job_id}/progress")
+    assert prog_res.status_code == 200
+    prog = prog_res.json()
+    assert prog["check"]["running"] is False
+    assert prog["check"]["percent"] == 100
+    assert prog["check"]["stage"] == "done"
+
+    # /sim-prepare 後のタイル進捗確認
+    prep_res = client.get(
+        f"/api/jobs/{job_id}/pages/0/sim-prepare",
+        params={"x0": 5.0, "y0": 5.0, "x1": min(w, 45.0), "y1": min(h, 45.0), "mode": "after", "max_px": 600},
+    )
+    assert prep_res.status_code == 200
+    prog2 = client.get(f"/api/jobs/{job_id}/progress").json()
+    assert prog2["tile"]["running"] is False
+    assert prog2["tile"]["percent"] >= 80
+
     # /sim-crop: before / after / diff すべて PNG で正常に返ること
     for mode in ("before", "after", "diff"):
         crop_res = client.get(

@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import math
 import os
@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import Literal
+from typing import Callable, Literal
 
 import cv2
 import numpy as np
@@ -694,6 +694,7 @@ def _ensure_exact_raw_tiles(
 def _warm_sim_slices_parallel(
     tile_cache: SimTileCache,
     tasks: list[tuple[tuple, RawMultiPlateTile, str, SimParams, tuple, tuple]],
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict[tuple[tuple, str], PlateTileSlice | None]:
     """未キャッシュの指定版シミュレーションのみ並列実行し、(raw_key, pname) -> PlateTileSlice を返す。"""
     result: dict[tuple[tuple, str], PlateTileSlice | None] = {}
@@ -711,18 +712,32 @@ def _warm_sim_slices_parallel(
         else:
             to_compute.append(item)
 
-    if len(to_compute) > 1:
+    total_compute = len(to_compute)
+    if total_compute == 0:
+        if progress_cb is not None:
+            progress_cb(80, "render")
+        return result
+
+    if total_compute > 1:
         def _run(it):
             rkey, rtile, pname, sparams, pkey, lneg = it
             sl = tile_cache.get_or_compute_sim(rkey, rtile, pname, sparams, pkey, lneg)
             return (rkey, pname), sl
 
-        with ThreadPoolExecutor(max_workers=min(4, len(to_compute))) as pool:
-            for k, sl in pool.map(_run, to_compute):
+        done_cnt = 0
+        with ThreadPoolExecutor(max_workers=min(4, total_compute)) as pool:
+            futs = [pool.submit(_run, it) for it in to_compute]
+            for fut in as_completed(futs):
+                k, sl = fut.result()
                 result[k] = sl
+                done_cnt += 1
+                if progress_cb is not None:
+                    progress_cb(50 + int(round((done_cnt / total_compute) * 30)), "simulate")
     else:
-        for rkey, rtile, pname, sparams, pkey, lneg in to_compute:
-            result[(rkey, pname)] = tile_cache.get_or_compute_sim(rkey, rtile, pname, sparams, pkey, lneg)
+        rkey, rtile, pname, sparams, pkey, lneg = to_compute[0]
+        result[(rkey, pname)] = tile_cache.get_or_compute_sim(rkey, rtile, pname, sparams, pkey, lneg)
+        if progress_cb is not None:
+            progress_cb(80, "render")
 
     return result
 
@@ -958,8 +973,17 @@ def prepare_viewport_sim(
     inks: dict[str, InkInfo],
     mode: Literal["before", "after", "diff"] = "after",
     sim_plates: list[str] | None = None,
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict:
     """指定表示領域の生分版キャッシュを準備し、mode!='before' なら sim_plates のみ並列シミュレートしてキャッシュする。"""
+    def _report(pct: int, stage: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(max(0, min(100, int(pct))), stage)
+            except Exception:  # noqa: BLE001
+                pass
+
+    _report(5, "prepare")
     view_w_mm = max(cx1 - cx0, 0.2)
     view_h_mm = max(cy1 - cy0, 0.2)
     all_ink_names = list(inks.keys()) if inks else list(PROCESS_INKS)
@@ -989,12 +1013,15 @@ def prepare_viewport_sim(
             round(cy1, 1),
             int(round(used_dpi)),
         )
+        if tile_cache.get_raw(raw_ov_key) is None:
+            _report(15, "separate")
         raw_ov = tile_cache.get_or_compute_raw(
             raw_ov_key,
             lambda: _extract_raw_rect_tile(
                 pdf_path, page_idx, page_w_mm, page_h_mm, cx0, cy0, cx1, cy1, used_dpi, known_spots
             ),
         )
+        _report(50 if mode != "before" else 80, "simulate" if mode != "before" else "render")
         for pname, bc in raw_ov.before_crops.items():
             if bc is not None:
                 active.add(pname)
@@ -1004,6 +1031,7 @@ def prepare_viewport_sim(
                 _warm_sim_slices_parallel(
                     tile_cache,
                     [(raw_ov_key, raw_ov, p, sim_params, params_key, norm_neg) for p in need_sim],
+                    progress_cb=progress_cb,
                 )
     else:
         is_overview = False
@@ -1027,6 +1055,8 @@ def prepare_viewport_sim(
                 raw_key = ("raw_tile", page_idx, tx, ty)
                 tile_jobs.append((tx, ty, tile_x0, tile_y0, tile_x1, tile_y1, local_neg, raw_key))
 
+        if any(tile_cache.get_raw(j[7]) is None for j in tile_jobs):
+            _report(15, "separate")
         raw_tiles_map = _ensure_exact_raw_tiles(
             pdf_path=pdf_path,
             page_idx=page_idx,
@@ -1037,6 +1067,7 @@ def prepare_viewport_sim(
             use_gs=use_gs,
             tile_cache=tile_cache,
         )
+        _report(50 if mode != "before" else 80, "simulate" if mode != "before" else "render")
 
         sim_tasks = []
         for _, _, _, _, _, _, local_neg, raw_key in tile_jobs:
@@ -1049,8 +1080,9 @@ def prepare_viewport_sim(
                     if mode in ("after", "diff") and pname in sim_plate_set:
                         sim_tasks.append((raw_key, rt, pname, sim_params, params_key, local_neg))
         if sim_tasks:
-            _warm_sim_slices_parallel(tile_cache, sim_tasks)
+            _warm_sim_slices_parallel(tile_cache, sim_tasks, progress_cb=progress_cb)
 
+    _report(80, "render")
     ordered_active = [n for n in all_ink_names if n in active]
     ordered_sim = [n for n in ordered_active if n in sim_plate_set]
     return {

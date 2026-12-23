@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import threading
+from typing import Callable
 
 from ..model import DocumentModel, Finding
 from .base import CheckContext, CheckPlugin
@@ -33,6 +34,7 @@ class CheckRegistry:
         params_by_check: dict[str, dict],
         manuscript_text: str = "",
         cancel_event: threading.Event | None = None,
+        progress_cb: Callable[[int, int, int, str], None] | None = None,
     ) -> list[Finding]:
         shared: dict = {}
         findings: list[Finding] = []
@@ -46,6 +48,7 @@ class CheckRegistry:
                 manuscript_text=manuscript_text,
                 shared=shared,
                 cancel_event=cancel_event,
+                progress_cb=progress_cb,
             )
             ctx.check_cancelled()
             for f in plugin.run(doc, ctx):

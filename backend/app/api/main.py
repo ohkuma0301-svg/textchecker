@@ -65,6 +65,13 @@ class JobState:
     last_sim_params: dict[str, Any] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     sep_lock: threading.Lock = field(default_factory=threading.Lock)
+    progress_lock: threading.Lock = field(default_factory=threading.Lock)
+    check_progress: dict[str, Any] = field(
+        default_factory=lambda: {"running": False, "percent": 0, "done": 0, "total": 0, "stage": "idle"}
+    )
+    tile_progress: dict[str, Any] = field(
+        default_factory=lambda: {"running": False, "percent": 100, "stage": "done"}
+    )
     sim_tile_cache: SimTileCache = field(default_factory=SimTileCache)
 
 
@@ -314,6 +321,19 @@ def create_app(
             "findings": [f.model_dump() for f in job.findings],
         }
 
+    @app.get("/api/jobs/{job_id}/progress")
+    async def get_job_progress(job_id: str) -> dict[str, Any]:
+        """自動判定およびプレビュータイル生成のリアルタイム進捗％（0〜100）をノンブロッキングで返す。"""
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        with job.progress_lock:
+            return {
+                "job_id": job.id,
+                "check": dict(job.check_progress),
+                "tile": dict(job.tile_progress),
+            }
+
     @app.post("/api/jobs/{job_id}/cancel")
     async def cancel_checks(job_id: str) -> dict[str, Any]:
         """実行中の検査を即座にキャンセルする。"""
@@ -330,24 +350,64 @@ def create_app(
             raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
         job.cancel_event.clear()
         job.last_sim_params = dict(req.params.get("print_sim", {}))
+
+        def _on_check_progress(percent: int, done: int, total: int, stage: str) -> None:
+            with job.progress_lock:
+                job.check_progress = {
+                    "running": True,
+                    "percent": percent,
+                    "done": done,
+                    "total": total,
+                    "stage": stage,
+                }
+
+        _on_check_progress(1, 0, 0, "extract")
         try:
             job.findings = registry.run_selected(
                 job.doc,
                 enabled_ids=req.enabled_checks or ["print_sim"],
                 params_by_check=req.params,
                 cancel_event=job.cancel_event,
+                progress_cb=_on_check_progress,
             )
+            with job.progress_lock:
+                total_done = int(job.check_progress.get("total", 0))
+                job.check_progress = {
+                    "running": False,
+                    "percent": 100,
+                    "done": total_done,
+                    "total": total_done,
+                    "stage": "done",
+                }
             return {
                 "job_id": job.id,
                 "cancelled": False,
                 "findings": [f.model_dump() for f in job.findings],
             }
         except CheckCancelled:
+            with job.progress_lock:
+                job.check_progress = {
+                    "running": False,
+                    "percent": 0,
+                    "done": 0,
+                    "total": 0,
+                    "stage": "cancelled",
+                }
             return {
                 "job_id": job.id,
                 "cancelled": True,
                 "findings": [],
             }
+        except Exception:
+            with job.progress_lock:
+                job.check_progress = {
+                    "running": False,
+                    "percent": 0,
+                    "done": 0,
+                    "total": 0,
+                    "stage": "error",
+                }
+            raise
 
     @app.get("/api/jobs/{job_id}/pages/{page_idx}/render")
     def render_page(
@@ -643,23 +703,41 @@ def create_app(
             None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
         )
 
-        return prepare_viewport_sim(
-            pdf_path=job.pdf_path,
-            page_idx=page_idx,
-            page_w_mm=pg.width_mm,
-            page_h_mm=pg.height_mm,
-            cx0=cx0,
-            cy0=cy0,
-            cx1=cx1,
-            cy1=cy1,
-            sim_params=sim_params,
-            neg_boxes=parsed_neg,
-            max_px=max_px,
-            tile_cache=job.sim_tile_cache,
-            inks=job.doc.inks,
-            mode=mode,
-            sim_plates=target_sim_plates,
-        )
+        def _on_tile_progress(percent: int, stage: str) -> None:
+            with job.progress_lock:
+                job.tile_progress = {
+                    "running": True,
+                    "percent": percent,
+                    "stage": stage,
+                }
+
+        _on_tile_progress(5, "prepare")
+        try:
+            res = prepare_viewport_sim(
+                pdf_path=job.pdf_path,
+                page_idx=page_idx,
+                page_w_mm=pg.width_mm,
+                page_h_mm=pg.height_mm,
+                cx0=cx0,
+                cy0=cy0,
+                cx1=cx1,
+                cy1=cy1,
+                sim_params=sim_params,
+                neg_boxes=parsed_neg,
+                max_px=max_px,
+                tile_cache=job.sim_tile_cache,
+                inks=job.doc.inks,
+                mode=mode,
+                sim_plates=target_sim_plates,
+                progress_cb=_on_tile_progress,
+            )
+            with job.progress_lock:
+                job.tile_progress = {"running": False, "percent": 80, "stage": "render"}
+            return res
+        except Exception:
+            with job.progress_lock:
+                job.tile_progress = {"running": False, "percent": 0, "stage": "error"}
+            raise
 
     @app.get("/api/jobs/{job_id}/pages/{page_idx}/ink")
     def get_ink_at(

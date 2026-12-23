@@ -117,6 +117,17 @@ export interface Messages {
   channelsSimTip: string;
   simTargetCount: (n: number, total: number) => string;
   simTargetNoneAlert: string;
+  tileStagePrepare: string;
+  tileStageSeparate: string;
+  tileStageSimulate: string;
+  tileStageRender: string;
+  tileDoneBadge: string;
+  tileBusyBadge: (pct: number, stage: string) => string;
+  checkStageExtract: string;
+  checkStageSimulate: string;
+  checkStageOcr: string;
+  checkProgressLabel: (pct: number, done: number, total: number, stage: string) => string;
+  checkDoneBadge: (ng: number, warn: number) => string;
   spotBadge: string;
   separatingBanner: string;
 }
@@ -217,6 +228,18 @@ const MESSAGES: Record<Lang, Messages> = {
     channelsSimTip: "この版に印刷シミュレーション（太り・カスレ）と自動判定を適用",
     simTargetCount: (n, total) => `シミュ対象: ${n} / ${total}版`,
     simTargetNoneAlert: "シミュレーション対象の色版が選択されていません。右のチャンネル欄「シミュ」にチェックを入れてください。",
+    tileStagePrepare: "準備中",
+    tileStageSeparate: "分版中",
+    tileStageSimulate: "シミュ計算中",
+    tileStageRender: "画像描画中",
+    tileDoneBadge: "✓ 表示完了 100%",
+    tileBusyBadge: (pct, stage) => `計算中 ${pct}%（${stage}）`,
+    checkStageExtract: "文字領域抽出",
+    checkStageSimulate: "物理シミュ比較",
+    checkStageOcr: "OCR判読確認",
+    checkProgressLabel: (pct, done, total, stage) =>
+      total > 0 ? `判定中 ${pct}%（${done}/${total}行・${stage}）` : `判定中 ${pct}%（${stage}）`,
+    checkDoneBadge: (ng, warn) => `✓ 判定完了 100%（NG ${ng} / 注意 ${warn}）`,
     spotBadge: "特色",
     separatingBanner: "全チャンネル（CMYK・特色）を一括分版して読み込んでいます...",
   },
@@ -315,6 +338,18 @@ const MESSAGES: Record<Lang, Messages> = {
     channelsSimTip: "Apply print simulation (gain/haze) and auto-check to this plate",
     simTargetCount: (n, total) => `Sim target: ${n}/${total} plates`,
     simTargetNoneAlert: "No target plates selected for simulation. Check at least one plate under 'Sim' in the Channels panel.",
+    tileStagePrepare: "Preparing",
+    tileStageSeparate: "Separating",
+    tileStageSimulate: "Simulating",
+    tileStageRender: "Rendering",
+    tileDoneBadge: "✓ Ready 100%",
+    tileBusyBadge: (pct, stage) => `Computing ${pct}% (${stage})`,
+    checkStageExtract: "Extracting text",
+    checkStageSimulate: "Simulating",
+    checkStageOcr: "OCR check",
+    checkProgressLabel: (pct, done, total, stage) =>
+      total > 0 ? `Checking ${pct}% (${done}/${total} lines · ${stage})` : `Checking ${pct}% (${stage})`,
+    checkDoneBadge: (ng, warn) => `✓ Done 100% (NG ${ng} / Warn ${warn})`,
     spotBadge: "Spot",
     separatingBanner: "Separating all CMYK & Spot channels upfront...",
   },
@@ -413,6 +448,18 @@ const MESSAGES: Record<Lang, Messages> = {
     channelsSimTip: "Áp dụng mô phỏng in (phình/mờ nét) và kiểm tra tự động cho bản này",
     simTargetCount: (n, total) => `Bản mô phỏng: ${n}/${total}`,
     simTargetNoneAlert: "Chưa chọn bản màu để mô phỏng. Vui lòng tích chọn ít nhất 1 bản ở cột 'Mô phỏng' bên phải.",
+    tileStagePrepare: "Chuẩn bị",
+    tileStageSeparate: "Tách bản",
+    tileStageSimulate: "Mô phỏng",
+    tileStageRender: "Tạo ảnh",
+    tileDoneBadge: "✓ Hoàn tất 100%",
+    tileBusyBadge: (pct, stage) => `Đang tính ${pct}% (${stage})`,
+    checkStageExtract: "Trích xuất chữ",
+    checkStageSimulate: "Mô phỏng nét",
+    checkStageOcr: "Kiểm tra OCR",
+    checkProgressLabel: (pct, done, total, stage) =>
+      total > 0 ? `Đang kiểm tra ${pct}% (${done}/${total} dòng · ${stage})` : `Đang kiểm tra ${pct}% (${stage})`,
+    checkDoneBadge: (ng, warn) => `✓ Hoàn tất 100% (NG ${ng} / Cảnh báo ${warn})`,
     spotBadge: "Pha",
     separatingBanner: "Đang tách sẵn toàn bộ các kênh màu CMYK & màu pha...",
   },

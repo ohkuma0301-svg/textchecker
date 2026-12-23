@@ -5,6 +5,7 @@ import {
   buildSimCropUrl,
   cancelChecks,
   deletePreset,
+  fetchJobProgress,
   fetchPresets,
   loadSampleJob,
   prepareSimViewport,
@@ -162,12 +163,23 @@ export function App() {
   const [tileStack, setTileStack] = useState<TileStack | null>(null);
   const [diffTile, setDiffTile] = useState<DiffTile | null>(null);
   const [tileLoading, setTileLoading] = useState(false);
+  const [tileProgress, setTileProgress] = useState<{ percent: number; stage: string }>({
+    percent: 100,
+    stage: "done",
+  });
   const [isOverviewSim, setIsOverviewSim] = useState(false);
 
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [checkProgress, setCheckProgress] = useState<{
+    percent: number;
+    done: number;
+    total: number;
+    stage: string;
+    completed: boolean;
+  }>({ percent: 0, done: 0, total: 0, stage: "idle", completed: false });
   const [isDraggingFile, setIsDraggingFile] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -239,6 +251,9 @@ export function App() {
       setStatusNote(null);
       setTileStack(null);
       setDiffTile(null);
+      setTileLoading(false);
+      setTileProgress({ percent: 100, stage: "done" });
+      setCheckProgress({ percent: 0, done: 0, total: 0, stage: "idle", completed: false });
       const nextPlates: Record<string, boolean> = {};
       const nextSimPlates: Record<string, boolean> = {};
       let hasDefaultSim = false;
@@ -307,6 +322,7 @@ export function App() {
     const found = presets.find((p) => p.id === presetId);
     if (found) {
       setSimParams({ ...found.params });
+      setCheckProgress((prev) => (prev.completed ? { ...prev, completed: false } : prev));
     }
   };
 
@@ -371,6 +387,7 @@ export function App() {
 
   const toggleSimPlate = useCallback((name: string) => {
     setSimPlates((prev) => ({ ...prev, [name]: !prev[name] }));
+    setCheckProgress((prev) => (prev.completed ? { ...prev, completed: false } : prev));
   }, []);
 
   const toggleAllSimPlates = useCallback(() => {
@@ -382,6 +399,7 @@ export function App() {
       next[n] = !allSelected;
     }
     setSimPlates(next);
+    setCheckProgress((prev) => (prev.completed ? { ...prev, completed: false } : prev));
   }, [job, simPlates]);
 
   const handleRunSimulation = useCallback(async () => {
@@ -393,8 +411,30 @@ export function App() {
     setChecking(true);
     setUploadError(null);
     setStatusNote(null);
+    setCheckProgress({ percent: 1, done: 0, total: 0, stage: "extract", completed: false });
     const ac = new AbortController();
     abortRef.current = ac;
+
+    let polling = true;
+    const pollTimer = window.setInterval(async () => {
+      if (!polling) return;
+      try {
+        const prog = await fetchJobProgress(job.job_id);
+        if (!polling) return;
+        if (prog.check.running) {
+          setCheckProgress({
+            percent: Math.max(1, prog.check.percent),
+            done: prog.check.done,
+            total: prog.check.total,
+            stage: prog.check.stage,
+            completed: false,
+          });
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 200);
+
     try {
       const res = await runPrintSim(
         job.job_id,
@@ -403,23 +443,39 @@ export function App() {
         job.inks.length > 0 ? simPlateList : null,
         ac.signal
       );
+      polling = false;
+      window.clearInterval(pollTimer);
       if (res.cancelled) {
         setStatusNote(t.cancelledNote);
+        setCheckProgress({ percent: 0, done: 0, total: 0, stage: "cancelled", completed: false });
       } else {
         setFindings(res.findings);
         setSelectedFindingId(null);
         const nNg = res.findings.filter((f) => f.severity === "NG").length;
         const nWarn = res.findings.filter((f) => f.severity !== "NG").length;
         setStatusNote(res.findings.length === 0 ? t.resultNone : t.resultSummary(nNg, nWarn));
+        setCheckProgress((prev) => ({
+          percent: 100,
+          done: prev.total,
+          total: prev.total,
+          stage: "done",
+          completed: true,
+        }));
         setPreviewMode((m) => (m === "before" ? "split" : m));
       }
     } catch (e) {
+      polling = false;
+      window.clearInterval(pollTimer);
       if (e instanceof DOMException && e.name === "AbortError") {
         setStatusNote(t.cancelledNote);
+        setCheckProgress({ percent: 0, done: 0, total: 0, stage: "cancelled", completed: false });
       } else {
         setUploadError(e instanceof Error ? e.message : String(e));
+        setCheckProgress({ percent: 0, done: 0, total: 0, stage: "error", completed: false });
       }
     } finally {
+      polling = false;
+      window.clearInterval(pollTimer);
       abortRef.current = null;
       setChecking(false);
     }
@@ -817,6 +873,8 @@ export function App() {
           : visibleBox.visW > currentPage.width_mm * 0.88 && visibleBox.visH > currentPage.height_mm * 0.88;
       if (baseIsSharpEnough) {
         setTileStack(null);
+        setTileLoading(false);
+        setTileProgress({ percent: 100, stage: "done" });
         return;
       }
     }
@@ -830,6 +888,11 @@ export function App() {
     let cancelled = false;
     const ac = new AbortController();
     const myReqId = ++tileReqCounterRef.current;
+    // デバウンス待ち中も「計算中」と分かるよう即座に進捗表示を開始
+    setTileLoading(true);
+    setTileProgress({ percent: 5, stage: "prepare" });
+    let pollTimer: number | null = null;
+
     const timer = window.setTimeout(async () => {
       const box = { x0: visibleBox.x0, y0: visibleBox.y0, x1: visibleBox.x1, y1: visibleBox.y1 };
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
@@ -852,7 +915,23 @@ export function App() {
         previewMode === "after" || (previewMode === "split" && splitRightMode === "after");
       const prepMode: "before" | "after" = needAfter ? "after" : "before";
 
-      setTileLoading(true);
+      // サーバ側（分版 10〜50% / 物理計算 50〜80%）の進捗％をポーリング
+      pollTimer = window.setInterval(async () => {
+        if (cancelled) return;
+        try {
+          const prog = await fetchJobProgress(job.job_id);
+          if (cancelled) return;
+          if (prog.tile.running) {
+            setTileProgress((prev) => ({
+              percent: Math.max(prev.percent, Math.min(79, prog.tile.percent)),
+              stage: prog.tile.stage || prev.stage,
+            }));
+          }
+        } catch {
+          // ignore
+        }
+      }, 180);
+
       try {
         // 1回だけ第1層生分版キャッシュ＋指定色版のみの uint8 シミュレーションを準備
         const prep = await prepareSimViewport(
@@ -864,16 +943,36 @@ export function App() {
           { mode: prepMode, simPlates: curSimPlates, maxPx: reqMaxPx },
           ac.signal
         );
+        if (pollTimer !== null) {
+          window.clearInterval(pollTimer);
+          pollTimer = null;
+        }
         if (cancelled) return;
         setIsOverviewSim(prep.overview);
+        setTileProgress({ percent: 80, stage: "render" });
         const platesToLoad = prep.active_plates;
 
-        // Phase 1: 現在表示中の極性（カラー or モノクロ）だけ最優先で取得して即表示！
+        // Phase 1: 現在表示中の極性（カラー or モノクロ）だけ最優先で取得して即表示（80% -> 100%）
         const primaryMono = plateMonoRef.current;
-        const fetchPolarity = async (monoFlag: boolean) => {
+        const fetchPolarity = async (monoFlag: boolean, trackProgress: boolean) => {
           const bMap: Record<string, string> = {};
           const aMap: Record<string, string> = {};
           const tasks: Promise<void>[] = [];
+          let totalTasks = 0;
+          let doneTasks = 0;
+
+          for (const pname of platesToLoad) {
+            const isSimPlate = simSet.has(pname);
+            if (needBefore) totalTasks += 1;
+            if (needAfter && (!needBefore || isSimPlate)) totalTasks += 1;
+          }
+
+          const markDone = () => {
+            if (!trackProgress || cancelled || totalTasks <= 0) return;
+            doneTasks += 1;
+            const pct = Math.min(99, 80 + Math.round((doneTasks / totalTasks) * 19));
+            setTileProgress({ percent: pct, stage: "render" });
+          };
 
           for (const pname of platesToLoad) {
             const isSimPlate = simSet.has(pname);
@@ -892,6 +991,7 @@ export function App() {
                   if (needAfter && !isSimPlate) {
                     aMap[pname] = u;
                   }
+                  markDone();
                 })
               );
             }
@@ -907,6 +1007,7 @@ export function App() {
                 fetchBlobUrl(uA).then((u) => {
                   createdUrls.push(u);
                   aMap[pname] = u;
+                  markDone();
                 })
               );
             }
@@ -915,7 +1016,7 @@ export function App() {
           return { bMap, aMap };
         };
 
-        const p1 = await fetchPolarity(primaryMono);
+        const p1 = await fetchPolarity(primaryMono, true);
         if (cancelled) {
           for (const u of createdUrls) URL.revokeObjectURL(u);
           return;
@@ -931,13 +1032,14 @@ export function App() {
           afterColor: needAfter && !primaryMono ? p1.aMap : undefined,
           afterMono: needAfter && primaryMono ? p1.aMap : undefined,
         });
+        setTileProgress({ percent: 100, stage: "done" });
         setTileLoading(false);
         window.setTimeout(() => {
           for (const u of prevUrls) URL.revokeObjectURL(u);
         }, 500);
 
         // Phase 2: 反対側の極性（カラー⇔モノクロ）を裏でサイレント先読みし、Mキー切替の 0ms を維持
-        const p2 = await fetchPolarity(!primaryMono);
+        const p2 = await fetchPolarity(!primaryMono, false);
         if (cancelled) {
           return;
         }
@@ -954,7 +1056,15 @@ export function App() {
         });
       } catch {
         for (const u of createdUrls) URL.revokeObjectURL(u);
-        if (!cancelled) setTileLoading(false);
+        if (!cancelled) {
+          setTileLoading(false);
+          setTileProgress({ percent: 100, stage: "done" });
+        }
+      } finally {
+        if (pollTimer !== null) {
+          window.clearInterval(pollTimer);
+          pollTimer = null;
+        }
       }
     }, 200);
 
@@ -962,6 +1072,9 @@ export function App() {
       cancelled = true;
       ac.abort();
       window.clearTimeout(timer);
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+      }
     };
   }, [
     job,
@@ -997,6 +1110,7 @@ export function App() {
         maxPx: reqMaxPx,
       });
       setTileLoading(true);
+      setTileProgress({ percent: 35, stage: "simulate" });
       try {
         const resp = await fetch(u, { signal: ac.signal });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -1009,11 +1123,15 @@ export function App() {
         const prev = diffBlobUrlRef.current;
         diffBlobUrlRef.current = blobUrl;
         setDiffTile({ ...box, url: blobUrl });
+        setTileProgress({ percent: 100, stage: "done" });
         if (prev) window.setTimeout(() => URL.revokeObjectURL(prev), 500);
       } catch {
         // ignore aborted
       } finally {
-        if (!cancelled) setTileLoading(false);
+        if (!cancelled) {
+          setTileLoading(false);
+          setTileProgress({ percent: 100, stage: "done" });
+        }
       }
     }, 100);
 
@@ -1077,6 +1195,7 @@ export function App() {
 
   const updateParam = (key: keyof SimParams, value: number) => {
     setSimParams((prev) => ({ ...prev, [key]: Number.isFinite(value) ? value : 0 }));
+    setCheckProgress((prev) => (prev.completed ? { ...prev, completed: false } : prev));
   };
 
   // Esc / Photoshop 互換チャンネルショートカット (2=合成, 3-9=各版単版, M=カラー⇔モノクロ)
@@ -1400,19 +1519,52 @@ export function App() {
           )}
           {checking ? (
             <>
-              <div className="checking-banner">{t.runningBanner}</div>
+              <div className="check-progress-box">
+                <div className="check-progress-text">
+                  <span>
+                    {t.checkProgressLabel(
+                      checkProgress.percent,
+                      checkProgress.done,
+                      checkProgress.total,
+                      checkProgress.stage === "extract"
+                        ? t.checkStageExtract
+                        : checkProgress.stage === "ocr"
+                          ? t.checkStageOcr
+                          : t.checkStageSimulate
+                    )}
+                  </span>
+                </div>
+                <div className="progress-bar-track">
+                  <div
+                    className="progress-bar-fill"
+                    style={{ width: `${Math.max(2, checkProgress.percent)}%` }}
+                  />
+                </div>
+              </div>
               <button className="btn btn-danger btn-block" onClick={handleCancelChecks}>
                 {t.cancelBtn}
               </button>
             </>
           ) : (
-            <button
-              className="btn btn-primary btn-block"
-              disabled={!job || busy}
-              onClick={handleRunSimulation}
-            >
-              {t.runBtn}
-            </button>
+            <>
+              {checkProgress.completed && (
+                <div className="check-progress-box done">
+                  <div className="check-progress-text">
+                    <span>{t.checkDoneBadge(ngCount, warnCount)}</span>
+                  </div>
+                  <div className="progress-bar-track">
+                    <div className="progress-bar-fill green" style={{ width: "100%" }} />
+                  </div>
+                </div>
+              )}
+              <button
+                className="btn btn-primary btn-block"
+                disabled={!job || busy}
+                onClick={handleRunSimulation}
+              >
+                {t.runBtn}
+              </button>
+            </>
           )}
         </div>
       </aside>
@@ -1506,7 +1658,32 @@ export function App() {
             </span>
           )}
 
-          {tileLoading && <span className="tile-loading">{t.computing}</span>}
+          {job && (
+            tileLoading ? (
+              <span className="progress-pill busy">
+                <span>
+                  {t.tileBusyBadge(
+                    tileProgress.percent,
+                    tileProgress.stage === "separate"
+                      ? t.tileStageSeparate
+                      : tileProgress.stage === "simulate"
+                        ? t.tileStageSimulate
+                        : tileProgress.stage === "render"
+                          ? t.tileStageRender
+                          : t.tileStagePrepare
+                  )}
+                </span>
+                <span className="progress-mini-track">
+                  <span
+                    className="progress-mini-fill"
+                    style={{ width: `${Math.max(4, tileProgress.percent)}%` }}
+                  />
+                </span>
+              </span>
+            ) : (
+              <span className="progress-pill done">{t.tileDoneBadge}</span>
+            )
+          )}
 
           {job && job.pages.length > 1 && (
             <div className="tool-group">
@@ -1532,6 +1709,28 @@ export function App() {
           onMouseUp={endInteraction}
           onMouseLeave={endInteraction}
         >
+          {job && tileLoading && (
+            <div className="stage-progress-toast">
+              <div className="stage-progress-head">
+                <span>
+                  {tileProgress.stage === "separate"
+                    ? t.tileStageSeparate
+                    : tileProgress.stage === "simulate"
+                      ? t.tileStageSimulate
+                      : tileProgress.stage === "render"
+                        ? t.tileStageRender
+                        : t.tileStagePrepare}
+                </span>
+                <span>{tileProgress.percent}%</span>
+              </div>
+              <div className="progress-bar-track">
+                <div
+                  className="progress-bar-fill amber"
+                  style={{ width: `${Math.max(4, tileProgress.percent)}%` }}
+                />
+              </div>
+            </div>
+          )}
           {!job && (
             <div className="empty-stage">
               <p>{t.emptyStage}</p>

@@ -96,6 +96,29 @@ export async function cancelChecks(jobId: string): Promise<void> {
   await fetch(`/api/jobs/${jobId}/cancel`, { method: "POST" }).catch(() => {});
 }
 
+export interface JobProgressResponse {
+  job_id: string;
+  check: {
+    running: boolean;
+    percent: number;
+    done: number;
+    total: number;
+    stage: string;
+  };
+  tile: {
+    running: boolean;
+    percent: number;
+    stage: string;
+  };
+}
+
+export async function fetchJobProgress(
+  jobId: string,
+  signal?: AbortSignal
+): Promise<JobProgressResponse> {
+  return handleJson<JobProgressResponse>(await fetch(`/api/jobs/${jobId}/progress`, { signal }));
+}
+
 export function buildRenderUrl(
   jobId: string,
   pageIdx: number,
