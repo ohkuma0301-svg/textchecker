@@ -18,7 +18,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from ..model import BBox, DocumentModel, Finding, PathObj
+from ..model import PROCESS_INKS, BBox, DocumentModel, Finding, PathObj
 from ..ocr import OcrAdapter, get_default_ocr
 from ..sim import SIM_DPI, SimParams, SimResult, simulate_mask
 from ..text_layout import GlyphCandidate, TextLine, extract_text_lines
@@ -363,6 +363,24 @@ def _norm_ocr_text(text: str) -> str:
     return s
 
 
+def _obj_matches_target_plates(obj: PathObj, target_set: set[str]) -> bool:
+    """パスオブジェクトが指定シミュレーション対象版のインキを含むか判定する。"""
+    has_process_target = bool(target_set & set(PROCESS_INKS))
+    for paint in (obj.fill, obj.stroke):
+        if paint is None:
+            continue
+        if paint.unresolved:
+            if has_process_target:
+                return True
+            continue
+        for ink_name, tint in paint.painted_inks().items():
+            if tint <= 0.01:
+                continue
+            if ink_name in target_set or ink_name == "All":
+                return True
+    return False
+
+
 class PrintSimCheck(CheckPlugin):
     id = "print_sim"
     name = "印刷結果シミュレーション判定"
@@ -388,6 +406,12 @@ class PrintSimCheck(CheckPlugin):
         params = SimParams.from_dict(ctx.params)
         negative_regions: list[dict[str, Any]] = list(ctx.params.get("negative_regions") or [])
         enable_ocr: bool = bool(ctx.params.get("enable_ocr", True))
+        raw_target_plates = ctx.params.get("target_plates")
+        target_plate_set: set[str] | None = (
+            None if raw_target_plates is None else {str(p) for p in raw_target_plates if p}
+        )
+        if target_plate_set is not None and len(target_plate_set) == 0:
+            return []
 
         ocr: OcrAdapter | None = None
         if enable_ocr:
@@ -420,6 +444,10 @@ class PrintSimCheck(CheckPlugin):
                     continue
 
                 is_neg = _point_in_negative_regions(line.page, g.cx, g.cy, negative_regions)
+                if target_plate_set is not None and not is_neg:
+                    objs = [o for o in objs if _obj_matches_target_plates(o, target_plate_set)]
+                    if not objs:
+                        continue
                 glyph_mask, eff_dpi, origin_mm = _rasterize_glyph_mask(objs, g.bbox, pad_mm, SIM_DPI)
                 if not np.any(glyph_mask):
                     continue

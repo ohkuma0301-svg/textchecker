@@ -67,8 +67,16 @@ export async function runPrintSim(
   jobId: string,
   simParams: SimParams,
   negativeRegions: NegativeRegion[],
+  targetPlates?: string[] | null,
   signal?: AbortSignal
 ): Promise<{ job_id: string; cancelled?: boolean; findings: Finding[] }> {
+  const printSimPayload: Record<string, unknown> = {
+    ...simParams,
+    negative_regions: negativeRegions.map((r) => ({ page: r.page, bbox: r.bbox })),
+  };
+  if (targetPlates !== undefined && targetPlates !== null) {
+    printSimPayload.target_plates = targetPlates;
+  }
   return handleJson(
     await fetch(`/api/jobs/${jobId}/run`, {
       method: "POST",
@@ -77,10 +85,7 @@ export async function runPrintSim(
       body: JSON.stringify({
         enabled_checks: ["print_sim"],
         params: {
-          print_sim: {
-            ...simParams,
-            negative_regions: negativeRegions.map((r) => ({ page: r.page, bbox: r.bbox })),
-          },
+          print_sim: printSimPayload,
         },
       }),
     })
@@ -126,14 +131,19 @@ export async function prepareSimViewport(
   box: { x0: number; y0: number; x1: number; y1: number },
   simParams: SimParams,
   negBoxes: [number, number, number, number][],
-  maxPx = 1600,
+  opts: {
+    mode?: "before" | "after" | "diff";
+    simPlates?: string[] | null;
+    maxPx?: number;
+  } = {},
   signal?: AbortSignal
-): Promise<{ active_plates: string[]; dpi: number; overview: boolean }> {
+): Promise<{ active_plates: string[]; simulated_plates: string[]; dpi: number; overview: boolean }> {
   const q = new URLSearchParams({
     x0: box.x0.toFixed(3),
     y0: box.y0.toFixed(3),
     x1: box.x1.toFixed(3),
     y1: box.y1.toFixed(3),
+    mode: opts.mode ?? "after",
     min_line_v_mm: String(simParams.min_line_v_mm),
     min_line_h_mm: String(simParams.min_line_h_mm),
     min_knockout_v_mm: String(simParams.min_knockout_v_mm),
@@ -141,8 +151,11 @@ export async function prepareSimViewport(
     gain_v_mm: String(simParams.gain_v_mm),
     gain_h_mm: String(simParams.gain_h_mm),
     bleed_strength: String(simParams.bleed_strength),
-    max_px: String(maxPx),
+    max_px: String(opts.maxPx ?? 1600),
   });
+  if (opts.simPlates !== undefined && opts.simPlates !== null) {
+    q.set("sim_plates", opts.simPlates.join(","));
+  }
   if (negBoxes.length > 0) {
     q.set("neg_boxes", JSON.stringify(negBoxes));
   }
@@ -156,7 +169,7 @@ export function buildSimCropUrl(
   mode: "before" | "after" | "diff",
   simParams: SimParams,
   negBoxes: [number, number, number, number][],
-  opts: { plates?: string[] | null; mono?: boolean; maxPx?: number } = {}
+  opts: { plates?: string[] | null; simPlates?: string[] | null; mono?: boolean; maxPx?: number } = {}
 ): string {
   const q = new URLSearchParams({
     x0: box.x0.toFixed(3),
@@ -176,6 +189,9 @@ export function buildSimCropUrl(
   });
   if (opts.plates !== undefined && opts.plates !== null) {
     q.set("plates", opts.plates.join(","));
+  }
+  if (opts.simPlates !== undefined && opts.simPlates !== null) {
+    q.set("sim_plates", opts.simPlates.join(","));
   }
   if (negBoxes.length > 0) {
     q.set("neg_boxes", JSON.stringify(negBoxes));

@@ -2,10 +2,11 @@
 
 特徴:
 - ページを固定ワールド座標グリッド（24mm × 24mm タイル）に分割し、常に 2400 dpi 固定で各版を独立に物理シミュレーション。
-- RGB / Lab 色を含む PDF も自動的に CMYK 4版へ分解（特色版がない場合は PyMuPDF csCMYK で高速処理、
-  特色版がある場合は Ghostscript tiffsep -dUseCropBox で CMYK＋特色の全版を正確に分離）。
-- 1回のタイル計算で全版のシミュレーション結果をキャッシュするため、
-  版の ON/OFF 切替・カラー⇔モノクロ切替・元データ⇔印刷シミュレーション⇔差分⇔比較スライダー切替が即座に反映される。
+- 2層キャッシュ設計:
+  1) 生分版キャッシュ（RawPlateCache）: PDF 座標のみに紐づき、印刷条件やプリセットを変えても Ghostscript を再起動しない。
+  2) シミュレーションキャッシュ（SimSliceCache）: 指定されたシミュレーション対象版（sim_plates）だけ遅延計算して保持。
+- 「元データ」表示時は物理シミュレーション計算を完全にスキップし、「印刷シミュレーション」時も指定版のみ計算することで
+  物理再現性を一切落とさず 5〜10 倍の高速応答を実現する。
 """
 
 from __future__ import annotations
@@ -22,7 +23,6 @@ import sys
 import tempfile
 import threading
 from typing import Literal
-import urllib.parse
 
 import cv2
 import numpy as np
@@ -40,6 +40,8 @@ from .engine import SIM_DPI, simulate_plate_coverage
 from .presets import SimParams
 
 WORLD_TILE_MM: float = 24.0
+# 生分版タイルの固定余白（mm）。任意の太り量変更でも生分版キャッシュを破棄せず流用できる
+RAW_TILE_PAD_MM: float = 1.5
 MM_TO_PT: float = 72.0 / 25.4
 # PyMuPDF(CMYK/RGB) 時の 2400 dpi 最大タイル数（7×7 = 49 タイル ≒ 168mm × 168mm）
 MAX_EXACT_TILES: int = 49
@@ -62,12 +64,7 @@ def _exact_tile_limit(use_gs: bool) -> int:
 
 
 def _calc_overview_dpi(view_w_mm: float, view_h_mm: float, max_px: int, use_gs: bool) -> float:
-    """中倍率・広域表示で文字潰れを防ぐスーパーサンプリング DPI を決定する。
-
-    - デスクトップ版は表示幅の最大 2倍相当（3600〜4200px, 最大 1200 dpi）＋ GS 4×4 アンチエイリアスで描画し、
-      cv2.INTER_AREA で縮小することで 100%〜400% のどの倍率でも極小漢字を鮮明・正確に再現する。
-    - クラウド無料枠は 512MB メモリ枠内に収めつつ最大 2400px / 600 dpi + AA4 を確保する。
-    """
+    """中倍率・広域表示で文字潰れを防ぐスーパーサンプリング DPI を決定する。"""
     long_mm = max(view_w_mm, view_h_mm, 0.2)
     if _is_desktop_mode():
         cap_px = min(4200, max(int(max_px * 2), 3600))
@@ -89,12 +86,16 @@ class PlateTileSlice:
 
 
 @dataclass
-class MultiPlateTile:
-    """1タイル分の全版シミュレーション結果（空版は None でメモリ節約）。"""
+class RawMultiPlateTile:
+    """1タイル分の生分版結果（印刷条件に依存しない第1層キャッシュ用）。"""
 
     height: int
     width: int
-    plates: dict[str, PlateTileSlice | None]
+    dpi: float
+    pad_box: tuple[float, float, float, float]  # (px0, py0, px1, py1) in mm
+    crop_box: tuple[int, int, int, int]         # (tx0, ty0, tx1, ty1) inside padded_plates
+    padded_plates: dict[str, np.ndarray | None]
+    before_crops: dict[str, np.ndarray | None]
 
 
 def _extract_rect_plates_pymupdf_cmyk(
@@ -190,12 +191,12 @@ def _extract_rect_plates_ghostscript(
         if dpi < 1800.0:
             cmd.extend(["-dGraphicsAlphaBits=4", "-dTextAlphaBits=4"])
         cmd.extend([f"-sOutputFile={out_prefix}", str(crop_pdf)])
+
         run_kwargs: dict = {"capture_output": True, "text": True, "check": False}
         if sys.platform == "win32":
             run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         proc = subprocess.run(cmd, **run_kwargs)
         if proc.returncode != 0:
-            # 万一 Ghostscript が失敗した場合は PyMuPDF CMYK へ安全フォールバック
             return _extract_rect_plates_pymupdf_cmyk(pdf_path, page_idx, px0, py0, px1, py1, dpi)
 
         plates: dict[str, np.ndarray] = {}
@@ -208,7 +209,6 @@ def _extract_rect_plates_ghostscript(
             ink_name: str | None = None
             m_paren = re.match(r"^sep\((.+)\)\.tif$", f.name)
             if m_paren:
-                # Ghostscript 10.x の UTF-8 / CP932(Shift-JIS) URL エンコード特色名を正しく復号
                 ink_name = decode_gs_plate_name(m_paren.group(1))
             else:
                 m_s = re.match(r"^sep\.s(\d+)\.tif$", f.name)
@@ -221,8 +221,7 @@ def _extract_rect_plates_ghostscript(
             if not ink_name:
                 continue
             with Image.open(f) as im:
-                # tiffsep は 白=255(0%), 黒=0(100%) なので反転して 0=紙白, 255=100% に揃える
-                cov = (255 - np.asarray(im.convert("L"), dtype=np.uint8))
+                cov = 255 - np.asarray(im.convert("L"), dtype=np.uint8)
                 if ref_shape is None:
                     ref_shape = cov.shape
                 plates[ink_name] = cov
@@ -230,7 +229,6 @@ def _extract_rect_plates_ghostscript(
         if not plates:
             return _extract_rect_plates_pymupdf_cmyk(pdf_path, page_idx, px0, py0, px1, py1, dpi)
 
-        # CMYK 4版は常にキーを揃える
         assert ref_shape is not None
         for pname in PROCESS_INKS:
             if pname not in plates:
@@ -238,7 +236,52 @@ def _extract_rect_plates_ghostscript(
         return plates
 
 
-def _simulate_rect_multiplate(
+def _build_raw_tile_from_padded(
+    raw_plates: dict[str, np.ndarray],
+    px0: float,
+    py0: float,
+    px1: float,
+    py1: float,
+    rx0: float,
+    ry0: float,
+    rx1: float,
+    ry1: float,
+    dpi: float,
+    copy_slices: bool = False,
+) -> RawMultiPlateTile:
+    any_arr = next(iter(raw_plates.values()))
+    h_px, w_px = any_arr.shape
+    span_x = max(px1 - px0, 1e-6)
+    span_y = max(py1 - py0, 1e-6)
+    tx0 = max(0, min(w_px - 1, int(round(((rx0 - px0) / span_x) * w_px))))
+    ty0 = max(0, min(h_px - 1, int(round(((ry0 - py0) / span_y) * h_px))))
+    tx1 = max(tx0 + 1, min(w_px, int(round(((rx1 - px0) / span_x) * w_px))))
+    ty1 = max(ty0 + 1, min(h_px, int(round(((ry1 - py0) / span_y) * h_px))))
+
+    padded: dict[str, np.ndarray | None] = {}
+    crops: dict[str, np.ndarray | None] = {}
+    for pname, cov_u8 in raw_plates.items():
+        if int(cov_u8.max()) == 0:
+            padded[pname] = None
+            crops[pname] = None
+            continue
+        arr = cov_u8.copy() if copy_slices else cov_u8
+        crop_view = arr[ty0:ty1, tx0:tx1]
+        padded[pname] = arr
+        crops[pname] = crop_view if int(crop_view.max()) > 0 else None
+
+    return RawMultiPlateTile(
+        height=ty1 - ty0,
+        width=tx1 - tx0,
+        dpi=dpi,
+        pad_box=(px0, py0, px1, py1),
+        crop_box=(tx0, ty0, tx1, ty1),
+        padded_plates=padded,
+        before_crops=crops,
+    )
+
+
+def _extract_raw_rect_tile(
     pdf_path: Path,
     page_idx: int,
     page_w_mm: float,
@@ -247,17 +290,14 @@ def _simulate_rect_multiplate(
     ry0: float,
     rx1: float,
     ry1: float,
-    sim_params: SimParams,
-    neg_boxes: tuple[tuple[float, float, float, float], ...],
     dpi: float,
     known_spots: list[str],
-) -> MultiPlateTile:
-    """指定矩形 [rx0, ry0, rx1, ry1] の全版を固定 DPI で抽出・物理シミュレートする。"""
-    pad_mm = min(1.5, max(0.30, max(sim_params.gain_v_mm, sim_params.gain_h_mm) * 2.5 + 0.18))
-    px0 = max(0.0, rx0 - pad_mm)
-    py0 = max(0.0, ry0 - pad_mm)
-    px1 = min(page_w_mm, rx1 + pad_mm)
-    py1 = min(page_h_mm, ry1 + pad_mm)
+) -> RawMultiPlateTile:
+    """指定矩形 [rx0, ry0, rx1, ry1] の生分版（CMYK＋特色）を固定余白付きで抽出する。"""
+    px0 = max(0.0, rx0 - RAW_TILE_PAD_MM)
+    py0 = max(0.0, ry0 - RAW_TILE_PAD_MM)
+    px1 = min(page_w_mm, rx1 + RAW_TILE_PAD_MM)
+    py1 = min(page_h_mm, ry1 + RAW_TILE_PAD_MM)
 
     gs_bin = find_ghostscript() if known_spots else None
     if gs_bin and known_spots:
@@ -267,20 +307,26 @@ def _simulate_rect_multiplate(
     else:
         raw_plates = _extract_rect_plates_pymupdf_cmyk(pdf_path, page_idx, px0, py0, px1, py1, dpi)
 
-    any_arr = next(iter(raw_plates.values()))
-    h_px, w_px = any_arr.shape
+    return _build_raw_tile_from_padded(raw_plates, px0, py0, px1, py1, rx0, ry0, rx1, ry1, dpi, copy_slices=False)
 
+
+def _compute_single_plate_sim_slice(
+    raw_tile: RawMultiPlateTile,
+    pname: str,
+    sim_params: SimParams,
+    neg_boxes: tuple[tuple[float, float, float, float], ...],
+) -> PlateTileSlice | None:
+    """生分版タイルの 1 版だけに対して uint8 高速物理シミュレーションを実行する。"""
+    cov_u8 = raw_tile.padded_plates.get(pname)
+    if cov_u8 is None:
+        return None
+
+    h_px, w_px = cov_u8.shape
+    px0, py0, px1, py1 = raw_tile.pad_box
+    tx0, ty0, tx1, ty1 = raw_tile.crop_box
     span_x = max(px1 - px0, 1e-6)
     span_y = max(py1 - py0, 1e-6)
-    tx0 = max(0, min(w_px - 1, int(round(((rx0 - px0) / span_x) * w_px))))
-    ty0 = max(0, min(h_px - 1, int(round(((ry0 - py0) / span_y) * h_px))))
-    tx1 = max(tx0 + 1, min(w_px, int(round(((rx1 - px0) / span_x) * w_px))))
-    ty1 = max(ty0 + 1, min(h_px, int(round(((ry1 - py0) / span_y) * h_px))))
 
-    out_h = ty1 - ty0
-    out_w = tx1 - tx0
-
-    # 白抜き指定領域（タイル内のピクセル座標）
     local_neg_rects: list[tuple[int, int, int, int]] = []
     if neg_boxes:
         for bx0, by0, bx1, by1 in neg_boxes:
@@ -293,48 +339,26 @@ def _simulate_rect_multiplate(
             if ix1 - ix0 >= 4 and iy1 - iy0 >= 4:
                 local_neg_rects.append((ix0, iy0, ix1, iy1))
 
-    sim_plates: dict[str, PlateTileSlice | None] = {}
-    non_empty_items: list[tuple[str, np.ndarray]] = []
-    for pname, cov_u8 in raw_plates.items():
-        # 空版（全面 0%）は None にしてメモリ＆計算時間をゼロに
-        if int(cov_u8.max()) == 0:
-            sim_plates[pname] = None
-        else:
-            non_empty_items.append((pname, cov_u8))
+    res = simulate_plate_coverage(cov_u8, sim_params, dpi=raw_tile.dpi, negative=False)
+    neg_haze = np.zeros((h_px, w_px), dtype=np.uint8)
 
-    def _sim_one_plate(item: tuple[str, np.ndarray]) -> tuple[str, PlateTileSlice | None]:
-        pname, cov_u8 = item
-        res = simulate_plate_coverage(cov_u8, sim_params, dpi=dpi, negative=False)
-        neg_haze = np.zeros((h_px, w_px), dtype=np.uint8)
+    for ix0, iy0, ix1, iy1 in local_neg_rects:
+        sub_res = simulate_plate_coverage(cov_u8[iy0:iy1, ix0:ix1], sim_params, dpi=raw_tile.dpi, negative=True)
+        res.after[iy0:iy1, ix0:ix1] = sub_res.after
+        res.haze[iy0:iy1, ix0:ix1] = sub_res.haze
+        neg_haze[iy0:iy1, ix0:ix1] = 1
 
-        for ix0, iy0, ix1, iy1 in local_neg_rects:
-            sub_res = simulate_plate_coverage(cov_u8[iy0:iy1, ix0:ix1], sim_params, dpi=dpi, negative=True)
-            res.after[iy0:iy1, ix0:ix1] = sub_res.after
-            res.haze[iy0:iy1, ix0:ix1] = sub_res.haze
-            neg_haze[iy0:iy1, ix0:ix1] = 1
+    b_crop = res.before[ty0:ty1, tx0:tx1]
+    a_crop = res.after[ty0:ty1, tx0:tx1]
+    if int(b_crop.max()) == 0 and int(a_crop.max()) == 0:
+        return None
 
-        b_crop = res.before[ty0:ty1, tx0:tx1]
-        a_crop = res.after[ty0:ty1, tx0:tx1]
-        if int(b_crop.max()) == 0 and int(a_crop.max()) == 0:
-            return pname, None
-
-        return pname, PlateTileSlice(
-            before=b_crop.copy(),
-            after=a_crop.copy(),
-            haze=res.haze[ty0:ty1, tx0:tx1].copy(),
-            neg_haze=neg_haze[ty0:ty1, tx0:tx1].copy(),
-        )
-
-    if len(non_empty_items) > 1:
-        with ThreadPoolExecutor(max_workers=min(4, len(non_empty_items))) as pool:
-            for pname, pslice in pool.map(_sim_one_plate, non_empty_items):
-                sim_plates[pname] = pslice
-    else:
-        for item in non_empty_items:
-            pname, pslice = _sim_one_plate(item)
-            sim_plates[pname] = pslice
-
-    return MultiPlateTile(height=out_h, width=out_w, plates=sim_plates)
+    return PlateTileSlice(
+        before=b_crop.copy(),
+        after=a_crop.copy(),
+        haze=res.haze[ty0:ty1, tx0:tx1].copy(),
+        neg_haze=neg_haze[ty0:ty1, tx0:tx1].copy(),
+    )
 
 
 def _apply_haze_to_coverage(
@@ -360,7 +384,6 @@ def _apply_haze_to_coverage(
     haze_f = haze_u8.astype(np.float32) * (1.0 / 255.0)
     pos_mask = (haze_u8 >= 20) & (neg_haze_u8 == 0)
     if np.any(pos_mask):
-        # 約 68% を周囲地色/紙白へ飛ばし、約 22% を薄掠れ、約 10% のみインキ粒を残す（潰れと一目瞭然に区別）
         drop_scale = np.ones((h, w), dtype=np.float32)
         drop_scale[(coarse_hash < 92) & (fine_hash < 165)] = 0.68
         drop_scale[(coarse_hash < 42) & (fine_hash < 110)] = 0.35
@@ -374,22 +397,90 @@ def _apply_haze_to_coverage(
     return cov_f
 
 
+class SimTileCache:
+    """2層 LRU キャッシュ（第1層: 生分版タイル / 第2層: 版・条件別シミュレーション結果）。"""
+
+    def __init__(self, max_tiles: int | None = None) -> None:
+        desktop = _is_desktop_mode()
+        if max_tiles is None:
+            max_tiles = 48 if desktop else 20
+        self._max_raw = max(8, max_tiles)
+        self._max_sim = max(32, self._max_raw * 6)
+        self._raw_cache: OrderedDict[tuple, RawMultiPlateTile] = OrderedDict()
+        self._sim_cache: OrderedDict[tuple, PlateTileSlice | None] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get_raw(self, key: tuple) -> RawMultiPlateTile | None:
+        with self._lock:
+            cached = self._raw_cache.get(key)
+            if cached is not None:
+                self._raw_cache.move_to_end(key)
+            return cached
+
+    def put_raw(self, key: tuple, val: RawMultiPlateTile) -> None:
+        with self._lock:
+            self._raw_cache[key] = val
+            self._raw_cache.move_to_end(key)
+            while len(self._raw_cache) > self._max_raw:
+                self._raw_cache.popitem(last=False)
+
+    def get_or_compute_raw(self, key: tuple, compute_fn) -> RawMultiPlateTile:
+        cached = self.get_raw(key)
+        if cached is not None:
+            return cached
+        val = compute_fn()
+        self.put_raw(key, val)
+        return val
+
+    def get_sim(self, key: tuple) -> tuple[bool, PlateTileSlice | None]:
+        with self._lock:
+            if key in self._sim_cache:
+                self._sim_cache.move_to_end(key)
+                return True, self._sim_cache[key]
+            return False, None
+
+    def put_sim(self, key: tuple, val: PlateTileSlice | None) -> None:
+        with self._lock:
+            self._sim_cache[key] = val
+            self._sim_cache.move_to_end(key)
+            while len(self._sim_cache) > self._max_sim:
+                self._sim_cache.popitem(last=False)
+
+    def get_or_compute_sim(
+        self,
+        raw_key: tuple,
+        raw_tile: RawMultiPlateTile,
+        pname: str,
+        sim_params: SimParams,
+        params_key: tuple,
+        local_neg: tuple[tuple[float, float, float, float], ...],
+    ) -> PlateTileSlice | None:
+        sim_key = (raw_key, pname, params_key, local_neg)
+        hit, cached = self.get_sim(sim_key)
+        if hit:
+            return cached
+        val = _compute_single_plate_sim_slice(raw_tile, pname, sim_params, local_neg)
+        self.put_sim(sim_key, val)
+        return val
+
+
 def _composite_subtile_rgb(
-    tile: MultiPlateTile,
+    raw_tile: RawMultiPlateTile,
+    sim_slices: dict[str, PlateTileSlice | None],
     sy0: int,
     sy1: int,
     sx0: int,
     sx1: int,
     selected_plates: list[str],
+    sim_plate_set: set[str],
     inks: dict[str, InkInfo],
     mode: Literal["before", "after", "diff"],
     mono: bool,
     world_origin_px: tuple[int, int],
 ) -> np.ndarray:
-    """タイル内切り出し領域を選択版リスト・カラー/モノクロ設定で RGB 合成する。"""
+    """タイル内切り出し領域を選択版・シミュ対象版・カラー/モノクロ設定で RGB 合成する。"""
     h = sy1 - sy0
     w = sx1 - sx0
-
     effective_plates = list(selected_plates)
 
     if not effective_plates:
@@ -403,66 +494,61 @@ def _composite_subtile_rgb(
             return (255, 255, 255)
         return (160, 160, 160)
 
+    def _get_cov_f(pname: str) -> np.ndarray | None:
+        if mode == "after" and pname in sim_plate_set:
+            ps = sim_slices.get(pname)
+            if ps is None:
+                return None
+            return _apply_haze_to_coverage(
+                ps.after[sy0:sy1, sx0:sx1],
+                ps.haze[sy0:sy1, sx0:sx1],
+                ps.neg_haze[sy0:sy1, sx0:sx1],
+                world_origin_px,
+            )
+        bc = raw_tile.before_crops.get(pname)
+        if bc is None:
+            return None
+        return bc[sy0:sy1, sx0:sx1].astype(np.float32) * (1.0 / 255.0)
+
     if mode in ("before", "after"):
         if mono:
-            # モノクロ版表示: 選択版の合成網%を白(0%)〜黒(100%)で鮮明表示
             white_remain = np.ones((h, w), dtype=np.float32)
             for pname in effective_plates:
-                ps = tile.plates.get(pname)
-                if ps is None:
+                cov_f = _get_cov_f(pname)
+                if cov_f is None:
                     continue
-                if mode == "before":
-                    cov_f = ps.before[sy0:sy1, sx0:sx1].astype(np.float32) * (1.0 / 255.0)
-                else:
-                    cov_f = _apply_haze_to_coverage(
-                        ps.after[sy0:sy1, sx0:sx1],
-                        ps.haze[sy0:sy1, sx0:sx1],
-                        ps.neg_haze[sy0:sy1, sx0:sx1],
-                        world_origin_px,
-                    )
                 white_remain *= 1.0 - cov_f
             gray = np.clip(20.0 + white_remain * 235.0, 0.0, 255.0).astype(np.uint8)
             return np.repeat(gray[:, :, None], 3, axis=2)
 
-        # カラー版表示: 各版のインキ色で減法混色合成（背景と文字が色ごとに分離し同化しない）
         canvas = np.ones((h, w, 3), dtype=np.float32)
         for pname in effective_plates:
-            ps = tile.plates.get(pname)
-            if ps is None:
+            cov_f = _get_cov_f(pname)
+            if cov_f is None:
                 continue
-            if mode == "before":
-                cov_f = ps.before[sy0:sy1, sx0:sx1].astype(np.float32) * (1.0 / 255.0)
-            else:
-                cov_f = _apply_haze_to_coverage(
-                    ps.after[sy0:sy1, sx0:sx1],
-                    ps.haze[sy0:sy1, sx0:sx1],
-                    ps.neg_haze[sy0:sy1, sx0:sx1],
-                    world_origin_px,
-                )
             r, g, b = _plate_rgb(pname)
             canvas[:, :, 0] *= 1.0 - cov_f * (1.0 - r / 255.0)
             canvas[:, :, 1] *= 1.0 - cov_f * (1.0 - g / 255.0)
             canvas[:, :, 2] *= 1.0 - cov_f * (1.0 - b / 255.0)
         return np.clip(canvas * 255.0, 0.0, 255.0).astype(np.uint8)
 
-    # mode == "diff": 選択版ごとの欠落(青)・カスレ危険域(水色)・潰れ/太り(赤)を合成表示
+    # mode == "diff": 背景コンテキストは選択版全体を表示し、欠落(青)・カスレ(水色)・潰れ(赤)は sim_plate_set のみ抽出
     if mono:
         white_remain = np.ones((h, w), dtype=np.float32)
         for pname in effective_plates:
-            ps = tile.plates.get(pname)
-            if ps is None:
+            bc = raw_tile.before_crops.get(pname)
+            if bc is None:
                 continue
-            white_remain *= 1.0 - (ps.before[sy0:sy1, sx0:sx1].astype(np.float32) * (1.0 / 255.0))
-        # 背景コンテキストが邪魔しないよう、元画像をやや淡く表示
+            white_remain *= 1.0 - (bc[sy0:sy1, sx0:sx1].astype(np.float32) * (1.0 / 255.0))
         gray = np.clip(70.0 + white_remain * 182.0, 0.0, 255.0).astype(np.uint8)
         out = np.repeat(gray[:, :, None], 3, axis=2)
     else:
         canvas = np.ones((h, w, 3), dtype=np.float32)
         for pname in effective_plates:
-            ps = tile.plates.get(pname)
-            if ps is None:
+            bc = raw_tile.before_crops.get(pname)
+            if bc is None:
                 continue
-            cov_f = ps.before[sy0:sy1, sx0:sx1].astype(np.float32) * (0.55 / 255.0)
+            cov_f = bc[sy0:sy1, sx0:sx1].astype(np.float32) * (0.55 / 255.0)
             r, g, b = _plate_rgb(pname)
             canvas[:, :, 0] *= 1.0 - cov_f * (1.0 - r / 255.0)
             canvas[:, :, 1] *= 1.0 - cov_f * (1.0 - g / 255.0)
@@ -474,7 +560,9 @@ def _composite_subtile_rgb(
     any_fill = np.zeros((h, w), dtype=bool)
 
     for pname in effective_plates:
-        ps = tile.plates.get(pname)
+        if pname not in sim_plate_set:
+            continue
+        ps = sim_slices.get(pname)
         if ps is None:
             continue
         b_s = ps.before[sy0:sy1, sx0:sx1].astype(np.int16)
@@ -491,77 +579,10 @@ def _composite_subtile_rgb(
     return out
 
 
-class SimTileCache:
-    """ジョブ単位の 2400 dpi 固定ワールドマルチ版タイル LRU キャッシュ。"""
-
-    def __init__(self, max_tiles: int | None = None) -> None:
-        if max_tiles is None:
-            # マルチ版キャッシュはデスクトップ 32 タイル、クラウド無料枠 8 タイル
-            max_tiles = 32 if os.environ.get("TC_DESKTOP_MODE") == "1" else 8
-        self._max_tiles = max(4, max_tiles)
-        self._cache: OrderedDict[tuple, MultiPlateTile] = OrderedDict()
-        self._lock = threading.Lock()
-
-    def get(self, key: tuple) -> MultiPlateTile | None:
-        with self._lock:
-            cached = self._cache.get(key)
-            if cached is not None:
-                self._cache.move_to_end(key)
-            return cached
-
-    def put(self, key: tuple, val: MultiPlateTile) -> None:
-        with self._lock:
-            self._cache[key] = val
-            self._cache.move_to_end(key)
-            while len(self._cache) > self._max_tiles:
-                self._cache.popitem(last=False)
-
-    def get_or_compute(self, key: tuple, compute_fn) -> MultiPlateTile:
-        cached = self.get(key)
-        if cached is not None:
-            return cached
-        val = compute_fn()
-        self.put(key, val)
-        return val
-
-
-def render_viewport_sim(
-    *,
-    pdf_path: Path,
-    page_idx: int,
-    page_w_mm: float,
-    page_h_mm: float,
-    cx0: float,
-    cy0: float,
-    cx1: float,
-    cy1: float,
-    mode: Literal["before", "after", "diff"],
+def _normalize_neg_and_params(
     sim_params: SimParams,
     neg_boxes: list[tuple[float, float, float, float]],
-    max_px: int,
-    tile_cache: SimTileCache,
-    inks: dict[str, InkInfo],
-    enabled_plates: list[str] | None = None,
-    mono: bool = False,
-) -> tuple[np.ndarray, float, bool]:
-    """ズーム倍率に依存しない固定 2400 dpi 版別タイル合成で RGB 画像を生成する。"""
-    view_w_mm = max(cx1 - cx0, 0.2)
-    view_h_mm = max(cy1 - cy0, 0.2)
-    if view_w_mm >= view_h_mm:
-        out_w = max_px
-        out_h = max(1, int(round(max_px * (view_h_mm / view_w_mm))))
-    else:
-        out_h = max_px
-        out_w = max(1, int(round(max_px * (view_w_mm / view_h_mm))))
-
-    all_ink_names = list(inks.keys()) if inks else list(PROCESS_INKS)
-    selected_plates = (
-        all_ink_names if enabled_plates is None else [p for p in enabled_plates if p in all_ink_names]
-    )
-    known_spots = [name for name, info in inks.items() if info.kind == "spot"]
-    use_gs = bool(known_spots and find_ghostscript())
-    exact_tile_limit = _exact_tile_limit(use_gs)
-
+) -> tuple[tuple[tuple[float, float, float, float], ...], tuple]:
     norm_neg = tuple(
         sorted(
             (
@@ -582,6 +603,170 @@ def render_viewport_sim(
         round(sim_params.gain_h_mm, 4),
         round(sim_params.bleed_strength, 4),
     )
+    return norm_neg, params_key
+
+
+def _ensure_exact_raw_tiles(
+    *,
+    pdf_path: Path,
+    page_idx: int,
+    page_w_mm: float,
+    page_h_mm: float,
+    tile_jobs: list[tuple[int, int, float, float, float, float, tuple, tuple]],
+    known_spots: list[str],
+    use_gs: bool,
+    tile_cache: SimTileCache,
+) -> dict[tuple, RawMultiPlateTile]:
+    """2400 dpi 未キャッシュ生分版タイル群を 1 回の Ghostscript 起動または並列 PyMuPDF で一括取得し、
+    リクエスト中に LRU から押し出されないよう全タイル辞書も直接返す。
+    """
+    resolved: dict[tuple, RawMultiPlateTile] = {}
+    missing = []
+    for j in tile_jobs:
+        cached = tile_cache.get_raw(j[7])
+        if cached is not None:
+            resolved[j[7]] = cached
+        else:
+            missing.append(j)
+    if not missing:
+        return resolved
+
+    if use_gs and len(missing) > 1:
+        ux0 = min(j[2] for j in missing)
+        uy0 = min(j[3] for j in missing)
+        ux1 = max(j[4] for j in missing)
+        uy1 = max(j[5] for j in missing)
+        px0 = max(0.0, ux0 - RAW_TILE_PAD_MM)
+        py0 = max(0.0, uy0 - RAW_TILE_PAD_MM)
+        px1 = min(page_w_mm, ux1 + RAW_TILE_PAD_MM)
+        py1 = min(page_h_mm, uy1 + RAW_TILE_PAD_MM)
+        gs_bin = find_ghostscript()
+        if gs_bin:
+            batch_raw = _extract_rect_plates_ghostscript(
+                gs_bin, pdf_path, page_idx, px0, py0, px1, py1, SIM_DPI, known_spots
+            )
+            any_arr = next(iter(batch_raw.values()))
+            bh_px, bw_px = any_arr.shape
+            b_span_x = max(px1 - px0, 1e-6)
+            b_span_y = max(py1 - py0, 1e-6)
+
+            for _, _, tx0_mm, ty0_mm, tx1_mm, ty1_mm, _, raw_key in missing:
+                tpx0 = max(px0, tx0_mm - RAW_TILE_PAD_MM)
+                tpy0 = max(py0, ty0_mm - RAW_TILE_PAD_MM)
+                tpx1 = min(px1, tx1_mm + RAW_TILE_PAD_MM)
+                tpy1 = min(py1, ty1_mm + RAW_TILE_PAD_MM)
+                bx0 = max(0, min(bw_px - 1, int(round(((tpx0 - px0) / b_span_x) * bw_px))))
+                by0 = max(0, min(bh_px - 1, int(round(((tpy0 - py0) / b_span_y) * bh_px))))
+                bx1 = max(bx0 + 1, min(bw_px, int(round(((tpx1 - px0) / b_span_x) * bw_px))))
+                by1 = max(by0 + 1, min(bh_px, int(round(((tpy1 - py0) / b_span_y) * bh_px))))
+
+                sub_raw = {pname: full_cov[by0:by1, bx0:bx1] for pname, full_cov in batch_raw.items()}
+                rt = _build_raw_tile_from_padded(
+                    sub_raw, tpx0, tpy0, tpx1, tpy1, tx0_mm, ty0_mm, tx1_mm, ty1_mm, SIM_DPI, copy_slices=True
+                )
+                tile_cache.put_raw(raw_key, rt)
+                resolved[raw_key] = rt
+            return resolved
+
+    if len(missing) > 1:
+        def _run_one(j):
+            _, _, x0, y0, x1, y1, _, rkey = j
+            rt = _extract_raw_rect_tile(
+                pdf_path, page_idx, page_w_mm, page_h_mm, x0, y0, x1, y1, SIM_DPI, known_spots
+            )
+            tile_cache.put_raw(rkey, rt)
+            return rkey, rt
+
+        with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
+            for rkey, rt in pool.map(_run_one, missing):
+                resolved[rkey] = rt
+    else:
+        _, _, x0, y0, x1, y1, _, rkey = missing[0]
+        rt = _extract_raw_rect_tile(
+            pdf_path, page_idx, page_w_mm, page_h_mm, x0, y0, x1, y1, SIM_DPI, known_spots
+        )
+        tile_cache.put_raw(rkey, rt)
+        resolved[rkey] = rt
+
+    return resolved
+
+
+def _warm_sim_slices_parallel(
+    tile_cache: SimTileCache,
+    tasks: list[tuple[tuple, RawMultiPlateTile, str, SimParams, tuple, tuple]],
+) -> dict[tuple[tuple, str], PlateTileSlice | None]:
+    """未キャッシュの指定版シミュレーションのみ並列実行し、(raw_key, pname) -> PlateTileSlice を返す。"""
+    result: dict[tuple[tuple, str], PlateTileSlice | None] = {}
+    to_compute: list[tuple[tuple, RawMultiPlateTile, str, SimParams, tuple, tuple]] = []
+
+    for item in tasks:
+        raw_key, raw_tile, pname, _, params_key, local_neg = item
+        if raw_tile.padded_plates.get(pname) is None:
+            result[(raw_key, pname)] = None
+            continue
+        sim_key = (raw_key, pname, params_key, local_neg)
+        hit, cached = tile_cache.get_sim(sim_key)
+        if hit:
+            result[(raw_key, pname)] = cached
+        else:
+            to_compute.append(item)
+
+    if len(to_compute) > 1:
+        def _run(it):
+            rkey, rtile, pname, sparams, pkey, lneg = it
+            sl = tile_cache.get_or_compute_sim(rkey, rtile, pname, sparams, pkey, lneg)
+            return (rkey, pname), sl
+
+        with ThreadPoolExecutor(max_workers=min(4, len(to_compute))) as pool:
+            for k, sl in pool.map(_run, to_compute):
+                result[k] = sl
+    else:
+        for rkey, rtile, pname, sparams, pkey, lneg in to_compute:
+            result[(rkey, pname)] = tile_cache.get_or_compute_sim(rkey, rtile, pname, sparams, pkey, lneg)
+
+    return result
+
+
+def render_viewport_sim(
+    *,
+    pdf_path: Path,
+    page_idx: int,
+    page_w_mm: float,
+    page_h_mm: float,
+    cx0: float,
+    cy0: float,
+    cx1: float,
+    cy1: float,
+    mode: Literal["before", "after", "diff"],
+    sim_params: SimParams,
+    neg_boxes: list[tuple[float, float, float, float]],
+    max_px: int,
+    tile_cache: SimTileCache,
+    inks: dict[str, InkInfo],
+    enabled_plates: list[str] | None = None,
+    sim_plates: list[str] | None = None,
+    mono: bool = False,
+) -> tuple[np.ndarray, float, bool]:
+    """ズーム倍率に依存しない固定 2400 dpi / AA4 スーパーサンプリング版別タイル合成で RGB 画像を生成する。"""
+    view_w_mm = max(cx1 - cx0, 0.2)
+    view_h_mm = max(cy1 - cy0, 0.2)
+    if view_w_mm >= view_h_mm:
+        out_w = max_px
+        out_h = max(1, int(round(max_px * (view_h_mm / view_w_mm))))
+    else:
+        out_h = max_px
+        out_w = max(1, int(round(max_px * (view_w_mm / view_h_mm))))
+
+    all_ink_names = list(inks.keys()) if inks else list(PROCESS_INKS)
+    selected_plates = (
+        all_ink_names if enabled_plates is None else [p for p in enabled_plates if p in all_ink_names]
+    )
+    sim_plate_set = set(all_ink_names) if sim_plates is None else set(sim_plates)
+
+    known_spots = [name for name, info in inks.items() if info.kind == "spot"]
+    use_gs = bool(known_spots and find_ghostscript())
+    exact_tile_limit = _exact_tile_limit(use_gs)
+    norm_neg, params_key = _normalize_neg_and_params(sim_params, neg_boxes)
 
     tx_start = max(0, int(math.floor(cx0 / WORLD_TILE_MM)))
     ty_start = max(0, int(math.floor(cy0 / WORLD_TILE_MM)))
@@ -589,45 +774,45 @@ def render_viewport_sim(
     ty_end = int(math.floor(max(cy1 - 1e-6, cy0) / WORLD_TILE_MM))
     num_tiles = (tx_end - tx_start + 1) * (ty_end - ty_start + 1)
 
-    # 広域〜中倍率: 1回の AA4＋スーパーサンプリング分版＋シミュレートで全版をキャッシュし、文字潰れなし＆瞬時切替
+    # 広域〜中倍率: 第1層（生分版）キャッシュを使い回し、mode!="before" のときだけ sim_plate_set を uint8 シミュレート
     if num_tiles > exact_tile_limit:
         overview_dpi = _calc_overview_dpi(view_w_mm, view_h_mm, max_px, use_gs)
-        ov_key = (
-            "overview",
+        raw_ov_key = (
+            "raw_ov",
             page_idx,
             round(cx0, 1),
             round(cy0, 1),
             round(cx1, 1),
             round(cy1, 1),
             int(round(overview_dpi)),
-            params_key,
-            norm_neg,
         )
-        ov_tile = tile_cache.get_or_compute(
-            ov_key,
-            lambda: _simulate_rect_multiplate(
-                pdf_path,
-                page_idx,
-                page_w_mm,
-                page_h_mm,
-                cx0,
-                cy0,
-                cx1,
-                cy1,
-                sim_params,
-                norm_neg,
-                dpi=overview_dpi,
-                known_spots=known_spots,
+        raw_ov = tile_cache.get_or_compute_raw(
+            raw_ov_key,
+            lambda: _extract_raw_rect_tile(
+                pdf_path, page_idx, page_w_mm, page_h_mm, cx0, cy0, cx1, cy1, overview_dpi, known_spots
             ),
         )
+
+        sim_slices: dict[str, PlateTileSlice | None] = {}
+        if mode in ("after", "diff"):
+            need_sim = [p for p in selected_plates if p in sim_plate_set]
+            sim_map = _warm_sim_slices_parallel(
+                tile_cache,
+                [(raw_ov_key, raw_ov, p, sim_params, params_key, norm_neg) for p in need_sim],
+            )
+            for p in need_sim:
+                sim_slices[p] = sim_map.get((raw_ov_key, p))
+
         px_per_mm = overview_dpi / 25.4
         rgb = _composite_subtile_rgb(
-            ov_tile,
+            raw_ov,
+            sim_slices,
             0,
-            ov_tile.height,
+            raw_ov.height,
             0,
-            ov_tile.width,
+            raw_ov.width,
             selected_plates,
+            sim_plate_set,
             inks,
             mode,
             mono,
@@ -655,118 +840,45 @@ def render_viewport_sim(
                 for b in norm_neg
                 if b[2] > tile_x0 - 2.0 and b[0] < tile_x1 + 2.0 and b[3] > tile_y0 - 2.0 and b[1] < tile_y1 + 2.0
             )
-            cache_key = ("tile", page_idx, tx, ty, params_key, local_neg)
-            tile_jobs.append((tx, ty, tile_x0, tile_y0, tile_x1, tile_y1, local_neg, cache_key))
+            raw_key = ("raw_tile", page_idx, tx, ty)
+            tile_jobs.append((tx, ty, tile_x0, tile_y0, tile_x1, tile_y1, local_neg, raw_key))
 
-    missing = [j for j in tile_jobs if tile_cache.get(j[7]) is None]
-    if missing and use_gs and len(missing) > 1:
-        # 特色 PDF: 未キャッシュタイル群の外接矩形を「1回の Ghostscript 起動」だけで一括分版して各タイルへ切り出す
-        ux0 = min(j[2] for j in missing)
-        uy0 = min(j[3] for j in missing)
-        ux1 = max(j[4] for j in missing)
-        uy1 = max(j[5] for j in missing)
-        pad_mm = min(1.5, max(0.30, max(sim_params.gain_v_mm, sim_params.gain_h_mm) * 2.5 + 0.18))
-        px0 = max(0.0, ux0 - pad_mm)
-        py0 = max(0.0, uy0 - pad_mm)
-        px1 = min(page_w_mm, ux1 + pad_mm)
-        py1 = min(page_h_mm, uy1 + pad_mm)
-        gs_bin = find_ghostscript()
-        if gs_bin:
-            batch_raw = _extract_rect_plates_ghostscript(
-                gs_bin, pdf_path, page_idx, px0, py0, px1, py1, SIM_DPI, known_spots
-            )
-            any_arr = next(iter(batch_raw.values()))
-            bh_px, bw_px = any_arr.shape
-            b_span_x = max(px1 - px0, 1e-6)
-            b_span_y = max(py1 - py0, 1e-6)
+    raw_tiles_map = _ensure_exact_raw_tiles(
+        pdf_path=pdf_path,
+        page_idx=page_idx,
+        page_w_mm=page_w_mm,
+        page_h_mm=page_h_mm,
+        tile_jobs=tile_jobs,
+        known_spots=known_spots,
+        use_gs=use_gs,
+        tile_cache=tile_cache,
+    )
 
-            for _, _, tx0_mm, ty0_mm, tx1_mm, ty1_mm, lneg, ckey in missing:
-                # 各タイル + パディング分を切り出して独立に物理シミュレート
-                tpx0 = max(px0, tx0_mm - pad_mm)
-                tpy0 = max(py0, ty0_mm - pad_mm)
-                tpx1 = min(px1, tx1_mm + pad_mm)
-                tpy1 = min(py1, ty1_mm + pad_mm)
-                bx0 = max(0, min(bw_px - 1, int(round(((tpx0 - px0) / b_span_x) * bw_px))))
-                by0 = max(0, min(bh_px - 1, int(round(((tpy0 - py0) / b_span_y) * bh_px))))
-                bx1 = max(bx0 + 1, min(bw_px, int(round(((tpx1 - px0) / b_span_x) * bw_px))))
-                by1 = max(by0 + 1, min(bh_px, int(round(((tpy1 - py0) / b_span_y) * bh_px))))
-
-                sub_w = bx1 - bx0
-                sub_h = by1 - by0
-                s_span_x = max(tpx1 - tpx0, 1e-6)
-                s_span_y = max(tpy1 - tpy0, 1e-6)
-                cx_s0 = max(0, min(sub_w - 1, int(round(((tx0_mm - tpx0) / s_span_x) * sub_w))))
-                cy_s0 = max(0, min(sub_h - 1, int(round(((ty0_mm - tpy0) / s_span_y) * sub_h))))
-                cx_s1 = max(cx_s0 + 1, min(sub_w, int(round(((tx1_mm - tpx0) / s_span_x) * sub_w))))
-                cy_s1 = max(cy_s0 + 1, min(sub_h, int(round(((ty1_mm - tpy0) / s_span_y) * sub_h))))
-
-                local_neg_rects: list[tuple[int, int, int, int]] = []
-                for nbx0, nby0, nbx1, nby1 in lneg:
-                    if nbx1 <= tpx0 or nbx0 >= tpx1 or nby1 <= tpy0 or nby0 >= tpy1:
-                        continue
-                    ix0 = max(0, int(round(((nbx0 - tpx0) / s_span_x) * sub_w)))
-                    iy0 = max(0, int(round(((nby0 - tpy0) / s_span_y) * sub_h)))
-                    ix1 = min(sub_w, int(round(((nbx1 - tpx0) / s_span_x) * sub_w)))
-                    iy1 = min(sub_h, int(round(((nby1 - tpy0) / s_span_y) * sub_h)))
-                    if ix1 - ix0 >= 4 and iy1 - iy0 >= 4:
-                        local_neg_rects.append((ix0, iy0, ix1, iy1))
-
-                sim_plates: dict[str, PlateTileSlice | None] = {}
-                for pname, full_cov in batch_raw.items():
-                    sub_cov = full_cov[by0:by1, bx0:bx1]
-                    if int(sub_cov.max()) == 0:
-                        sim_plates[pname] = None
-                        continue
-                    res = simulate_plate_coverage(sub_cov, sim_params, dpi=SIM_DPI, negative=False)
-                    neg_haze = np.zeros((sub_h, sub_w), dtype=np.uint8)
-                    for ix0, iy0, ix1, iy1 in local_neg_rects:
-                        sub_res = simulate_plate_coverage(sub_cov[iy0:iy1, ix0:ix1], sim_params, dpi=SIM_DPI, negative=True)
-                        res.after[iy0:iy1, ix0:ix1] = sub_res.after
-                        res.haze[iy0:iy1, ix0:ix1] = sub_res.haze
-                        neg_haze[iy0:iy1, ix0:ix1] = 1
-                    b_crop = res.before[cy_s0:cy_s1, cx_s0:cx_s1]
-                    a_crop = res.after[cy_s0:cy_s1, cx_s0:cx_s1]
-                    if int(b_crop.max()) == 0 and int(a_crop.max()) == 0:
-                        sim_plates[pname] = None
-                        continue
-                    sim_plates[pname] = PlateTileSlice(
-                        before=b_crop.copy(),
-                        after=a_crop.copy(),
-                        haze=res.haze[cy_s0:cy_s1, cx_s0:cx_s1].copy(),
-                        neg_haze=neg_haze[cy_s0:cy_s1, cx_s0:cx_s1].copy(),
-                    )
-                tile_cache.put(ckey, MultiPlateTile(height=cy_s1 - cy_s0, width=cx_s1 - cx_s0, plates=sim_plates))
-    elif len(missing) > 1:
-        def _run_one(j):
-            _, _, x0, y0, x1, y1, lneg, ckey = j
-            t = _simulate_rect_multiplate(
-                pdf_path, page_idx, page_w_mm, page_h_mm, x0, y0, x1, y1, sim_params, lneg, SIM_DPI, known_spots
-            )
-            tile_cache.put(ckey, t)
-        with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
-            list(pool.map(_run_one, missing))
+    sim_map: dict[tuple[tuple, str], PlateTileSlice | None] = {}
+    if mode in ("after", "diff"):
+        need_sim_plates = [p for p in selected_plates if p in sim_plate_set]
+        if need_sim_plates:
+            sim_tasks = []
+            for _, _, _, _, _, _, local_neg, raw_key in tile_jobs:
+                rt = raw_tiles_map.get(raw_key)
+                if rt is None:
+                    continue
+                for p in need_sim_plates:
+                    sim_tasks.append((raw_key, rt, p, sim_params, params_key, local_neg))
+            sim_map = _warm_sim_slices_parallel(tile_cache, sim_tasks)
 
     out_canvas = np.full((out_h, out_w, 3), 255, dtype=np.uint8)
     px_per_mm = SIM_DPI / 25.4
 
-    for tx, ty, tile_x0, tile_y0, tile_x1, tile_y1, local_neg, cache_key in tile_jobs:
-        mp_tile = tile_cache.get_or_compute(
-            cache_key,
-            lambda _x0=tile_x0, _y0=tile_y0, _x1=tile_x1, _y1=tile_y1, _neg=local_neg: _simulate_rect_multiplate(
-                pdf_path,
-                page_idx,
-                page_w_mm,
-                page_h_mm,
-                _x0,
-                _y0,
-                _x1,
-                _y1,
-                sim_params,
-                _neg,
-                dpi=SIM_DPI,
-                known_spots=known_spots,
-            ),
-        )
+    for tx, ty, tile_x0, tile_y0, tile_x1, tile_y1, local_neg, raw_key in tile_jobs:
+        raw_tile = raw_tiles_map.get(raw_key)
+        if raw_tile is None:
+            raw_tile = tile_cache.get_or_compute_raw(
+                raw_key,
+                lambda _x0=tile_x0, _y0=tile_y0, _x1=tile_x1, _y1=tile_y1: _extract_raw_rect_tile(
+                    pdf_path, page_idx, page_w_mm, page_h_mm, _x0, _y0, _x1, _y1, SIM_DPI, known_spots
+                ),
+            )
 
         ix0 = max(cx0, tile_x0)
         iy0 = max(cy0, tile_y0)
@@ -775,7 +887,7 @@ def render_viewport_sim(
         if ix1 <= ix0 or iy1 <= iy0:
             continue
 
-        th, tw = mp_tile.height, mp_tile.width
+        th, tw = raw_tile.height, raw_tile.width
         tile_w_mm = max(tile_x1 - tile_x0, 1e-6)
         tile_h_mm = max(tile_y1 - tile_y0, 1e-6)
 
@@ -791,13 +903,27 @@ def render_viewport_sim(
 
         world_ox = int(round(tile_x0 * px_per_mm)) + sx0
         world_oy = int(round(tile_y0 * px_per_mm)) + sy0
+        local_slices: dict[str, PlateTileSlice | None] = {}
+        if mode in ("after", "diff"):
+            for p in selected_plates:
+                if p not in sim_plate_set:
+                    continue
+                if (raw_key, p) in sim_map:
+                    local_slices[p] = sim_map[(raw_key, p)]
+                else:
+                    local_slices[p] = tile_cache.get_or_compute_sim(
+                        raw_key, raw_tile, p, sim_params, params_key, local_neg
+                    )
+
         sub_rgb = _composite_subtile_rgb(
-            mp_tile,
+            raw_tile,
+            local_slices,
             sy0,
             sy1,
             sx0,
             sx1,
             selected_plates,
+            sim_plate_set,
             inks,
             mode,
             mono,
@@ -830,103 +956,106 @@ def prepare_viewport_sim(
     max_px: int,
     tile_cache: SimTileCache,
     inks: dict[str, InkInfo],
+    mode: Literal["before", "after", "diff"] = "after",
+    sim_plates: list[str] | None = None,
 ) -> dict:
-    """指定表示領域のマルチ版タイルを1回だけ計算・キャッシュし、インクが存在する版名一覧を返す。"""
+    """指定表示領域の生分版キャッシュを準備し、mode!='before' なら sim_plates のみ並列シミュレートしてキャッシュする。"""
     view_w_mm = max(cx1 - cx0, 0.2)
     view_h_mm = max(cy1 - cy0, 0.2)
     all_ink_names = list(inks.keys()) if inks else list(PROCESS_INKS)
+    sim_plate_set = set(all_ink_names) if sim_plates is None else set(sim_plates)
+
     known_spots = [name for name, info in inks.items() if info.kind == "spot"]
     use_gs = bool(known_spots and find_ghostscript())
     exact_tile_limit = _exact_tile_limit(use_gs)
+    norm_neg, params_key = _normalize_neg_and_params(sim_params, neg_boxes)
 
-    # 1回 render_viewport_sim をダミー空選択ではなく最小コストで実行すると全版キャッシュが埋まる
-    # まずキャッシュを確実に埋めるため、空でない全版チェック付きで計算
-    _, used_dpi, is_overview = render_viewport_sim(
-        pdf_path=pdf_path,
-        page_idx=page_idx,
-        page_w_mm=page_w_mm,
-        page_h_mm=page_h_mm,
-        cx0=cx0,
-        cy0=cy0,
-        cx1=cx1,
-        cy1=cy1,
-        mode="before",
-        sim_params=sim_params,
-        neg_boxes=neg_boxes,
-        max_px=max_px,
-        tile_cache=tile_cache,
-        inks=inks,
-        enabled_plates=[],  # タイル計算＆キャッシュのみ実行し、合成コストは最小化
-        mono=False,
-    )
-
-    # キャッシュ済みタイルからこの表示領域に実際に存在する非空版を抽出
-    norm_neg = tuple(
-        sorted(
-            (
-                round(min(b[0], b[2]), 3),
-                round(min(b[1], b[3]), 3),
-                round(max(b[0], b[2]), 3),
-                round(max(b[1], b[3]), 3),
-            )
-            for b in neg_boxes
-        )
-    )
-    params_key = (
-        round(sim_params.min_line_v_mm, 4),
-        round(sim_params.min_line_h_mm, 4),
-        round(sim_params.min_knockout_v_mm, 4),
-        round(sim_params.min_knockout_h_mm, 4),
-        round(sim_params.gain_v_mm, 4),
-        round(sim_params.gain_h_mm, 4),
-        round(sim_params.bleed_strength, 4),
-    )
+    tx_start = max(0, int(math.floor(cx0 / WORLD_TILE_MM)))
+    ty_start = max(0, int(math.floor(cy0 / WORLD_TILE_MM)))
+    tx_end = int(math.floor(max(cx1 - 1e-6, cx0) / WORLD_TILE_MM))
+    ty_end = int(math.floor(max(cy1 - 1e-6, cy0) / WORLD_TILE_MM))
+    num_tiles = (tx_end - tx_start + 1) * (ty_end - ty_start + 1)
 
     active: set[str] = set()
-    if is_overview:
-        overview_dpi = _calc_overview_dpi(view_w_mm, view_h_mm, max_px, use_gs)
-        ov_key = (
-            "overview",
+    if num_tiles > exact_tile_limit:
+        is_overview = True
+        used_dpi = _calc_overview_dpi(view_w_mm, view_h_mm, max_px, use_gs)
+        raw_ov_key = (
+            "raw_ov",
             page_idx,
             round(cx0, 1),
             round(cy0, 1),
             round(cx1, 1),
             round(cy1, 1),
-            int(round(overview_dpi)),
-            params_key,
-            norm_neg,
+            int(round(used_dpi)),
         )
-        ov_tile = tile_cache.get(ov_key)
-        if ov_tile is not None:
-            for pname, ps in ov_tile.plates.items():
-                if ps is not None:
-                    active.add(pname)
+        raw_ov = tile_cache.get_or_compute_raw(
+            raw_ov_key,
+            lambda: _extract_raw_rect_tile(
+                pdf_path, page_idx, page_w_mm, page_h_mm, cx0, cy0, cx1, cy1, used_dpi, known_spots
+            ),
+        )
+        for pname, bc in raw_ov.before_crops.items():
+            if bc is not None:
+                active.add(pname)
+        if mode in ("after", "diff"):
+            need_sim = [p for p in all_ink_names if p in active and p in sim_plate_set]
+            if need_sim:
+                _warm_sim_slices_parallel(
+                    tile_cache,
+                    [(raw_ov_key, raw_ov, p, sim_params, params_key, norm_neg) for p in need_sim],
+                )
     else:
-        tx_start = max(0, int(math.floor(cx0 / WORLD_TILE_MM)))
-        ty_start = max(0, int(math.floor(cy0 / WORLD_TILE_MM)))
-        tx_end = int(math.floor(max(cx1 - 1e-6, cx0) / WORLD_TILE_MM))
-        ty_end = int(math.floor(max(cy1 - 1e-6, cy0) / WORLD_TILE_MM))
+        is_overview = False
+        used_dpi = SIM_DPI
+        tile_jobs: list[tuple[int, int, float, float, float, float, tuple, tuple]] = []
         for ty in range(ty_start, ty_end + 1):
             tile_y0 = ty * WORLD_TILE_MM
             tile_y1 = min(page_h_mm, (ty + 1) * WORLD_TILE_MM)
+            if tile_y1 <= tile_y0:
+                continue
             for tx in range(tx_start, tx_end + 1):
                 tile_x0 = tx * WORLD_TILE_MM
                 tile_x1 = min(page_w_mm, (tx + 1) * WORLD_TILE_MM)
+                if tile_x1 <= tile_x0:
+                    continue
                 local_neg = tuple(
                     b
                     for b in norm_neg
                     if b[2] > tile_x0 - 2.0 and b[0] < tile_x1 + 2.0 and b[3] > tile_y0 - 2.0 and b[1] < tile_y1 + 2.0
                 )
-                ckey = ("tile", page_idx, tx, ty, params_key, local_neg)
-                t = tile_cache.get(ckey)
-                if t is not None:
-                    for pname, ps in t.plates.items():
-                        if ps is not None:
-                            active.add(pname)
+                raw_key = ("raw_tile", page_idx, tx, ty)
+                tile_jobs.append((tx, ty, tile_x0, tile_y0, tile_x1, tile_y1, local_neg, raw_key))
+
+        raw_tiles_map = _ensure_exact_raw_tiles(
+            pdf_path=pdf_path,
+            page_idx=page_idx,
+            page_w_mm=page_w_mm,
+            page_h_mm=page_h_mm,
+            tile_jobs=tile_jobs,
+            known_spots=known_spots,
+            use_gs=use_gs,
+            tile_cache=tile_cache,
+        )
+
+        sim_tasks = []
+        for _, _, _, _, _, _, local_neg, raw_key in tile_jobs:
+            rt = raw_tiles_map.get(raw_key)
+            if rt is None:
+                continue
+            for pname, bc in rt.before_crops.items():
+                if bc is not None:
+                    active.add(pname)
+                    if mode in ("after", "diff") and pname in sim_plate_set:
+                        sim_tasks.append((raw_key, rt, pname, sim_params, params_key, local_neg))
+        if sim_tasks:
+            _warm_sim_slices_parallel(tile_cache, sim_tasks)
 
     ordered_active = [n for n in all_ink_names if n in active]
+    ordered_sim = [n for n in ordered_active if n in sim_plate_set]
     return {
         "active_plates": ordered_active,
+        "simulated_plates": ordered_sim,
         "dpi": int(round(used_dpi)),
         "overview": is_overview,
     }

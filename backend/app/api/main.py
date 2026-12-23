@@ -167,10 +167,10 @@ def create_app(
                 return job.base_plate_covs[page_idx]
 
             pg = job.doc.pages[page_idx]
-            # デスクトップ版は最大 3600px（全体表示でも微小文字が潰れない鮮明解像度）、クラウドは 1800px
-            base_cap_px = 3600 if os.environ.get("TC_DESKTOP_MODE") == "1" else 1800
+            # デスクトップ版は最大 4200px（全体〜200%前後まで Ghostscript 再起動ゼロで鮮明描画）、クラウドは 1800px
+            base_cap_px = 4200 if os.environ.get("TC_DESKTOP_MODE") == "1" else 1800
             long_mm = max(pg.width_mm, pg.height_mm, 1.0)
-            eff_dpi = max(72, min(250, int((base_cap_px * 25.4) / long_mm)))
+            eff_dpi = max(72, min(280, int((base_cap_px * 25.4) / long_mm)))
 
             covs: dict[str, np.ndarray] = {}
             gs = find_ghostscript()
@@ -283,7 +283,11 @@ def create_app(
             raise
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"解析中にエラーが発生しました: {e}") from e
-        return {"job_id": job.id, **job.doc.summary()}
+        return {
+            "job_id": job.id,
+            **job.doc.summary(),
+            "base_plate_sizes": {str(k): list(v) for k, v in job.base_plate_size.items()},
+        }
 
     @app.post("/api/jobs/sample")
     def create_sample_job() -> dict[str, Any]:
@@ -292,7 +296,11 @@ def create_app(
         work_dir.mkdir(parents=True, exist_ok=True)
         pdf_path, _ = generate_package_sample(work_dir)
         job = _create_job_from_file(pdf_path, pdf_path.name, work_dir)
-        return {"job_id": job.id, **job.doc.summary()}
+        return {
+            "job_id": job.id,
+            **job.doc.summary(),
+            "base_plate_sizes": {str(k): list(v) for k, v in job.base_plate_size.items()},
+        }
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
@@ -302,6 +310,7 @@ def create_app(
         return {
             "job_id": job.id,
             **job.doc.summary(),
+            "base_plate_sizes": {str(k): list(v) for k, v in job.base_plate_size.items()},
             "findings": [f.model_dump() for f in job.findings],
         }
 
@@ -457,6 +466,7 @@ def create_app(
         bleed_strength: float = Query(0.35),
         neg_boxes: str | None = Query(None, description="JSON 配列 [[x0,y0,x1,y1], ...]"),
         plates: str | None = Query(None, description="カンマ区切りの版名。省略時は全版"),
+        sim_plates: str | None = Query(None, description="シミュレーション対象の版名（カンマ区切り）。省略時は全版"),
         mono: bool = Query(False, description="True のとき選択版をモノクロ版表示"),
         max_px: int = Query(1600, ge=256, le=2400),
     ) -> Response:
@@ -474,6 +484,9 @@ def create_app(
         cy1 = max(cy0 + 0.2, min(pg.height_mm, y1))
 
         enabled_plates = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
+        target_sim_plates = (
+            None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
+        )
 
         # 全版カラーの元データ表示のみ PyMuPDF 直接クロップの超高速パスを使用
         if mode == "before" and enabled_plates is None and not mono:
@@ -522,6 +535,7 @@ def create_app(
             tile_cache=job.sim_tile_cache,
             inks=job.doc.inks,
             enabled_plates=enabled_plates,
+            sim_plates=target_sim_plates,
             mono=mono,
         )
 
@@ -580,6 +594,7 @@ def create_app(
         y0: float = Query(...),
         x1: float = Query(...),
         y1: float = Query(...),
+        mode: Literal["before", "after", "diff"] = Query("after"),
         min_line_v_mm: float = Query(0.05),
         min_line_h_mm: float = Query(0.05),
         min_knockout_v_mm: float = Query(0.08),
@@ -588,9 +603,10 @@ def create_app(
         gain_h_mm: float = Query(0.015),
         bleed_strength: float = Query(0.35),
         neg_boxes: str | None = Query(None),
+        sim_plates: str | None = Query(None, description="シミュレーション対象の版名（カンマ区切り）。省略時は全版"),
         max_px: int = Query(1600, ge=256, le=2400),
     ) -> dict[str, Any]:
-        """表示領域の2400dpiマルチ版タイルを1回だけ計算キャッシュし、非空の版リストを返す。"""
+        """表示領域の生分版キャッシュを準備し、mode!='before' のときのみ sim_plates を並列シミュレートする。"""
         job = jobs.get(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
@@ -623,6 +639,10 @@ def create_app(
             except Exception:
                 parsed_neg = []
 
+        target_sim_plates = (
+            None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
+        )
+
         return prepare_viewport_sim(
             pdf_path=job.pdf_path,
             page_idx=page_idx,
@@ -637,6 +657,8 @@ def create_app(
             max_px=max_px,
             tile_cache=job.sim_tile_cache,
             inks=job.doc.inks,
+            mode=mode,
+            sim_plates=target_sim_plates,
         )
 
     @app.get("/api/jobs/{job_id}/pages/{page_idx}/ink")

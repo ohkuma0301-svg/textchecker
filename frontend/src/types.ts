@@ -77,5 +77,6 @@ export interface JobSummary {
   inks: InkInfo[];
   layers: LayerInfo[];
   alerts: AlertInfo[];
+  base_plate_sizes?: Record<string, [number, number]>;
   findings?: Finding[];
 }

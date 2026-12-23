@@ -48,7 +48,16 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
+function isWhiteLikeInk(ink: { name: string; display_rgb: [number, number, number] }): boolean {
+  const low = ink.name.trim().toLowerCase();
+  if (["w", "w1", "w2", "opw", "op-w"].includes(low)) return true;
+  if (["white", "白", "シロ", "しろ", "ホワイト", "opaq"].some((tok) => low.includes(tok))) return true;
+  const [r, g, b] = ink.display_rgb;
+  return r >= 250 && g >= 250 && b >= 250;
+}
+
 interface TileStack {
+  reqId: number;
   x0: number;
   y0: number;
   x1: number;
@@ -107,9 +116,13 @@ export function App() {
   const [splitPct, setSplitPct] = useState(50);
   const splitDraggingRef = useRef(false);
 
-  // 版別確認（CMYK + 特色 ON/OFF & カラー/モノクロ切替）
+  // 版別確認（CMYK + 特色 ON/OFF & カラー/モノクロ切替）＆シミュレーション対象版指定
   const [enabledPlates, setEnabledPlates] = useState<Record<string, boolean>>({});
+  const [simPlates, setSimPlates] = useState<Record<string, boolean>>({});
   const [plateMono, setPlateMono] = useState(false);
+  const plateMonoRef = useRef(plateMono);
+  plateMonoRef.current = plateMono;
+  const tileReqCounterRef = useRef(0);
 
   // 白抜き（ネガ）領域指定
   const [negativeRegions, setNegativeRegions] = useState<NegativeRegion[]>([]);
@@ -227,10 +240,23 @@ export function App() {
       setTileStack(null);
       setDiffTile(null);
       const nextPlates: Record<string, boolean> = {};
+      const nextSimPlates: Record<string, boolean> = {};
+      let hasDefaultSim = false;
       for (const ink of summary.inks) {
         nextPlates[ink.name] = true;
+        // 初期状態: 文字に使われやすい Black と白以外の特色版のみシミュ対象（背景CMYK・白版は除外して超高速化）
+        const isDefaultSim =
+          ink.name === "Black" || (ink.kind === "spot" && !isWhiteLikeInk(ink));
+        nextSimPlates[ink.name] = isDefaultSim;
+        if (isDefaultSim) hasDefaultSim = true;
+      }
+      if (!hasDefaultSim) {
+        for (const ink of summary.inks) {
+          nextSimPlates[ink.name] = !isWhiteLikeInk(ink);
+        }
       }
       setEnabledPlates(nextPlates);
+      setSimPlates(nextSimPlates);
       setPlateMono(false);
       if (summary.pages[0]) {
         window.requestAnimationFrame(() => fitToStage(summary.pages[0], false));
@@ -336,15 +362,47 @@ export function App() {
     }
   };
 
+  const simPlateList = useMemo(() => {
+    if (!job || job.inks.length === 0) return [];
+    return job.inks.map((i) => i.name).filter((n) => simPlates[n] === true);
+  }, [job, simPlates]);
+
+  const simPlateKey = useMemo(() => simPlateList.join("\u0001"), [simPlateList]);
+
+  const toggleSimPlate = useCallback((name: string) => {
+    setSimPlates((prev) => ({ ...prev, [name]: !prev[name] }));
+  }, []);
+
+  const toggleAllSimPlates = useCallback(() => {
+    if (!job) return;
+    const allNames = job.inks.map((i) => i.name);
+    const allSelected = allNames.every((n) => simPlates[n] === true);
+    const next: Record<string, boolean> = {};
+    for (const n of allNames) {
+      next[n] = !allSelected;
+    }
+    setSimPlates(next);
+  }, [job, simPlates]);
+
   const handleRunSimulation = useCallback(async () => {
     if (!job) return;
+    if (job.inks.length > 0 && simPlateList.length === 0) {
+      setStatusNote(t.simTargetNoneAlert);
+      return;
+    }
     setChecking(true);
     setUploadError(null);
     setStatusNote(null);
     const ac = new AbortController();
     abortRef.current = ac;
     try {
-      const res = await runPrintSim(job.job_id, simParams, negativeRegions, ac.signal);
+      const res = await runPrintSim(
+        job.job_id,
+        simParams,
+        negativeRegions,
+        job.inks.length > 0 ? simPlateList : null,
+        ac.signal
+      );
       if (res.cancelled) {
         setStatusNote(t.cancelledNote);
       } else {
@@ -365,7 +423,7 @@ export function App() {
       abortRef.current = null;
       setChecking(false);
     }
-  }, [job, simParams, negativeRegions, t]);
+  }, [job, simParams, negativeRegions, simPlateList, t]);
 
   const handleCancelChecks = useCallback(async () => {
     if (!job) return;
@@ -712,7 +770,18 @@ export function App() {
     };
   }, [job, currentPage, view]);
 
-  // 1) 全版乗算スタック用 2400 dpi 高精細タイル取得
+  // 元データ表示中は条件スライダーやシミュ対象チェック変更で不要な再読込を起こさないための依存分離
+  const effectiveSimParams = previewMode === "before" ? null : simParams;
+  const effectiveSimPlateKey = previewMode === "before" ? "" : simPlateKey;
+  const effectiveNegBoxes = previewMode === "before" ? null : pageNegBoxes;
+  const simParamsRef = useRef(simParams);
+  simParamsRef.current = simParams;
+  const simPlateListRef = useRef(simPlateList);
+  simPlateListRef.current = simPlateList;
+  const pageNegBoxesRef = useRef(pageNegBoxes);
+  pageNegBoxesRef.current = pageNegBoxes;
+
+  // 1) 全版乗算スタック用 2400 dpi / AA4 高精細タイル取得（2段階優先ロード）
   // ※ activePlateList / plateMono を依存配列に含めないため、チャンネル ON/OFF や カラー⇔モノクロ切替では
   //   一切通信が発生せず 0ms で切り替わる！
   useEffect(() => {
@@ -735,14 +804,21 @@ export function App() {
     const ty1 = Math.floor(Math.max(visibleBox.y1 - 1e-6, visibleBox.y0) / 24.0);
     setIsOverviewSim((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > exactLimit);
 
-    // 「元データ」モードでほぼページ全体を表示しているときのみベース全版レイヤーを使用（少しでも拡大したら即高精細AA4タイルへ）
-    if (
-      previewMode === "before" &&
-      visibleBox.visW > currentPage.width_mm * 0.88 &&
-      visibleBox.visH > currentPage.height_mm * 0.88
-    ) {
-      setTileStack(null);
-      return;
+    // 「元データ」モードで事前分版ベース画像（最大4200px・AA4）が画面実ピクセル以上の密度を持つ間は
+    // Ghostscript を再起動せず 0ms でサクサク移動・ズームする
+    if (previewMode === "before") {
+      const baseSize = job.base_plate_sizes?.[String(pageIdx)];
+      const dpr = Math.min(2.0, window.devicePixelRatio || 1);
+      const dispW = currentPage.width_mm * BASE_PX_PER_MM * view.scale * dpr;
+      const dispH = currentPage.height_mm * BASE_PX_PER_MM * view.scale * dpr;
+      const baseIsSharpEnough =
+        baseSize !== undefined
+          ? baseSize[0] >= dispW * 1.15 && baseSize[1] >= dispH * 1.15
+          : visibleBox.visW > currentPage.width_mm * 0.88 && visibleBox.visH > currentPage.height_mm * 0.88;
+      if (baseIsSharpEnough) {
+        setTileStack(null);
+        return;
+      }
     }
 
     // 差分単体モードでは乗算スタック不要（下の diff 用 effect が処理）
@@ -753,10 +829,15 @@ export function App() {
 
     let cancelled = false;
     const ac = new AbortController();
+    const myReqId = ++tileReqCounterRef.current;
     const timer = window.setTimeout(async () => {
       const box = { x0: visibleBox.x0, y0: visibleBox.y0, x1: visibleBox.x1, y1: visibleBox.y1 };
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
       const reqMaxPx = clamp(Math.round(Math.max(visibleBox.sw, visibleBox.sh) * dpr * 1.25), 1400, 2400);
+      const curParams = simParamsRef.current;
+      const curSimPlates = simPlateListRef.current;
+      const curNegBoxes = pageNegBoxesRef.current;
+      const simSet = new Set(curSimPlates);
 
       const fetchBlobUrl = async (url: string): Promise<string> => {
         const resp = await fetch(url, { signal: ac.signal });
@@ -769,106 +850,131 @@ export function App() {
       const needBefore = previewMode === "before" || previewMode === "split";
       const needAfter =
         previewMode === "after" || (previewMode === "split" && splitRightMode === "after");
+      const prepMode: "before" | "after" = needAfter ? "after" : "before";
 
       setTileLoading(true);
       try {
-        // 1回だけサーバ側キャッシュを準備し、この範囲にインクが存在する非空版リストを取得
+        // 1回だけ第1層生分版キャッシュ＋指定色版のみの uint8 シミュレーションを準備
         const prep = await prepareSimViewport(
           job.job_id,
           pageIdx,
           box,
-          simParams,
-          pageNegBoxes,
-          reqMaxPx,
+          curParams,
+          curNegBoxes,
+          { mode: prepMode, simPlates: curSimPlates, maxPx: reqMaxPx },
           ac.signal
         );
         if (cancelled) return;
         setIsOverviewSim(prep.overview);
         const platesToLoad = prep.active_plates;
 
-        const beforeColor: Record<string, string> = {};
-        const beforeMono: Record<string, string> = {};
-        const afterColor: Record<string, string> = {};
-        const afterMono: Record<string, string> = {};
+        // Phase 1: 現在表示中の極性（カラー or モノクロ）だけ最優先で取得して即表示！
+        const primaryMono = plateMonoRef.current;
+        const fetchPolarity = async (monoFlag: boolean) => {
+          const bMap: Record<string, string> = {};
+          const aMap: Record<string, string> = {};
+          const tasks: Promise<void>[] = [];
 
-        const tasks: Promise<void>[] = [];
-        for (const pname of platesToLoad) {
-          if (needBefore) {
-            const uC = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, {
-              plates: [pname],
-              mono: false,
-              maxPx: reqMaxPx,
-            });
-            const uM = buildSimCropUrl(job.job_id, pageIdx, box, "before", simParams, pageNegBoxes, {
-              plates: [pname],
-              mono: true,
-              maxPx: reqMaxPx,
-            });
-            tasks.push(
-              fetchBlobUrl(uC).then((u) => {
-                createdUrls.push(u);
-                beforeColor[pname] = u;
-              }),
-              fetchBlobUrl(uM).then((u) => {
-                createdUrls.push(u);
-                beforeMono[pname] = u;
-              })
-            );
+          for (const pname of platesToLoad) {
+            const isSimPlate = simSet.has(pname);
+            if (needBefore) {
+              const uB = buildSimCropUrl(job.job_id, pageIdx, box, "before", curParams, curNegBoxes, {
+                plates: [pname],
+                simPlates: curSimPlates,
+                mono: monoFlag,
+                maxPx: reqMaxPx,
+              });
+              tasks.push(
+                fetchBlobUrl(uB).then((u) => {
+                  createdUrls.push(u);
+                  bMap[pname] = u;
+                  // 非シミュ対象版は After でも Before と同一画像なので通信・PNG生成を完全再利用！
+                  if (needAfter && !isSimPlate) {
+                    aMap[pname] = u;
+                  }
+                })
+              );
+            }
+            if (needAfter && (!needBefore || isSimPlate)) {
+              const cropMode: "before" | "after" = isSimPlate ? "after" : "before";
+              const uA = buildSimCropUrl(job.job_id, pageIdx, box, cropMode, curParams, curNegBoxes, {
+                plates: [pname],
+                simPlates: curSimPlates,
+                mono: monoFlag,
+                maxPx: reqMaxPx,
+              });
+              tasks.push(
+                fetchBlobUrl(uA).then((u) => {
+                  createdUrls.push(u);
+                  aMap[pname] = u;
+                })
+              );
+            }
           }
-          if (needAfter) {
-            const uC = buildSimCropUrl(job.job_id, pageIdx, box, "after", simParams, pageNegBoxes, {
-              plates: [pname],
-              mono: false,
-              maxPx: reqMaxPx,
-            });
-            const uM = buildSimCropUrl(job.job_id, pageIdx, box, "after", simParams, pageNegBoxes, {
-              plates: [pname],
-              mono: true,
-              maxPx: reqMaxPx,
-            });
-            tasks.push(
-              fetchBlobUrl(uC).then((u) => {
-                createdUrls.push(u);
-                afterColor[pname] = u;
-              }),
-              fetchBlobUrl(uM).then((u) => {
-                createdUrls.push(u);
-                afterMono[pname] = u;
-              })
-            );
-          }
-        }
+          await Promise.all(tasks);
+          return { bMap, aMap };
+        };
 
-        await Promise.all(tasks);
+        const p1 = await fetchPolarity(primaryMono);
         if (cancelled) {
           for (const u of createdUrls) URL.revokeObjectURL(u);
           return;
         }
+
         const prevUrls = tileBlobUrlsRef.current;
-        tileBlobUrlsRef.current = createdUrls;
+        tileBlobUrlsRef.current = [...createdUrls];
         setTileStack({
+          reqId: myReqId,
           ...box,
-          beforeColor: needBefore ? beforeColor : undefined,
-          beforeMono: needBefore ? beforeMono : undefined,
-          afterColor: needAfter ? afterColor : undefined,
-          afterMono: needAfter ? afterMono : undefined,
+          beforeColor: needBefore && !primaryMono ? p1.bMap : undefined,
+          beforeMono: needBefore && primaryMono ? p1.bMap : undefined,
+          afterColor: needAfter && !primaryMono ? p1.aMap : undefined,
+          afterMono: needAfter && primaryMono ? p1.aMap : undefined,
         });
+        setTileLoading(false);
         window.setTimeout(() => {
           for (const u of prevUrls) URL.revokeObjectURL(u);
         }, 500);
+
+        // Phase 2: 反対側の極性（カラー⇔モノクロ）を裏でサイレント先読みし、Mキー切替の 0ms を維持
+        const p2 = await fetchPolarity(!primaryMono);
+        if (cancelled) {
+          return;
+        }
+        tileBlobUrlsRef.current = [...createdUrls];
+        setTileStack((prev) => {
+          if (!prev || prev.reqId !== myReqId) return prev;
+          return {
+            ...prev,
+            beforeColor: needBefore && primaryMono ? p2.bMap : prev.beforeColor,
+            beforeMono: needBefore && !primaryMono ? p2.bMap : prev.beforeMono,
+            afterColor: needAfter && primaryMono ? p2.aMap : prev.afterColor,
+            afterMono: needAfter && !primaryMono ? p2.aMap : prev.afterMono,
+          };
+        });
       } catch {
         for (const u of createdUrls) URL.revokeObjectURL(u);
-      } finally {
         if (!cancelled) setTileLoading(false);
       }
-    }, 180);
+    }, 200);
 
     return () => {
       cancelled = true;
       ac.abort();
       window.clearTimeout(timer);
     };
-  }, [job, currentPage, pageIdx, visibleBox, previewMode, splitRightMode, simParams, pageNegBoxes]);
+  }, [
+    job,
+    currentPage,
+    pageIdx,
+    visibleBox,
+    view.scale,
+    previewMode,
+    splitRightMode,
+    effectiveSimParams,
+    effectiveSimPlateKey,
+    effectiveNegBoxes,
+  ]);
 
   // 2) 差分（青=欠落/赤=潰れ）オーバーレイ用タイル取得（キャッシュ済みタイルから約30msで合成）
   useEffect(() => {
@@ -886,6 +992,7 @@ export function App() {
       const reqMaxPx = clamp(Math.round(Math.max(visibleBox.sw, visibleBox.sh) * dpr * 1.25), 1400, 2400);
       const u = buildSimCropUrl(job.job_id, pageIdx, box, "diff", simParams, pageNegBoxes, {
         plates: activePlateList,
+        simPlates: simPlateList,
         mono: plateMono,
         maxPx: reqMaxPx,
       });
@@ -925,6 +1032,8 @@ export function App() {
     simParams,
     pageNegBoxes,
     activePlateList,
+    simPlateKey,
+    simPlateList,
     plateMono,
   ]);
 
@@ -1284,6 +1393,11 @@ export function App() {
 
         {/* 実行 / キャンセル */}
         <div className="run-footer">
+          {job && job.inks.length > 0 && (
+            <div className="sim-target-pill">
+              {t.simTargetCount(simPlateList.length, job.inks.length)}
+            </div>
+          )}
           {checking ? (
             <>
               <div className="checking-banner">{t.runningBanner}</div>
@@ -1464,40 +1578,46 @@ export function App() {
               {tileStack && stackTileStyle && (
                 <>
                   {(previewMode === "before" || previewMode === "split") &&
-                    tileStack.beforeColor &&
-                    tileStack.beforeMono && (
+                    (plateMono ? tileStack.beforeMono : tileStack.beforeColor) && (
                       <div
                         className={`hires-tile-stack ${animateView ? "smooth-pos" : ""}`}
                         style={stackTileStyle}
                       >
-                        {Object.keys(tileStack.beforeColor).map((pname) => {
-                          const isOn = enabledPlates[pname] !== false;
-                          return (
-                            <React.Fragment key={pname}>
-                              <img
-                                src={tileStack.beforeColor![pname]}
-                                alt=""
-                                className="plate-layer-img"
-                                draggable={false}
-                                style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
-                              />
-                              <img
-                                src={tileStack.beforeMono![pname]}
-                                alt=""
-                                className="plate-layer-img"
-                                draggable={false}
-                                style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
-                              />
-                            </React.Fragment>
-                          );
-                        })}
+                        {Object.keys((plateMono ? tileStack.beforeMono : tileStack.beforeColor) ?? {}).map(
+                          (pname) => {
+                            const isOn = enabledPlates[pname] !== false;
+                            const cUrl = tileStack.beforeColor?.[pname];
+                            const mUrl = tileStack.beforeMono?.[pname];
+                            return (
+                              <React.Fragment key={pname}>
+                                {cUrl && (
+                                  <img
+                                    src={cUrl}
+                                    alt=""
+                                    className="plate-layer-img"
+                                    draggable={false}
+                                    style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
+                                  />
+                                )}
+                                {mUrl && (
+                                  <img
+                                    src={mUrl}
+                                    alt=""
+                                    className="plate-layer-img"
+                                    draggable={false}
+                                    style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
+                                  />
+                                )}
+                              </React.Fragment>
+                            );
+                          }
+                        )}
                       </div>
                     )}
 
                   {(previewMode === "after" ||
                     (previewMode === "split" && splitRightMode === "after")) &&
-                    tileStack.afterColor &&
-                    tileStack.afterMono && (
+                    (plateMono ? tileStack.afterMono : tileStack.afterColor) && (
                       <div
                         className={`hires-tile-stack ${animateView ? "smooth-pos" : ""}`}
                         style={{
@@ -1507,27 +1627,35 @@ export function App() {
                             : {}),
                         }}
                       >
-                        {Object.keys(tileStack.afterColor).map((pname) => {
-                          const isOn = enabledPlates[pname] !== false;
-                          return (
-                            <React.Fragment key={pname}>
-                              <img
-                                src={tileStack.afterColor![pname]}
-                                alt=""
-                                className="plate-layer-img"
-                                draggable={false}
-                                style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
-                              />
-                              <img
-                                src={tileStack.afterMono![pname]}
-                                alt=""
-                                className="plate-layer-img"
-                                draggable={false}
-                                style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
-                              />
-                            </React.Fragment>
-                          );
-                        })}
+                        {Object.keys((plateMono ? tileStack.afterMono : tileStack.afterColor) ?? {}).map(
+                          (pname) => {
+                            const isOn = enabledPlates[pname] !== false;
+                            const cUrl = tileStack.afterColor?.[pname];
+                            const mUrl = tileStack.afterMono?.[pname];
+                            return (
+                              <React.Fragment key={pname}>
+                                {cUrl && (
+                                  <img
+                                    src={cUrl}
+                                    alt=""
+                                    className="plate-layer-img"
+                                    draggable={false}
+                                    style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
+                                  />
+                                )}
+                                {mUrl && (
+                                  <img
+                                    src={mUrl}
+                                    alt=""
+                                    className="plate-layer-img"
+                                    draggable={false}
+                                    style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
+                                  />
+                                )}
+                              </React.Fragment>
+                            );
+                          }
+                        )}
                       </div>
                     )}
                 </>
@@ -1807,6 +1935,13 @@ export function App() {
             </div>
 
             <div className="ps-channel-list">
+              {/* 列見出し: 表示 / 版名 / シミュ対象 */}
+              <div className="ps-channel-head">
+                <span className="ps-head-eye">{t.channelsColView}</span>
+                <span className="ps-head-name">{t.channelsColName}</span>
+                <span className="ps-head-sim">{t.channelsColSim}</span>
+              </div>
+
               {/* 最上段: 合成（全版）行 — Photoshop の CMYK 合成チャンネル相当 */}
               <div
                 className={`ps-channel-row ps-composite-row ${activePlateList === null ? "selected" : ""}`}
@@ -1823,11 +1958,20 @@ export function App() {
                   <span className="ps-ch-name">{t.channelsComposite}</span>
                   <span className="ps-key-hint">2</span>
                 </button>
+                <label className="ps-sim-cell" title={t.channelsSimAllTip}>
+                  <input
+                    type="checkbox"
+                    checked={job.inks.length > 0 && simPlateList.length === job.inks.length}
+                    onChange={toggleAllSimPlates}
+                    aria-label={t.channelsSimAllTip}
+                  />
+                </label>
               </div>
 
               {/* 各版チャンネル行（CMYK + 特色） */}
               {job.inks.map((ink, idx) => {
                 const isOn = enabledPlates[ink.name] !== false;
+                const isSim = simPlates[ink.name] === true;
                 const isSolo =
                   activePlateList !== null &&
                   activePlateList.length === 1 &&
@@ -1837,7 +1981,7 @@ export function App() {
                 return (
                   <div
                     key={ink.name}
-                    className={`ps-channel-row ${isSolo ? "selected" : ""} ${isOn ? "visible" : "hidden"}`}
+                    className={`ps-channel-row ${isSolo ? "selected" : ""} ${isOn ? "visible" : "hidden"} ${isSim ? "sim-target" : ""}`}
                   >
                     <button
                       className={`ps-eye-btn ${isOn ? "on" : ""}`}
@@ -1863,6 +2007,14 @@ export function App() {
                       {ink.kind === "spot" && <span className="spot-tag">{t.spotBadge}</span>}
                       {keyNum && <span className="ps-key-hint">{keyNum}</span>}
                     </button>
+                    <label className="ps-sim-cell" title={t.channelsSimTip}>
+                      <input
+                        type="checkbox"
+                        checked={isSim}
+                        onChange={() => toggleSimPlate(ink.name)}
+                        aria-label={`Simulate ${ink.name}`}
+                      />
+                    </label>
                   </div>
                 );
               })}

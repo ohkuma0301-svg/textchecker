@@ -483,3 +483,164 @@ def test_medium_zoom_overview_preserves_thin_gaps_with_aa4_no_crushing(tmp_path:
     assert len(dark_idx) >= 6
     inner = profile[dark_idx[0] : dark_idx[-1] + 1]
     assert float(inner.max()) > 170.0, f"中倍率で0.18mmの白抜き隙間が潰れた: inner_max={inner.max()}"
+
+
+def test_selective_sim_plates_two_layer_cache_and_auto_check_filter(tmp_path: Path, monkeypatch) -> None:
+    """指定色版（sim_plates）のみ物理シミュレーションされ、非対象版は元画像のまま保持されること。
+    また元データ表示時は物理計算をスキップし、条件変更時は生分版キャッシュを再利用して
+    再分版ゼロで高速動作すること、および自動判定（target_plates）も指定版のみに連動すること。
+    """
+    from app.sim import tile_renderer
+
+    pdf_path = tmp_path / "selective_sim.pdf"
+    db = DocBuilder()
+    p = db.new_page(60.0, 40.0)
+    # 左側: Cyan の 0.08mm 細線群（文字候補になるサイズ）
+    p.rect(8.0, 12.0, 0.08, 6.0, color=CMYK(c=1.0))
+    p.rect(10.0, 12.0, 6.0, 0.08, color=CMYK(c=1.0))
+    # 右側: Black の 0.08mm 細線群
+    p.rect(36.0, 12.0, 0.08, 6.0, color=CMYK(k=1.0))
+    p.rect(38.0, 12.0, 6.0, 0.08, color=CMYK(k=1.0))
+    db.save(pdf_path)
+
+    app = create_app(
+        storage_root=tmp_path / "jobs",
+        preset_store=PresetStore(path=tmp_path / "presets.json"),
+    )
+    client = TestClient(app)
+    with open(pdf_path, "rb") as f:
+        up = client.post("/api/jobs", files={"file": ("selective_sim.pdf", f, "application/pdf")})
+    assert up.status_code == 200
+    body = up.json()
+    job_id = body["job_id"]
+    assert "base_plate_sizes" in body and "0" in body["base_plate_sizes"]
+
+    # カウンタで「元データ時は sim 0回」「条件変更時は raw 再抽出 0回」を厳密検証
+    sim_calls: list[str] = []
+    raw_calls: list[int] = []
+    orig_sim = tile_renderer._compute_single_plate_sim_slice
+    orig_raw = tile_renderer._extract_raw_rect_tile
+
+    def spy_sim(raw_tile, pname, sim_params, neg_boxes):
+        sim_calls.append(pname)
+        return orig_sim(raw_tile, pname, sim_params, neg_boxes)
+
+    def spy_raw(*args, **kwargs):
+        raw_calls.append(1)
+        return orig_raw(*args, **kwargs)
+
+    monkeypatch.setattr(tile_renderer, "_compute_single_plate_sim_slice", spy_sim)
+    monkeypatch.setattr(tile_renderer, "_extract_raw_rect_tile", spy_raw)
+
+    # 1) 元データ (mode="before") -> 生分版のみ行い、物理シミュレーションは 0 回！
+    r_prep_b = client.get(
+        f"/api/jobs/{job_id}/pages/0/sim-prepare",
+        params={"x0": 4.0, "y0": 8.0, "x1": 52.0, "y1": 24.0, "mode": "before", "sim_plates": "Black", "max_px": 800},
+    )
+    assert r_prep_b.status_code == 200
+    assert len(sim_calls) == 0, f"元データ表示なのにシミュレーションが実行された: {sim_calls}"
+    raw_count_after_before = len(raw_calls)
+    assert raw_count_after_before >= 1
+
+    # 2) 印刷シミュレーション (mode="after", sim_plates="Black") -> 生分版はキャッシュ再利用（再抽出0回）、
+    #    かつ Black 版だけがシミュレートされ Cyan 版はシミュレートされない！
+    r_prep_a = client.get(
+        f"/api/jobs/{job_id}/pages/0/sim-prepare",
+        params={
+            "x0": 4.0,
+            "y0": 8.0,
+            "x1": 52.0,
+            "y1": 24.0,
+            "mode": "after",
+            "sim_plates": "Black",
+            "min_line_v_mm": 0.25,
+            "min_line_h_mm": 0.25,
+            "max_px": 800,
+        },
+    )
+    assert r_prep_a.status_code == 200
+    assert len(raw_calls) == raw_count_after_before, "条件変更・モード切替で生分版が再実行された!"
+    assert sim_calls and all(p == "Black" for p in sim_calls), f"Black以外の版も計算された: {sim_calls}"
+
+    # 3) 実際に sim-crop (after, sim_plates=Black, min_line=0.25mm) を取得:
+    #    - Black(右) は 0.08mm < 0.25mm で完全欠落（白紙になる）
+    #    - Cyan(左) はシミュ対象外なので 0.08mm のままくっきり残る！
+    r_crop = client.get(
+        f"/api/jobs/{job_id}/pages/0/sim-crop",
+        params={
+            "x0": 4.0,
+            "y0": 8.0,
+            "x1": 52.0,
+            "y1": 24.0,
+            "mode": "after",
+            "plates": "Cyan,Black",
+            "sim_plates": "Black",
+            "min_line_v_mm": 0.25,
+            "min_line_h_mm": 0.25,
+            "max_px": 1000,
+        },
+    )
+    assert r_crop.status_code == 200
+    img = _decode_png(r_crop.content)
+    h, w, _ = img.shape
+    left_cyan_zone = img[:, : w // 2]
+    right_black_zone = img[:, w // 2 :]
+    assert float(left_cyan_zone[:, :, 0].min()) < 150.0, "非シミュ対象の Cyan 細線が消えてしまった!"
+    assert float(right_black_zone.min()) > 235.0, "シミュ対象の Black 0.08mm 細線が欠落していない!"
+
+    # 4) 太り条件だけ変更しても生分版キャッシュ（raw_calls）が再実行されないこと
+    sim_calls.clear()
+    r_crop2 = client.get(
+        f"/api/jobs/{job_id}/pages/0/sim-crop",
+        params={
+            "x0": 4.0,
+            "y0": 8.0,
+            "x1": 52.0,
+            "y1": 24.0,
+            "mode": "after",
+            "plates": "Cyan,Black",
+            "sim_plates": "Black",
+            "min_line_v_mm": 0.02,
+            "min_line_h_mm": 0.02,
+            "gain_v_mm": 0.06,
+            "gain_h_mm": 0.06,
+            "max_px": 1000,
+        },
+    )
+    assert r_crop2.status_code == 200
+    assert len(raw_calls) == raw_count_after_before, "太り条件変更で生分版が再実行された!"
+    assert sim_calls and all(p == "Black" for p in sim_calls)
+
+    # 5) 自動判定 API (/run) の target_plates 連動検証:
+    #    target_plates=["Black"] なら右半分 (x > 25mm) のみ指摘され、左半分 (Cyan) は無視されること
+    r_run_blk = client.post(
+        f"/api/jobs/{job_id}/run",
+        json={
+            "enabled_checks": ["print_sim"],
+            "params": {
+                "print_sim": {
+                    "min_line_v_mm": 0.25,
+                    "min_line_h_mm": 0.25,
+                    "gain_v_mm": 0.0,
+                    "gain_h_mm": 0.0,
+                    "enable_ocr": False,
+                    "target_plates": ["Black"],
+                }
+            },
+        },
+    )
+    assert r_run_blk.status_code == 200
+    f_blk = r_run_blk.json()["findings"]
+    assert len(f_blk) >= 1, "Black 版の欠落が検出されていない"
+    assert all(f["bbox"][0] > 25.0 for f in f_blk), f"対象外の Cyan 版まで検出された: {f_blk}"
+
+    # target_plates=[] なら 0 件で即完了
+    r_run_empty = client.post(
+        f"/api/jobs/{job_id}/run",
+        json={
+            "enabled_checks": ["print_sim"],
+            "params": {"print_sim": {"enable_ocr": False, "target_plates": []}},
+        },
+    )
+    assert r_run_empty.status_code == 200
+    assert r_run_empty.json()["findings"] == []

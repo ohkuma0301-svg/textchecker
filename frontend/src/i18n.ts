@@ -110,6 +110,13 @@ export interface Messages {
   channelsTitle: string;
   channelsComposite: string;
   channelsHint: string;
+  channelsColView: string;
+  channelsColName: string;
+  channelsColSim: string;
+  channelsSimAllTip: string;
+  channelsSimTip: string;
+  simTargetCount: (n: number, total: number) => string;
+  simTargetNoneAlert: string;
   spotBadge: string;
   separatingBanner: string;
 }
@@ -202,7 +209,14 @@ const MESSAGES: Record<Lang, Messages> = {
     plateMonoMode: "モノクロ",
     channelsTitle: "チャンネル",
     channelsComposite: "合成（全版）",
-    channelsHint: "行クリック: 単版 ／ 👁: ON・OFF ／ Mキー: カラー⇔モノクロ",
+    channelsHint: "行クリック: 単版 ／ 👁: 表示切替 ／ 右チェック: 印刷シミュ・自動判定の対象版",
+    channelsColView: "表示",
+    channelsColName: "版名（クリックで単版）",
+    channelsColSim: "シミュ",
+    channelsSimAllTip: "全版のシミュレーション対象を一括ON/OFF",
+    channelsSimTip: "この版に印刷シミュレーション（太り・カスレ）と自動判定を適用",
+    simTargetCount: (n, total) => `シミュ対象: ${n} / ${total}版`,
+    simTargetNoneAlert: "シミュレーション対象の色版が選択されていません。右のチャンネル欄「シミュ」にチェックを入れてください。",
     spotBadge: "特色",
     separatingBanner: "全チャンネル（CMYK・特色）を一括分版して読み込んでいます...",
   },
@@ -293,7 +307,14 @@ const MESSAGES: Record<Lang, Messages> = {
     plateMonoMode: "Mono",
     channelsTitle: "Channels",
     channelsComposite: "Composite (All)",
-    channelsHint: "Click row: Solo | 👁: Toggle | M key: Color/Mono",
+    channelsHint: "Click row: Solo | 👁: View | Right box: Print Sim & Auto-Check target",
+    channelsColView: "View",
+    channelsColName: "Plate (click to solo)",
+    channelsColSim: "Sim",
+    channelsSimAllTip: "Toggle print simulation target for all plates",
+    channelsSimTip: "Apply print simulation (gain/haze) and auto-check to this plate",
+    simTargetCount: (n, total) => `Sim target: ${n}/${total} plates`,
+    simTargetNoneAlert: "No target plates selected for simulation. Check at least one plate under 'Sim' in the Channels panel.",
     spotBadge: "Spot",
     separatingBanner: "Separating all CMYK & Spot channels upfront...",
   },
@@ -384,7 +405,14 @@ const MESSAGES: Record<Lang, Messages> = {
     plateMonoMode: "Đơn sắc",
     channelsTitle: "Kênh màu (Channels)",
     channelsComposite: "Tổng hợp (Tất cả)",
-    channelsHint: "Bấm dòng: Xem đơn | 👁: Bật/Tắt | Phím M: Màu/Đơn sắc",
+    channelsHint: "Bấm dòng: Xem đơn | 👁: Ẩn/Hiện | Ô bên phải: Chọn bản mô phỏng & kiểm tra",
+    channelsColView: "Hiện",
+    channelsColName: "Bản màu (bấm xem đơn)",
+    channelsColSim: "Mô phỏng",
+    channelsSimAllTip: "Bật/tắt mô phỏng in cho tất cả bản màu",
+    channelsSimTip: "Áp dụng mô phỏng in (phình/mờ nét) và kiểm tra tự động cho bản này",
+    simTargetCount: (n, total) => `Bản mô phỏng: ${n}/${total}`,
+    simTargetNoneAlert: "Chưa chọn bản màu để mô phỏng. Vui lòng tích chọn ít nhất 1 bản ở cột 'Mô phỏng' bên phải.",
     spotBadge: "Pha",
     separatingBanner: "Đang tách sẵn toàn bộ các kênh màu CMYK & màu pha...",
   },

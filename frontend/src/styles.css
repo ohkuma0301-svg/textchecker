@@ -1174,6 +1174,77 @@ body {
   line-height: 1.35;
 }
 
+.ps-channel-head {
+  display: flex;
+  align-items: center;
+  background: #1a1e28;
+  border-bottom: 1px solid #2e3442;
+  font-size: 10px;
+  color: #94a3b8;
+  font-weight: 600;
+  min-height: 22px;
+}
+
+.ps-head-eye {
+  width: 28px;
+  flex-shrink: 0;
+  text-align: center;
+  border-right: 1px solid #262b36;
+}
+
+.ps-head-name {
+  flex: 1;
+  padding: 0 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-head-sim {
+  width: 48px;
+  flex-shrink: 0;
+  text-align: center;
+  border-left: 1px solid #262b36;
+  color: #38bdf8;
+}
+
+.ps-sim-cell {
+  width: 48px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-left: 1px solid #262b36;
+  cursor: pointer;
+}
+
+.ps-sim-cell:hover {
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.ps-sim-cell input[type="checkbox"] {
+  accent-color: #38bdf8;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.ps-channel-row.sim-target .ps-sim-cell {
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.sim-target-pill {
+  font-size: 11px;
+  color: #7dd3fc;
+  background: #0f2537;
+  border: 1px solid #0369a1;
+  border-radius: 5px;
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  text-align: center;
+}
+
 
 /* === Photoshop 風 0ms 乗算合成チャンネルレイヤー === */
 .plate-stack-layer {
