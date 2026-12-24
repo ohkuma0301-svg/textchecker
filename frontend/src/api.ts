@@ -148,6 +148,123 @@ export function buildPlateLayerUrl(
   return `/api/jobs/${jobId}/pages/${pageIdx}/plate-layer?${q.toString()}`;
 }
 
+export function buildBaseSimLayerUrl(
+  jobId: string,
+  pageIdx: number,
+  simParams: SimParams,
+  negBoxes: [number, number, number, number][],
+  opts: {
+    mode: "after" | "diff";
+    plate?: string;
+    plates?: string[] | null;
+    simPlates?: string[] | null;
+    mono?: boolean;
+  }
+): string {
+  const q = new URLSearchParams({
+    mode: opts.mode,
+    mono: String(Boolean(opts.mono)),
+    min_line_v_mm: String(simParams.min_line_v_mm),
+    min_line_h_mm: String(simParams.min_line_h_mm),
+    min_knockout_v_mm: String(simParams.min_knockout_v_mm),
+    min_knockout_h_mm: String(simParams.min_knockout_h_mm),
+    gain_v_mm: String(simParams.gain_v_mm),
+    gain_h_mm: String(simParams.gain_h_mm),
+    bleed_strength: String(simParams.bleed_strength),
+  });
+  if (opts.plate) {
+    q.set("plate", opts.plate);
+  }
+  if (opts.plates !== undefined && opts.plates !== null) {
+    q.set("plates", opts.plates.join(","));
+  }
+  if (opts.simPlates !== undefined && opts.simPlates !== null) {
+    q.set("sim_plates", opts.simPlates.join(","));
+  }
+  if (negBoxes.length > 0) {
+    q.set("neg_boxes", JSON.stringify(negBoxes));
+  }
+  return `/api/jobs/${jobId}/pages/${pageIdx}/base-sim-layer?${q.toString()}`;
+}
+
+export interface WorldTileMeta {
+  tx: number;
+  ty: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  active_plates: string[];
+}
+
+export async function prepareWorldTiles(
+  jobId: string,
+  pageIdx: number,
+  tileKeys: string[],
+  simParams: SimParams,
+  negBoxes: [number, number, number, number][],
+  opts: {
+    mode?: "before" | "after" | "diff";
+    simPlates?: string[] | null;
+  } = {},
+  signal?: AbortSignal
+): Promise<{ tiles: Record<string, WorldTileMeta>; dpi: number }> {
+  const q = new URLSearchParams({
+    tiles: tileKeys.join(","),
+    mode: opts.mode ?? "after",
+    min_line_v_mm: String(simParams.min_line_v_mm),
+    min_line_h_mm: String(simParams.min_line_h_mm),
+    min_knockout_v_mm: String(simParams.min_knockout_v_mm),
+    min_knockout_h_mm: String(simParams.min_knockout_h_mm),
+    gain_v_mm: String(simParams.gain_v_mm),
+    gain_h_mm: String(simParams.gain_h_mm),
+    bleed_strength: String(simParams.bleed_strength),
+  });
+  if (opts.simPlates !== undefined && opts.simPlates !== null) {
+    q.set("sim_plates", opts.simPlates.join(","));
+  }
+  if (negBoxes.length > 0) {
+    q.set("neg_boxes", JSON.stringify(negBoxes));
+  }
+  return handleJson(
+    await fetch(`/api/jobs/${jobId}/pages/${pageIdx}/world-tiles/prepare?${q.toString()}`, { signal })
+  );
+}
+
+export function buildWorldTileLayerUrl(
+  jobId: string,
+  pageIdx: number,
+  tx: number,
+  ty: number,
+  mode: "before" | "after" | "diff",
+  simParams: SimParams,
+  negBoxes: [number, number, number, number][],
+  opts: { plates?: string[] | null; simPlates?: string[] | null; mono?: boolean; maxPx?: number } = {}
+): string {
+  const q = new URLSearchParams({
+    mode,
+    mono: String(Boolean(opts.mono)),
+    max_px: String(opts.maxPx ?? 1536),
+    min_line_v_mm: String(simParams.min_line_v_mm),
+    min_line_h_mm: String(simParams.min_line_h_mm),
+    min_knockout_v_mm: String(simParams.min_knockout_v_mm),
+    min_knockout_h_mm: String(simParams.min_knockout_h_mm),
+    gain_v_mm: String(simParams.gain_v_mm),
+    gain_h_mm: String(simParams.gain_h_mm),
+    bleed_strength: String(simParams.bleed_strength),
+  });
+  if (opts.plates !== undefined && opts.plates !== null) {
+    q.set("plates", opts.plates.join(","));
+  }
+  if (opts.simPlates !== undefined && opts.simPlates !== null) {
+    q.set("sim_plates", opts.simPlates.join(","));
+  }
+  if (negBoxes.length > 0) {
+    q.set("neg_boxes", JSON.stringify(negBoxes));
+  }
+  return `/api/jobs/${jobId}/pages/${pageIdx}/world-tiles/${tx}/${ty}/layer?${q.toString()}`;
+}
+
 export async function prepareSimViewport(
   jobId: string,
   pageIdx: number,

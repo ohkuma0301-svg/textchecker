@@ -435,3 +435,87 @@ def test_plate_raster_catches_rotated_small_kanji_and_clears_large_header(tmp_pa
     assert header_findings == [], f"正常な14pt見出しで誤検出が発生: {header_findings}"
     assert len(rotated_ng) >= 1, f"90°回転の極小潰れ漢字でNGが検出されなかった: {rotated_findings}"
     assert len(rotated_findings) >= 3, f"90°回転の極小潰れ漢字の検出件数が少なすぎる: {rotated_findings}"
+    # 行・列単位のざっくり OCR 枠を一切出さず、すべて個別文字のピンポイント枠であること
+    for f in rotated_findings:
+        assert f["extra"].get("sub_type") != "ocr_degraded", f"ざっくり行OCR枠が混入: {f}"
+        fw = f["bbox"][2] - f["bbox"][0]
+        fh = f["bbox"][3] - f["bbox"][1]
+        assert fw <= 5.0 and fh <= 5.0, f"個別文字ではなく広範囲の行・列枠になっている: {fw:.2f}x{fh:.2f}mm {f}"
+
+
+def test_world_tile_cache_shared_with_check_and_base_sim_layer(tmp_path: Path, monkeypatch) -> None:
+    """判定実行が24mmワールドタイルキャッシュを事前ウォームアップし、その後の拡大表示はGhostscript再起動0回で応答すること。"""
+    from fastapi.testclient import TestClient
+    import app.sim.tile_renderer as tr
+    from app.api.main import create_app
+    from app.sim import PresetStore
+    from app.testdata.pdfwriter import CMYK, Spot
+
+    pdf_path = tmp_path / "shared_cache.pdf"
+    spot_k = Spot("黒", 1.0, (0.0, 0.0, 0.0, 1.0))
+    db = DocBuilder()
+    p = db.new_page(60.0, 60.0)
+    p.rect(5.0, 5.0, 50.0, 50.0, CMYK(y=0.6))
+    p.text_block(["賞味期限確認"], x=10.0, y=10.0, size_pt=5.7, color=spot_k)
+    db.save(pdf_path)
+
+    app = create_app(storage_root=tmp_path / "jobs", preset_store=PresetStore(path=tmp_path / "presets.json"))
+    client = TestClient(app)
+    with pdf_path.open("rb") as f:
+        up = client.post("/api/jobs", files={"file": (pdf_path.name, f, "application/pdf")})
+    assert up.status_code == 200
+    job_id = up.json()["job_id"]
+
+    sim_p = {
+        "min_line_v_mm": 0.08,
+        "min_line_h_mm": 0.08,
+        "min_knockout_v_mm": 0.15,
+        "min_knockout_h_mm": 0.15,
+        "gain_v_mm": 0.035,
+        "gain_h_mm": 0.035,
+        "bleed_strength": 0.50,
+    }
+    run_res = client.post(
+        f"/api/jobs/{job_id}/run",
+        json={"params": {"print_sim": {**sim_p, "target_plates": ["黒"]}}},
+    )
+    assert run_res.status_code == 200
+
+    # 判定完了後、Ghostscript 呼び出し回数を監視し、タイル取得・広域シミュ版で 0 回であることを検証
+    gs_calls = 0
+    orig_gs = tr._extract_rect_plates_ghostscript
+
+    def _counting_gs(*args, **kwargs):
+        nonlocal gs_calls
+        gs_calls += 1
+        return orig_gs(*args, **kwargs)
+
+    monkeypatch.setattr(tr, "_extract_rect_plates_ghostscript", _counting_gs)
+
+    # 1) テキストが存在する 24mm タイル (0, 0) は既にキャッシュ済みなので Ghostscript 0 回で応答
+    prep = client.get(
+        f"/api/jobs/{job_id}/pages/0/world-tiles/prepare",
+        params={"tiles": "0_0", "mode": "after", "sim_plates": "黒", **sim_p},
+    )
+    assert prep.status_code == 200, prep.text
+    assert "0_0" in prep.json()["tiles"]
+    assert "黒" in prep.json()["tiles"]["0_0"]["active_plates"]
+
+    for mode in ("before", "after", "diff"):
+        layer = client.get(
+            f"/api/jobs/{job_id}/pages/0/world-tiles/0/0/layer",
+            params={"mode": mode, "plates": "黒", "sim_plates": "黒", **sim_p},
+        )
+        assert layer.status_code == 200, layer.text
+        assert layer.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # 2) 広域ベースシミュ版（カラー・モノクロ・差分）も事前分版ベースから Ghostscript 0 回で生成
+    for mode, plate, mono in [("after", "黒", "false"), ("after", "黒", "true"), ("diff", "", "false")]:
+        base_sim = client.get(
+            f"/api/jobs/{job_id}/pages/0/base-sim-layer",
+            params={"mode": mode, "plate": plate, "sim_plates": "黒", "mono": mono, **sim_p},
+        )
+        assert base_sim.status_code == 200, base_sim.text
+        assert base_sim.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+    assert gs_calls == 0, f"判定後のワールドタイル/広域表示で不要なGhostscript再起動が {gs_calls} 回発生した!"

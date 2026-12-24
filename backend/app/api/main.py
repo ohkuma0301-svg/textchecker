@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -44,7 +45,10 @@ from ..sim import (
     SimTileCache,
     get_preset_store,
     prepare_viewport_sim,
+    prepare_world_tiles,
+    render_base_sim_layer,
     render_viewport_sim,
+    render_world_tile_layer,
 )
 from ..testdata import generate_package_sample
 from PIL import Image
@@ -73,6 +77,8 @@ class JobState:
         default_factory=lambda: {"running": False, "percent": 100, "stage": "done"}
     )
     sim_tile_cache: SimTileCache = field(default_factory=SimTileCache)
+    base_sim_png_cache: OrderedDict[tuple, bytes] = field(default_factory=OrderedDict)
+    base_sim_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class RunChecksRequest(BaseModel):
@@ -604,7 +610,7 @@ def create_app(
             mono=mono,
         )
 
-        ok, enc = cv2.imencode(".png", cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR))
+        ok, enc = cv2.imencode(".png", cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if not ok:
             raise HTTPException(status_code=500, detail="シミュレーション画像のエンコードに失敗しました。")
         return Response(
@@ -642,9 +648,280 @@ def create_app(
                 disp_rgb = (160, 160, 160)
             rgb = render_single_plate_layer(cov_u8, disp_rgb, mono=mono)
 
-        ok, enc = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        ok, enc = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if not ok:
             raise HTTPException(status_code=500, detail="版レイヤーのエンコードに失敗しました。")
+        return Response(
+            content=enc.tobytes(),
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/api/jobs/{job_id}/pages/{page_idx}/base-sim-layer")
+    def get_base_sim_layer(
+        job_id: str,
+        page_idx: int,
+        mode: Literal["after", "diff"] = Query("after"),
+        plate: str | None = Query(None),
+        plates: str | None = Query(None),
+        sim_plates: str | None = Query(None),
+        mono: bool = Query(False),
+        min_line_v_mm: float = Query(0.05),
+        min_line_h_mm: float = Query(0.05),
+        min_knockout_v_mm: float = Query(0.08),
+        min_knockout_h_mm: float = Query(0.08),
+        gain_v_mm: float = Query(0.015),
+        gain_h_mm: float = Query(0.015),
+        bleed_strength: float = Query(0.35),
+        neg_boxes: str | None = Query(None),
+    ) -> Response:
+        """広域プレビュー用の事前シミュレート版／差分PNGをフルページキャッシュから0 Ghostscriptで返す。"""
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        covs = _ensure_base_plates(job, page_idx)
+        pg = job.doc.pages[page_idx]
+
+        sim_params = SimParams(
+            min_line_v_mm=min_line_v_mm,
+            min_line_h_mm=min_line_h_mm,
+            min_knockout_v_mm=min_knockout_v_mm,
+            min_knockout_h_mm=min_knockout_h_mm,
+            gain_v_mm=gain_v_mm,
+            gain_h_mm=gain_h_mm,
+            bleed_strength=bleed_strength,
+        ).clamped()
+
+        parsed_neg: list[tuple[float, float, float, float]] = []
+        if neg_boxes:
+            try:
+                raw_boxes = json.loads(neg_boxes)
+                if isinstance(raw_boxes, list):
+                    for b in raw_boxes:
+                        if isinstance(b, (list, tuple)) and len(b) == 4:
+                            parsed_neg.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
+            except Exception:
+                parsed_neg = []
+
+        enabled_list = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
+        sim_list = None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
+
+        cache_key = (
+            page_idx,
+            mode,
+            plate or "",
+            tuple(enabled_list) if enabled_list is not None else None,
+            tuple(sim_list) if sim_list is not None else None,
+            bool(mono),
+            round(sim_params.min_line_v_mm, 4),
+            round(sim_params.min_line_h_mm, 4),
+            round(sim_params.min_knockout_v_mm, 4),
+            round(sim_params.min_knockout_h_mm, 4),
+            round(sim_params.gain_v_mm, 4),
+            round(sim_params.gain_h_mm, 4),
+            round(sim_params.bleed_strength, 4),
+            tuple(sorted((round(b[0], 2), round(b[1], 2), round(b[2], 2), round(b[3], 2)) for b in parsed_neg)),
+        )
+        with job.base_sim_lock:
+            cached_png = job.base_sim_png_cache.get(cache_key)
+            if cached_png is not None:
+                job.base_sim_png_cache.move_to_end(cache_key)
+                return Response(
+                    content=cached_png,
+                    media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=3600"},
+                )
+
+        rgb = render_base_sim_layer(
+            base_covs=covs,
+            page_w_mm=pg.width_mm,
+            page_h_mm=pg.height_mm,
+            inks=job.doc.inks,
+            sim_params=sim_params,
+            neg_boxes=parsed_neg,
+            mode=mode,
+            plate=plate,
+            enabled_plates=enabled_list,
+            sim_plates=sim_list,
+            mono=mono,
+        )
+        ok, enc = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        if not ok:
+            raise HTTPException(status_code=500, detail="広域シミュ版レイヤーのエンコードに失敗しました。")
+        png_bytes = enc.tobytes()
+        with job.base_sim_lock:
+            job.base_sim_png_cache[cache_key] = png_bytes
+            job.base_sim_png_cache.move_to_end(cache_key)
+            while len(job.base_sim_png_cache) > 36:
+                job.base_sim_png_cache.popitem(last=False)
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/api/jobs/{job_id}/pages/{page_idx}/world-tiles/prepare")
+    def prepare_page_world_tiles(
+        job_id: str,
+        page_idx: int,
+        tiles: str = Query(..., description="カンマ区切りの tx_ty 座標一覧（例: 3_5,4_5）"),
+        mode: Literal["before", "after", "diff"] = Query("after"),
+        min_line_v_mm: float = Query(0.05),
+        min_line_h_mm: float = Query(0.05),
+        min_knockout_v_mm: float = Query(0.08),
+        min_knockout_h_mm: float = Query(0.08),
+        gain_v_mm: float = Query(0.015),
+        gain_h_mm: float = Query(0.015),
+        bleed_strength: float = Query(0.35),
+        neg_boxes: str | None = Query(None),
+        sim_plates: str | None = Query(None),
+    ) -> dict[str, Any]:
+        """未キャッシュの 24mm 固定ワールドタイル群だけを一括 2400 dpi 分版＆並列シミュレートする。"""
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        if page_idx < 0 or page_idx >= len(job.doc.pages):
+            raise HTTPException(status_code=404, detail="ページが存在しません。")
+        pg = job.doc.pages[page_idx]
+
+        coords: list[tuple[int, int]] = []
+        for tok in tiles.split(","):
+            tok = tok.strip()
+            if "_" not in tok:
+                continue
+            try:
+                tx_s, ty_s = tok.split("_", 1)
+                coords.append((int(tx_s), int(ty_s)))
+            except ValueError:
+                continue
+
+        sim_params = SimParams(
+            min_line_v_mm=min_line_v_mm,
+            min_line_h_mm=min_line_h_mm,
+            min_knockout_v_mm=min_knockout_v_mm,
+            min_knockout_h_mm=min_knockout_h_mm,
+            gain_v_mm=gain_v_mm,
+            gain_h_mm=gain_h_mm,
+            bleed_strength=bleed_strength,
+        ).clamped()
+
+        parsed_neg: list[tuple[float, float, float, float]] = []
+        if neg_boxes:
+            try:
+                raw_boxes = json.loads(neg_boxes)
+                if isinstance(raw_boxes, list):
+                    for b in raw_boxes:
+                        if isinstance(b, (list, tuple)) and len(b) == 4:
+                            parsed_neg.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
+            except Exception:
+                parsed_neg = []
+
+        target_sim_plates = (
+            None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
+        )
+
+        def _on_tile_progress(percent: int, stage: str) -> None:
+            with job.progress_lock:
+                job.tile_progress = {"running": True, "percent": percent, "stage": stage}
+
+        _on_tile_progress(5, "prepare")
+        try:
+            res = prepare_world_tiles(
+                pdf_path=job.pdf_path,
+                page_idx=page_idx,
+                page_w_mm=pg.width_mm,
+                page_h_mm=pg.height_mm,
+                tile_coords=coords,
+                sim_params=sim_params,
+                neg_boxes=parsed_neg,
+                tile_cache=job.sim_tile_cache,
+                inks=job.doc.inks,
+                mode=mode,
+                sim_plates=target_sim_plates,
+                progress_cb=_on_tile_progress,
+            )
+            with job.progress_lock:
+                job.tile_progress = {"running": False, "percent": 85, "stage": "render"}
+            return res
+        except Exception:
+            with job.progress_lock:
+                job.tile_progress = {"running": False, "percent": 0, "stage": "error"}
+            raise
+
+    @app.get("/api/jobs/{job_id}/pages/{page_idx}/world-tiles/{tx}/{ty}/layer")
+    def get_world_tile_layer(
+        job_id: str,
+        page_idx: int,
+        tx: int,
+        ty: int,
+        mode: Literal["before", "after", "diff"] = Query("after"),
+        plates: str | None = Query(None),
+        sim_plates: str | None = Query(None),
+        mono: bool = Query(False),
+        max_px: int = Query(1536, ge=256, le=2400),
+        min_line_v_mm: float = Query(0.05),
+        min_line_h_mm: float = Query(0.05),
+        min_knockout_v_mm: float = Query(0.08),
+        min_knockout_h_mm: float = Query(0.08),
+        gain_v_mm: float = Query(0.015),
+        gain_h_mm: float = Query(0.015),
+        bleed_strength: float = Query(0.35),
+        neg_boxes: str | None = Query(None),
+    ) -> Response:
+        """キャッシュ済み 24mm ワールドタイル (tx, ty) の 1 版または差分 PNG を高速返却する。"""
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="ジョブが見つかりません。")
+        if page_idx < 0 or page_idx >= len(job.doc.pages):
+            raise HTTPException(status_code=404, detail="ページが存在しません。")
+        pg = job.doc.pages[page_idx]
+
+        sim_params = SimParams(
+            min_line_v_mm=min_line_v_mm,
+            min_line_h_mm=min_line_h_mm,
+            min_knockout_v_mm=min_knockout_v_mm,
+            min_knockout_h_mm=min_knockout_h_mm,
+            gain_v_mm=gain_v_mm,
+            gain_h_mm=gain_h_mm,
+            bleed_strength=bleed_strength,
+        ).clamped()
+
+        parsed_neg: list[tuple[float, float, float, float]] = []
+        if neg_boxes:
+            try:
+                raw_boxes = json.loads(neg_boxes)
+                if isinstance(raw_boxes, list):
+                    for b in raw_boxes:
+                        if isinstance(b, (list, tuple)) and len(b) == 4:
+                            parsed_neg.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
+            except Exception:
+                parsed_neg = []
+
+        enabled_list = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
+        target_sim_plates = (
+            None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
+        )
+
+        rgb = render_world_tile_layer(
+            pdf_path=job.pdf_path,
+            page_idx=page_idx,
+            page_w_mm=pg.width_mm,
+            page_h_mm=pg.height_mm,
+            tx=tx,
+            ty=ty,
+            mode=mode,
+            sim_params=sim_params,
+            neg_boxes=parsed_neg,
+            tile_cache=job.sim_tile_cache,
+            inks=job.doc.inks,
+            enabled_plates=enabled_list,
+            sim_plates=target_sim_plates,
+            mono=mono,
+            max_px=max_px,
+        )
+        ok, enc = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        if not ok:
+            raise HTTPException(status_code=500, detail="ワールドタイルのエンコードに失敗しました。")
         return Response(
             content=enc.tobytes(),
             media_type="image/png",

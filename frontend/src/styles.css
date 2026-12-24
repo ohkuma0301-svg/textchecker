@@ -1402,3 +1402,32 @@ body {
     width 0.22s cubic-bezier(0.2, 0.8, 0.2, 1),
     height 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
+
+.split-clip-pane {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.canvas-wrap.canvas-wrap-overlay {
+  box-shadow: none;
+}
+
+.world-tile-stack {
+  position: absolute;
+  isolation: isolate;
+  background: #ffffff;
+  overflow: hidden;
+  user-select: none;
+  pointer-events: none;
+  backface-visibility: hidden;
+}
+
+.world-tile-img {
+  position: absolute;
+  display: block;
+  user-select: none;
+  pointer-events: none;
+  backface-visibility: hidden;
+}

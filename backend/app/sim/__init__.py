@@ -17,7 +17,15 @@ from .presets import (
     SimParams,
     get_preset_store,
 )
-from .tile_renderer import SimTileCache, prepare_viewport_sim, render_viewport_sim
+from .tile_renderer import (
+    WORLD_TILE_MM,
+    SimTileCache,
+    prepare_viewport_sim,
+    prepare_world_tiles,
+    render_base_sim_layer,
+    render_viewport_sim,
+    render_world_tile_layer,
+)
 
 __all__ = [
     "BUILTIN_PRESETS",
@@ -29,11 +37,15 @@ __all__ = [
     "SimParams",
     "SimResult",
     "SimTileCache",
+    "WORLD_TILE_MM",
     "get_preset_store",
     "prepare_viewport_sim",
+    "prepare_world_tiles",
+    "render_base_sim_layer",
     "render_diff_rgb",
     "render_sim_rgb",
     "render_viewport_sim",
+    "render_world_tile_layer",
     "simulate_mask",
     "simulate_plate_coverage",
 ]
