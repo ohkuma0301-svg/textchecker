@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import pikepdf
 import pymupdf
@@ -18,7 +19,12 @@ from ..model import (
 )
 from ..pdf.colorspace import ALL_INKS, PROCESS_DISPLAY, ColorSpaceResolver
 from ..pdf.interpreter import ContentInterpreter, apply, display_matrix
+from ..render.mupdf_sep import extract_page_spot_names, is_mupdf_spot_available
 from .detect import DetectResult, detect
+
+# 高速ストリームスキャン用正規表現（parse_vectors=False 時）
+_RE_RGB_OP = re.compile(rb"(?:^|[\s\x00-\x20])(?:rg|RG)(?=[\s\x00-\x20/\[(]|$)")
+_RE_NON_CMYK_CS = re.compile(rb"/(?:DeviceRGB|CalRGB|Lab)(?=[\s\x00-\x20/\[(]|$)")
 
 
 class IngestError(Exception):
@@ -123,7 +129,112 @@ def _scan_resources_spots(
         pass
 
 
-def load(path: Path, original_name: str) -> DocumentModel:
+def _read_page_content_bytes(page_obj) -> bytes:
+    """ページの /Contents（単一ストリームまたは配列）を生バイト列として連結取得する。"""
+    contents = page_obj.get("/Contents")
+    if contents is None:
+        return b""
+    chunks: list[bytes] = []
+    try:
+        if isinstance(contents, pikepdf.Array):
+            for item in contents:
+                try:
+                    chunks.append(bytes(item.read_bytes()))
+                except Exception:  # noqa: BLE001
+                    continue
+        else:
+            chunks.append(bytes(contents.read_bytes()))
+    except Exception:  # noqa: BLE001
+        return b""
+    return b"\n".join(chunks)
+
+
+def _fast_scan_extgstate_transparency(resources) -> bool:
+    if resources is None:
+        return False
+    try:
+        gs_dict = resources.get("/ExtGState")
+        if gs_dict is None:
+            return False
+        for _, gs in gs_dict.items():
+            try:
+                if gs.get("/SMask") is not None and str(gs.get("/SMask")) != "/None":
+                    return True
+                bm = gs.get("/BM")
+                if bm is not None and str(bm) not in ("/Normal", "/Compatible"):
+                    return True
+                for alpha_key in ("/ca", "/CA"):
+                    av = gs.get(alpha_key)
+                    if av is not None and float(av) < 0.999:
+                        return True
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _fast_scan_page_signals(
+    obj,
+    visited_xobjs: set[tuple[int, int]],
+    *,
+    is_form: bool = False,
+    depth: int = 0,
+) -> tuple[int, bool]:
+    """ベクターパス展開を省略しつつ、RGB/Lab 色指定件数と透明効果の有無を高速検出する。"""
+    if depth > 12:
+        return 0, False
+    unresolved = 0
+    transparency = False
+
+    resources = obj.get("/Resources")
+    if _fast_scan_extgstate_transparency(resources):
+        transparency = True
+
+    try:
+        raw = bytes(obj.read_bytes()) if is_form else _read_page_content_bytes(obj)
+        if raw:
+            unresolved += len(_RE_RGB_OP.findall(raw))
+            if unresolved == 0:
+                unresolved += len(_RE_NON_CMYK_CS.findall(raw))
+    except Exception:  # noqa: BLE001
+        pass
+
+    if resources is not None:
+        try:
+            xobjs = resources.get("/XObject")
+            if xobjs is not None:
+                for _, xobj in xobjs.items():
+                    try:
+                        og = xobj.objgen if getattr(xobj, "is_indirect", False) else None
+                        if og is not None:
+                            if og in visited_xobjs:
+                                continue
+                            visited_xobjs.add(og)
+                        sub = str(xobj.get("/Subtype", ""))
+                        if sub == "/Form":
+                            if xobj.get("/Group") is not None:
+                                transparency = True
+                            u2, t2 = _fast_scan_page_signals(xobj, visited_xobjs, is_form=True, depth=depth + 1)
+                            unresolved += u2
+                            transparency |= t2
+                        elif sub == "/Image":
+                            if xobj.get("/SMask") is not None:
+                                transparency = True
+                            cs_obj = xobj.get("/ColorSpace")
+                            if cs_obj is not None:
+                                cs_s = str(cs_obj)
+                                if cs_s in ("/DeviceRGB", "/RGB"):
+                                    unresolved += 1
+                    except Exception:  # noqa: BLE001
+                        continue
+        except Exception:  # noqa: BLE001
+            pass
+
+    return unresolved, transparency
+
+
+def load(path: Path, original_name: str, *, parse_vectors: bool = True) -> DocumentModel:
     det = detect(path, original_name)
     if det.kind in ("unsupported", "ai_no_pdf", "ai_legacy"):
         raise IngestError(det)
@@ -135,10 +246,12 @@ def load(path: Path, original_name: str) -> DocumentModel:
     used_inks: set[str] = set()
     transparency = False
     unresolved = 0
+    mupdf_spots_ok = is_mupdf_spot_available()
 
     with pikepdf.open(path) as pdf:
         doc.layers = _layers(pdf)
         visited_xobjs: set[tuple[int, int]] = set()
+        visited_signal_xobjs: set[tuple[int, int]] = set()
         for i, page in enumerate(pdf.pages):
             _scan_resources_spots(page.obj.get("/Resources"), resolver, spot_display, visited_xobjs)
             media = [float(v) for v in page.obj.get("/MediaBox", [0, 0, 595, 842])]
@@ -156,12 +269,22 @@ def load(path: Path, original_name: str) -> DocumentModel:
                 bleed_box=_box(page.obj, "/BleedBox", base),
                 rotate=rotate,
             )
-            res = ContentInterpreter(i, page, resolver).run()
-            pg.objects = res.objects
-            spot_display.update(res.spot_display)
-            used_inks |= res.used_inks
-            transparency |= res.uses_transparency
-            unresolved += res.unresolved_color_count
+            if parse_vectors:
+                res = ContentInterpreter(i, page, resolver).run()
+                pg.objects = res.objects
+                spot_display.update(res.spot_display)
+                used_inks |= res.used_inks
+                transparency |= res.uses_transparency
+                unresolved += res.unresolved_color_count
+            else:
+                u_cnt, t_flag = _fast_scan_page_signals(page.obj, visited_signal_xobjs)
+                unresolved += u_cnt
+                transparency |= t_flag
+                if mupdf_spots_ok:
+                    try:
+                        used_inks.update(extract_page_spot_names(path, i))
+                    except Exception:  # noqa: BLE001
+                        pass
             pg.live_text = _live_text(path, i, base)
             doc.pages.append(pg)
 

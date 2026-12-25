@@ -12,12 +12,16 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import urllib.parse
+import zlib
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -30,26 +34,43 @@ def _app_base_dir() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+_GS_CACHE: tuple[str | None, str | None] | None = None
+
+
 def find_ghostscript() -> str | None:
+    """Ghostscript 実行バイナリパスを探索する（`TC_GS_BIN` 変更に追従するキャッシュ付き）。"""
+    global _GS_CACHE
     env = os.environ.get("TC_GS_BIN")
+    if _GS_CACHE is not None and _GS_CACHE[0] == env:
+        cached = _GS_CACHE[1]
+        if cached is None or Path(cached).exists():
+            return cached
+
+    found_path: str | None = None
     if env and Path(env).exists():
-        return env
-    base = _app_base_dir()
-    local_candidates = [
-        base / "tools" / "gs" / "bin" / "gswin64c.exe",
-        base / "_internal" / "tools" / "gs" / "bin" / "gswin64c.exe",
-        base / "tools" / "gs" / "bin" / "gs",
-        Path("/opt/homebrew/bin/gs"),
-        Path("/usr/local/bin/gs"),
-    ]
-    for c in local_candidates:
-        if c.exists():
-            return str(c)
-    for name in ("gswin64c", "gswin32c", "gs"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
+        found_path = env
+    else:
+        base = _app_base_dir()
+        local_candidates = [
+            base / "tools" / "gs" / "bin" / "gswin64c.exe",
+            base / "_internal" / "tools" / "gs" / "bin" / "gswin64c.exe",
+            base / "tools" / "gs" / "bin" / "gs",
+            Path("/opt/homebrew/bin/gs"),
+            Path("/usr/local/bin/gs"),
+        ]
+        for c in local_candidates:
+            if c.exists():
+                found_path = str(c)
+                break
+        if found_path is None:
+            for name in ("gswin64c", "gswin32c", "gs"):
+                found = shutil.which(name)
+                if found:
+                    found_path = found
+                    break
+
+    _GS_CACHE = (env, found_path)
+    return found_path
 
 
 @dataclass
@@ -96,6 +117,36 @@ def is_white_ink_name(name: str) -> bool:
     return any(tok in low for tok in ("white", "白", "シロ", "しろ", "ホワイト", "opaq"))
 
 
+def infer_rgb_from_composite(
+    comp_rgb: np.ndarray,
+    plate_covs_u8: dict[str, np.ndarray],
+    plate_name: str,
+) -> tuple[int, int, int]:
+    """合成 RGB 画像と各版の 0..255 網%配列から、指定特色版の純粋な表示 RGB を中央値で推定する。"""
+    if is_white_ink_name(plate_name):
+        return (255, 255, 255)
+    target_cov = plate_covs_u8.get(plate_name)
+    if target_cov is None or comp_rgb.shape[:2] != target_cov.shape:
+        return (160, 160, 160)
+
+    mask = target_cov >= 191  # >= 75%
+    if not np.any(mask):
+        mask = target_cov >= 64  # >= 25%
+    if not np.any(mask):
+        return (160, 160, 160)
+
+    clean_mask = mask.copy()
+    for other_name, other_cov in plate_covs_u8.items():
+        if other_name == plate_name or other_cov.shape != target_cov.shape:
+            continue
+        clean_mask &= other_cov < 38  # < 15%
+    use_mask = clean_mask if int(clean_mask.sum()) >= 16 else mask
+
+    pts = comp_rgb[use_mask]
+    med = np.median(pts, axis=0)
+    return (int(med[0]), int(med[1]), int(med[2]))
+
+
 def infer_plate_display_rgb(
     sep: SeparationSet,
     plate_name: str,
@@ -110,31 +161,119 @@ def infer_plate_display_rgb(
         return (160, 160, 160)
 
     try:
-        target_cov = _load_coverage(sep.plate_paths[plate_name])
-        mask = target_cov >= 0.75
-        if not np.any(mask):
-            mask = target_cov >= 0.25
-        if not np.any(mask):
-            return (160, 160, 160)
-
-        # 他の版が薄い箇所を優先して純粋な特色色をサンプリング
-        clean_mask = mask.copy()
-        for other_name, other_path in sep.plate_paths.items():
-            if other_name == plate_name:
-                continue
-            other_cov = _load_coverage(other_path)
-            clean_mask &= other_cov < 0.15
-        use_mask = clean_mask if int(clean_mask.sum()) >= 16 else mask
-
+        plate_covs_u8: dict[str, np.ndarray] = {}
+        for name, path in sep.plate_paths.items():
+            with Image.open(path) as im:
+                plate_covs_u8[name] = 255 - np.asarray(im.convert("L"), dtype=np.uint8)
         with Image.open(sep.composite_path) as comp_im:
             comp_rgb = np.asarray(comp_im.convert("RGB"), dtype=np.uint8)
-        if comp_rgb.shape[:2] == use_mask.shape:
-            pts = comp_rgb[use_mask]
-            med = np.median(pts, axis=0)
-            return (int(med[0]), int(med[1]), int(med[2]))
+        return infer_rgb_from_composite(comp_rgb, plate_covs_u8, plate_name)
     except Exception:  # noqa: BLE001
         pass
     return (160, 160, 160)
+
+
+@lru_cache(maxsize=128)
+def make_plate_lut(display_rgb: tuple[int, int, int], mono: bool = False) -> np.ndarray:
+    """0..255 網% -> RGB (256, 3) uint8 ルックアップテーブルを生成する。"""
+    t = np.arange(256, dtype=np.float32) * (1.0 / 255.0)
+    r, g, b = (20.0, 20.0, 20.0) if mono else (float(display_rgb[0]), float(display_rgb[1]), float(display_rgb[2]))
+    lut = np.empty((256, 3), dtype=np.uint8)
+    lut[:, 0] = np.clip(255.0 - t * (255.0 - r), 0.0, 255.0).astype(np.uint8)
+    lut[:, 1] = np.clip(255.0 - t * (255.0 - g), 0.0, 255.0).astype(np.uint8)
+    lut[:, 2] = np.clip(255.0 - t * (255.0 - b), 0.0, 255.0).astype(np.uint8)
+    lut.setflags(write=False)
+    return lut
+
+
+_MONO_COV_LUT: np.ndarray = np.ascontiguousarray(make_plate_lut((0, 0, 0), mono=True)[:, 0])
+_MONO_COV_LUT.setflags(write=False)
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    payload = chunk_type + data
+    return struct.pack(">I", len(data)) + payload + struct.pack(">I", zlib.crc32(payload) & 0xFFFFFFFF)
+
+
+def encode_fast_png(
+    img: np.ndarray,
+    *,
+    color_type: int,
+    plte_rgb: bytes | None = None,
+    compress_level: int = 1,
+) -> bytes:
+    """PNG フィルタ=0 + zlib(level=1) で高速 PNG エンコードする（OpenCV の 5 フィルタ探索と BGR 変換を完全回避）。
+
+    - color_type=0: 8bit グレースケール (H, W)
+    - color_type=2: 24bit RGB (H, W, 3)（RGB そのまま渡し可）
+    - color_type=3: 8bit インデックスカラー (H, W) + 768byte `plte_rgb`
+    """
+    if color_type in (0, 3):
+        if img.ndim != 2:
+            raise ValueError(f"Expected 2D array for color_type={color_type}, got shape={img.shape}")
+        h, w = img.shape
+        row_bytes = w
+        view_2d = np.ascontiguousarray(img, dtype=np.uint8)
+        if color_type == 3 and (plte_rgb is None or len(plte_rgb) == 0):
+            raise ValueError("plte_rgb is required for color_type=3")
+    elif color_type == 2:
+        if img.ndim != 3 or img.shape[2] != 3:
+            raise ValueError(f"Expected (H, W, 3) RGB array for color_type=2, got shape={img.shape}")
+        h, w, _ = img.shape
+        row_bytes = w * 3
+        view_2d = np.ascontiguousarray(img, dtype=np.uint8).reshape(h, row_bytes)
+    else:
+        raise ValueError(f"Unsupported PNG color_type={color_type}")
+
+    raw = np.empty((h, row_bytes + 1), dtype=np.uint8)
+    raw[:, 0] = 0
+    raw[:, 1:] = view_2d
+    # 1ch 版画像は Z_RLE（高速かつ ~3x 小サイズ）、3ch RGB は Z_FIXED（~22% 高速）
+    strategy = zlib.Z_RLE if color_type in (0, 3) else zlib.Z_FIXED
+    comp = zlib.compressobj(compress_level, zlib.DEFLATED, 15, 9, strategy)
+    idat = comp.compress(memoryview(raw)) + comp.flush()
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, color_type, 0, 0, 0)
+    parts = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr)]
+    if color_type == 3 and plte_rgb is not None:
+        parts.append(_png_chunk(b"PLTE", plte_rgb))
+    parts.append(_png_chunk(b"IDAT", idat))
+    parts.append(_png_chunk(b"IEND", b""))
+    return b"".join(parts)
+
+
+def _grayscale_png_to_indexed_png(gray_png: bytes, palette_rgb_bytes: bytes) -> bytes:
+    """1ch グレースケール PNG (color_type=0, bit_depth=8) を 8bit インデックスカラー PNG (color_type=3 + PLTE) に高速変換する。"""
+    # PNG signature (8) + IHDR length (4) + "IHDR" (4) + IHDR data (13) + CRC (4) = 33 bytes
+    if len(gray_png) < 33 or gray_png[:8] != b"\x89PNG\r\n\x1a\n" or gray_png[12:16] != b"IHDR":
+        raise ValueError("Invalid PNG header")
+    ihdr_data = bytearray(gray_png[16:29])
+    if ihdr_data[8] != 8 or ihdr_data[9] != 0:
+        raise ValueError(f"Expected 8-bit grayscale PNG, got depth={ihdr_data[8]} type={ihdr_data[9]}")
+    ihdr_data[9] = 3  # Indexed color
+    ihdr_payload = b"IHDR" + bytes(ihdr_data)
+    ihdr_crc = struct.pack(">I", zlib.crc32(ihdr_payload) & 0xFFFFFFFF)
+
+    plte_payload = b"PLTE" + palette_rgb_bytes
+    plte_chunk = (
+        struct.pack(">I", len(palette_rgb_bytes))
+        + plte_payload
+        + struct.pack(">I", zlib.crc32(plte_payload) & 0xFFFFFFFF)
+    )
+    return gray_png[:16] + bytes(ihdr_data) + ihdr_crc + plte_chunk + gray_png[33:]
+
+
+@lru_cache(maxsize=128)
+def _make_plate_lut_channels(display_rgb: tuple[int, int, int], mono: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`cv2.LUT` 用の 1ch uint8 (256,) テーブル 3 枚 (R, G, B) をキャッシュ生成する。"""
+    lut = make_plate_lut(display_rgb, mono=mono)
+    r = np.ascontiguousarray(lut[:, 0])
+    g = np.ascontiguousarray(lut[:, 1])
+    b = np.ascontiguousarray(lut[:, 2])
+    r.setflags(write=False)
+    g.setflags(write=False)
+    b.setflags(write=False)
+    return r, g, b
 
 
 def render_single_plate_layer(
@@ -143,22 +282,68 @@ def render_single_plate_layer(
     *,
     mono: bool = False,
 ) -> np.ndarray:
-    """1版分の 0..255 網%配列から、CSS mix-blend-mode: multiply 合成用の RGB 画像を生成する。
+    """1版分の 0..255 網%配列から、CSS mix-blend-mode: multiply 合成用の RGB 画像を SIMD `cv2.LUT` で高速生成する。
 
     - 0% (インキなし) = 白 (255, 255, 255) -> multiply で下層に一切影響しない
-    - 100% (ベタ) = mono なら黒 (20, 22, 28)、color なら display_rgb
+    - 100% (ベタ) = mono なら黒 (20, 20, 20)、color なら display_rgb
     """
-    cov_f = cov_u8.astype(np.float32) * (1.0 / 255.0)
+    rgb_key = (int(display_rgb[0]), int(display_rgb[1]), int(display_rgb[2]))
     if mono:
-        r, g, b = 20.0, 22.0, 28.0
-    else:
-        r, g, b = float(display_rgb[0]), float(display_rgb[1]), float(display_rgb[2])
-    h, w = cov_u8.shape
-    out = np.empty((h, w, 3), dtype=np.uint8)
-    out[:, :, 0] = np.clip(255.0 - cov_f * (255.0 - r), 0.0, 255.0).astype(np.uint8)
-    out[:, :, 1] = np.clip(255.0 - cov_f * (255.0 - g), 0.0, 255.0).astype(np.uint8)
-    out[:, :, 2] = np.clip(255.0 - cov_f * (255.0 - b), 0.0, 255.0).astype(np.uint8)
-    return out
+        g_lut = _MONO_COV_LUT
+        g = cv2.LUT(cov_u8, g_lut)
+        return cv2.merge((g, g, g))
+    lr, lg, lb = _make_plate_lut_channels(rgb_key, mono=False)
+    return cv2.merge((cv2.LUT(cov_u8, lr), cv2.LUT(cov_u8, lg), cv2.LUT(cov_u8, lb)))
+
+
+@lru_cache(maxsize=128)
+def encode_uniform_plate_png(
+    h: int,
+    w: int,
+    cov_val: int,
+    display_rgb: tuple[int, int, int],
+    mono: bool = False,
+) -> bytes:
+    """全面均一濃度の単版 PNG をサイズ・濃度・色別にキャッシュ生成する（縮小・再圧縮完全スキップ）。"""
+    v = max(0, min(255, int(cov_val)))
+    if mono:
+        gray_val = int(_MONO_COV_LUT[v])
+        return encode_fast_png(np.full((h, w), gray_val, dtype=np.uint8), color_type=0)
+    rgb_key = (int(display_rgb[0]), int(display_rgb[1]), int(display_rgb[2]))
+    if v == 0 or rgb_key == (255, 255, 255):
+        return encode_fast_png(np.full((h, w), 255, dtype=np.uint8), color_type=0)
+    lut = make_plate_lut(rgb_key, mono=False)
+    return encode_fast_png(np.full((h, w), v, dtype=np.uint8), color_type=3, plte_rgb=lut.tobytes())
+
+
+def encode_white_plate_png(h: int, w: int) -> bytes:
+    """純白単版 PNG (255=紙白) をサイズ別にキャッシュ生成する（白版カラー表示用 0ms 応答）。"""
+    return encode_uniform_plate_png(h, w, 0, (255, 255, 255), False)
+
+
+def encode_single_plate_png(
+    cov_u8: np.ndarray,
+    display_rgb: tuple[int, int, int],
+    *,
+    mono: bool = False,
+) -> bytes:
+    """1版分の 0..255 網%配列を 3ch RGB 展開・filter 探索なしで高速 PNG エンコードする。
+
+    - mono=True : 1ch グレースケール PNG（255=紙白 〜 20=ベタ黒）
+    - mono=False: 8bit インデックスカラー PNG（IHDR type=3 + 768byte PLTE チャンク）
+                  OpenCV / PIL / 全ブラウザで `render_single_plate_layer` と 0px 誤差で展開される。
+    """
+    if mono:
+        gray_u8 = cv2.LUT(cov_u8, _MONO_COV_LUT)
+        return encode_fast_png(gray_u8, color_type=0)
+
+    rgb_key = (int(display_rgb[0]), int(display_rgb[1]), int(display_rgb[2]))
+    if rgb_key == (255, 255, 255):
+        h, w = cov_u8.shape
+        return encode_white_plate_png(h, w)
+
+    lut = make_plate_lut(rgb_key, mono=False)
+    return encode_fast_png(cov_u8, color_type=3, plte_rgb=lut.tobytes())
 
 
 def _parse_spot_names_from_gs(stderr: str) -> dict[int, str]:

@@ -23,8 +23,10 @@ from .tile_renderer import (
     prepare_viewport_sim,
     prepare_world_tiles,
     render_base_sim_layer,
+    render_base_sim_layer_png,
     render_viewport_sim,
     render_world_tile_layer,
+    render_world_tile_layer_png,
 )
 
 __all__ = [
@@ -42,10 +44,12 @@ __all__ = [
     "prepare_viewport_sim",
     "prepare_world_tiles",
     "render_base_sim_layer",
+    "render_base_sim_layer_png",
     "render_diff_rgb",
     "render_sim_rgb",
     "render_viewport_sim",
     "render_world_tile_layer",
+    "render_world_tile_layer_png",
     "simulate_mask",
     "simulate_plate_coverage",
 ]

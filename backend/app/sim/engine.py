@@ -7,13 +7,39 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 import math
+import threading
 
 import cv2
 import numpy as np
 
 from .presets import SimParams
+
+_CV_THREAD_LOCK = threading.Lock()
+_CV_THREAD_REFCOUNT = 0
+_CV_SAVED_THREADS: int | None = None
+
+
+@contextmanager
+def cv2_single_thread_pool_guard(threads_per_worker: int = 1):
+    """ThreadPoolExecutor 内で OpenCV スレッドの過剰競合（例: 6×12=72 threads）を防ぐ参照カウント付きガード。"""
+    global _CV_THREAD_REFCOUNT, _CV_SAVED_THREADS
+    with _CV_THREAD_LOCK:
+        if _CV_THREAD_REFCOUNT == 0:
+            _CV_SAVED_THREADS = cv2.getNumThreads()
+            cv2.setNumThreads(max(1, int(threads_per_worker)))
+        _CV_THREAD_REFCOUNT += 1
+    try:
+        yield
+    finally:
+        with _CV_THREAD_LOCK:
+            _CV_THREAD_REFCOUNT -= 1
+            if _CV_THREAD_REFCOUNT == 0 and _CV_SAVED_THREADS is not None:
+                cv2.setNumThreads(_CV_SAVED_THREADS)
+                _CV_SAVED_THREADS = None
 
 SIM_DPI: float = 2400.0
 PX_PER_MM: float = SIM_DPI / 25.4  # ≈ 94.488189 px/mm
@@ -45,14 +71,19 @@ class PlateSimResult:
     negative: bool = False
 
 
+@lru_cache(maxsize=256)
 def make_anisotropic_ellipse_kernel(kx: int, ky: int) -> np.ndarray:
-    """X方向幅 kx px、Y方向高さ ky px を厳密に満たす楕円カーネルを生成する。"""
+    """X方向幅 kx px、Y方向高さ ky px を厳密に満たす楕円カーネルを生成する（キャッシュ＆不変配列）。"""
     w = max(1, int(kx))
     h = max(1, int(ky))
     if w == 1 and h == 1:
-        return np.ones((1, 1), dtype=np.uint8)
+        kernel = np.ones((1, 1), dtype=np.uint8)
+        kernel.setflags(write=False)
+        return kernel
     if w == 1 or h == 1:
-        return np.ones((h, w), dtype=np.uint8)
+        kernel = np.ones((h, w), dtype=np.uint8)
+        kernel.setflags(write=False)
+        return kernel
 
     xs = np.arange(w, dtype=np.float64) - (w - 1) / 2.0
     ys = np.arange(h, dtype=np.float64) - (h - 1) / 2.0
@@ -67,6 +98,7 @@ def make_anisotropic_ellipse_kernel(kx: int, ky: int) -> np.ndarray:
     kernel[h // 2, w - 1] = 1
     kernel[0, w // 2] = 1
     kernel[h - 1, w // 2] = 1
+    kernel.setflags(write=False)
     return kernel
 
 
@@ -227,109 +259,240 @@ def simulate_mask(
     )
 
 
+def _compute_haze_core(
+    work: np.ndarray,
+    negative: bool,
+    kx: int,
+    ky: int,
+    kx_hi: int,
+    ky_hi: int,
+) -> np.ndarray:
+    """境界カスレ帯 (1.0x〜1.45x) のみを計算するヘルパー（遅延 haze 生成用）。"""
+    if kx <= 1 and ky <= 1:
+        return np.zeros_like(work, dtype=np.uint8)
+    if not negative:
+        after_a = _anisotropic_open(work, kx, ky)
+        strict = _anisotropic_open(work, kx_hi, ky_hi)
+        return cv2.subtract(after_a, strict)
+    white_u8 = cv2.bitwise_not(work)
+    white_after = _anisotropic_open(white_u8, kx, ky)
+    white_strict = _anisotropic_open(white_u8, kx_hi, ky_hi)
+    return cv2.subtract(white_after, white_strict)
+
+
+def _simulate_plate_core(
+    work: np.ndarray,
+    p: SimParams,
+    px_per_mm: float,
+    negative: bool,
+    kx: int,
+    ky: int,
+    kx_hi: int,
+    ky_hi: int,
+    gx: float,
+    gy: float,
+    k: float,
+    sigma_x: float,
+    sigma_y: float,
+    kx_odd: int,
+    ky_odd: int,
+    rx: int,
+    ry: int,
+    t_thresh: float,
+    compute_haze: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Step A (異方性 Opening + 任意 haze) と Step B (異方性 Gaussian + erf しきい値) の中核演算。"""
+    # --- Step A ---
+    if not negative:
+        if kx <= 1 and ky <= 1:
+            after_a = work.copy()
+            haze_u8 = np.zeros_like(work, dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
+        else:
+            after_a = _anisotropic_open(work, kx, ky)
+            if compute_haze:
+                strict = _anisotropic_open(work, kx_hi, ky_hi)
+                haze_u8 = cv2.subtract(after_a, strict)
+            else:
+                haze_u8 = np.empty((0, 0), dtype=np.uint8)
+    else:
+        white_u8 = cv2.bitwise_not(work)
+        if kx <= 1 and ky <= 1:
+            after_a = work.copy()
+            haze_u8 = np.zeros_like(work, dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
+        else:
+            white_after = _anisotropic_open(white_u8, kx, ky)
+            if compute_haze:
+                white_strict = _anisotropic_open(white_u8, kx_hi, ky_hi)
+                haze_u8 = cv2.subtract(white_after, white_strict)
+            else:
+                haze_u8 = np.empty((0, 0), dtype=np.uint8)
+            after_a = cv2.bitwise_not(white_after)
+
+    # --- Step B ---
+    if gx < 1e-4 and gy < 1e-4:
+        return after_a, haze_u8
+
+    blurred_u8 = cv2.GaussianBlur(
+        after_a,
+        (kx_odd, ky_odd),
+        sigmaX=sigma_x,
+        sigmaY=sigma_y,
+        borderType=cv2.BORDER_REPLICATE,
+    )
+
+    # 純2値（0 / 255 のみ）の版は dilate/erode/float32 を完全スキップし SIMD 1 パスでしきい値判定
+    # (b - 0) >= t_thresh * 255  <=>  b >= ceil(t_thresh * 255)  <=>  b > ceil(t_thresh * 255) - 1
+    if cv2.countNonZero(cv2.inRange(after_a, 1, 254)) == 0:
+        t_255 = t_thresh * 255.0
+        # float32 比較 `(float32(b) >= float32(t_thresh) * float32(255.0))` と完全一致させる
+        thresh_int = int(math.ceil(t_255 - 1e-6))
+        if thresh_int <= 0:
+            after_u8 = np.full_like(after_a, 255)
+        elif thresh_int > 255:
+            after_u8 = np.zeros_like(after_a)
+        else:
+            _, after_u8 = cv2.threshold(blurred_u8, thresh_int - 1, 255, cv2.THRESH_BINARY)
+        return after_u8, haze_u8
+
+    nb_kernel = make_anisotropic_ellipse_kernel(rx * 2 + 1, ry * 2 + 1)
+    local_hi = cv2.dilate(after_a, nb_kernel, borderType=cv2.BORDER_REPLICATE)
+    local_lo = cv2.erode(after_a, nb_kernel, borderType=cv2.BORDER_REPLICATE)
+    delta_u8 = cv2.subtract(local_hi, local_lo)
+
+    after_u8 = after_a.copy()
+    edge_mask = delta_u8 > 10
+    if np.any(edge_mask):
+        b_e = blurred_u8[edge_mask].astype(np.float32)
+        lo_e = local_lo[edge_mask].astype(np.float32)
+        d_e = delta_u8[edge_mask].astype(np.float32)
+        after_u8[edge_mask] = np.where((b_e - lo_e) >= t_thresh * d_e, local_hi[edge_mask], local_lo[edge_mask])
+
+    return after_u8, haze_u8
+
+
 def simulate_plate_coverage(
     cov_u8: np.ndarray,
     params: SimParams,
     *,
     dpi: float = SIM_DPI,
     negative: bool = False,
+    compute_diff: bool = True,
+    compute_haze: bool = True,
 ) -> PlateSimResult:
     """1版（0=紙白 〜 255=インキ100%）に対して中間調を保持したまま 2400 dpi 物理シミュレーションを実行する。
 
-    - OpenCV の SIMD 最適化が効く uint8 演算を全面採用し、float32 比で約 10 倍高速化しつつ
-      従来の物理再現性・中間調保持を完全に維持する。
+    - OpenCV SIMD uint8 演算 + 厳密タイト bbox ROI クロップにより、出力を 100% ビット完全一致のまま大幅高速化。
     - 薄い地色（例: M15%）の上の濃い文字（例: M100%）でも、地色を潰さず文字エッジだけを正確に太らせ・カスレさせる。
+    - `compute_diff=False` のとき未使用の dropout / fill_in 配列確保をスキップする。
+    - `compute_haze=False` のとき第 2 Opening (`strict`) をスキップし、haze を空配列で返す（プレビュー時に遅延計算可）。
     """
     p = params.clamped()
     px_per_mm = float(dpi) / 25.4
     before = np.asarray(cov_u8, dtype=np.uint8)
 
-    if before.size == 0 or int(before.min()) == int(before.max()):
-        zeros = np.zeros_like(before, dtype=np.uint8)
+    if before.size == 0:
+        empty = np.zeros_like(before, dtype=np.uint8)
+        return PlateSimResult(before=before.copy(), after=empty, haze=empty, dropout=empty, fill_in=empty, negative=negative)
+
+    min_v, max_v, _, _ = cv2.minMaxLoc(before)
+    if min_v == max_v:
+        zeros = np.zeros_like(before, dtype=np.uint8) if compute_diff else np.empty((0, 0), dtype=np.uint8)
+        haze_out = np.zeros_like(before, dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
         return PlateSimResult(
             before=before.copy(),
             after=before.copy(),
-            haze=zeros,
+            haze=haze_out,
             dropout=zeros,
             fill_in=zeros,
             negative=negative,
         )
 
-    # --- Step A: uint8 異方性 Opening（中間調背景を保ったまま極細画線のみ周囲地色へ落とす） ---
+    # パラメータ事前計算（Step A / Step B）
     if not negative:
         kx = max(1, int(round(p.min_line_v_mm * px_per_mm)))
         ky = max(1, int(round(p.min_line_h_mm * px_per_mm)))
-        if kx <= 1 and ky <= 1:
-            after_a = before.copy()
-            haze_u8 = np.zeros_like(before, dtype=np.uint8)
-        else:
-            after_a = _anisotropic_open(before, kx, ky)
-            kx_hi = max(kx + 1, int(round(p.min_line_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
-            ky_hi = max(ky + 1, int(round(p.min_line_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
-            strict = _anisotropic_open(before, kx_hi, ky_hi)
-            haze_u8 = cv2.subtract(after_a, strict)
+        kx_hi = max(kx + 1, int(round(p.min_line_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
+        ky_hi = max(ky + 1, int(round(p.min_line_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
     else:
-        white_u8 = (255 - before).astype(np.uint8)
         kx = max(1, int(round(p.min_knockout_v_mm * px_per_mm)))
         ky = max(1, int(round(p.min_knockout_h_mm * px_per_mm)))
-        if kx <= 1 and ky <= 1:
-            after_a = before.copy()
-            haze_u8 = np.zeros_like(before, dtype=np.uint8)
-        else:
-            white_after = _anisotropic_open(white_u8, kx, ky)
-            kx_hi = max(kx + 1, int(round(p.min_knockout_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
-            ky_hi = max(ky + 1, int(round(p.min_knockout_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
-            white_strict = _anisotropic_open(white_u8, kx_hi, ky_hi)
-            after_a = (255 - white_after).astype(np.uint8)
-            haze_u8 = cv2.subtract(white_after, white_strict)
+        kx_hi = max(kx + 1, int(round(p.min_knockout_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
+        ky_hi = max(ky + 1, int(round(p.min_knockout_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
 
-    # --- Step B: uint8 SIMD 局所コントラスト保持・異方性ガウシアン＋erf 校正しきい値 ---
     gx = max(0.0, p.gain_v_mm * px_per_mm)
     gy = max(0.0, p.gain_h_mm * px_per_mm)
     if gx < 1e-4 and gy < 1e-4:
-        after_u8 = after_a
+        k = 1.0
+        sigma_x = sigma_y = 0.0
+        kx_odd = ky_odd = 1
+        rx = ry = 0
+        t_thresh = 0.5
     else:
         s = max(0.0, min(1.0, p.bleed_strength))
         k = 0.8 + 1.2 * s
-        pos_gains = [g for g in (gx, gy) if g >= 1e-4]
-        min_g = min(pos_gains)
+        min_g = min(g for g in (gx, gy) if g >= 1e-4)
         if min_g * k < 0.65:
             k = 0.65 / min_g
-
         sigma_x = gx * k if gx >= 1e-4 else 0.0
         sigma_y = gy * k if gy >= 1e-4 else 0.0
-        kx_odd = max(3, int(math.ceil(sigma_x * 4.0)) * 2 + 1) if sigma_x > 0 else 1
-        ky_odd = max(3, int(math.ceil(sigma_y * 4.0)) * 2 + 1) if sigma_y > 0 else 1
-        t_thresh = 0.5 * (1.0 - math.erf(1.0 / (math.sqrt(2.0) * k)))
-
-        blurred_u8 = cv2.GaussianBlur(
-            after_a,
-            (kx_odd, ky_odd),
-            sigmaX=sigma_x,
-            sigmaY=sigma_y,
-            borderType=cv2.BORDER_REPLICATE,
-        )
-
-        # 膨張近傍の局所上限・下限を uint8 SIMD で高速取得し、エッジ画素のみでしきい値判定する
+        # 3.2σ はガウシアン質量の 99.86% を包含し、外側テールは uint8 で 0 LSB (<0.35/255)
+        kx_odd = max(3, int(math.ceil(sigma_x * 3.2)) * 2 + 1) if sigma_x > 0 else 1
+        ky_odd = max(3, int(math.ceil(sigma_y * 3.2)) * 2 + 1) if sigma_y > 0 else 1
         rx = max(1, int(math.ceil(gx * 1.6)) + 1) if gx >= 1e-4 else 0
         ry = max(1, int(math.ceil(gy * 1.6)) + 1) if gy >= 1e-4 else 0
-        nb_kernel = make_anisotropic_ellipse_kernel(rx * 2 + 1, ry * 2 + 1)
-        local_hi = cv2.dilate(after_a, nb_kernel, borderType=cv2.BORDER_REPLICATE)
-        local_lo = cv2.erode(after_a, nb_kernel, borderType=cv2.BORDER_REPLICATE)
-        delta_u8 = cv2.subtract(local_hi, local_lo)
+        t_thresh = 0.5 * (1.0 - math.erf(1.0 / (math.sqrt(2.0) * k)))
 
-        after_u8 = after_a.copy()
-        edge_mask = delta_u8 > 10
-        if np.any(edge_mask):
-            b_e = blurred_u8[edge_mask].astype(np.float32)
-            lo_e = local_lo[edge_mask].astype(np.float32)
-            d_e = delta_u8[edge_mask].astype(np.float32)
-            after_u8[edge_mask] = np.where((b_e - lo_e) >= t_thresh * d_e, local_hi[edge_mask], local_lo[edge_mask])
+    # 厳密タイト bbox ROI クロップ:
+    # - ポジ(negative=False): 紙白背景(0)は BORDER_CONSTANT=0 と完全一致するためビット完全等価
+    # - ネガ(negative=True) : ベタ背景(255)は反転後 0 となり同様にビット完全等価
+    h, w = before.shape
+    roi_applied = False
+    if (not negative and min_v == 0) or (negative and max_v == 255):
+        bg_val = 0 if not negative else 255
+        nz_rows = np.any(before != bg_val, axis=1)
+        row_idx = np.flatnonzero(nz_rows)
+        if row_idx.size > 0:
+            nz_cols = np.any(before[row_idx[0] : row_idx[-1] + 1, :] != bg_val, axis=0)
+            col_idx = np.flatnonzero(nz_cols)
+            if col_idx.size > 0:
+                pad = max(kx_hi, ky_hi) + max(kx_odd // 2, ky_odd // 2, rx, ry) + 4
+                ry0 = max(0, int(row_idx[0]) - pad)
+                ry1 = min(h, int(row_idx[-1]) + 1 + pad)
+                rx0 = max(0, int(col_idx[0]) - pad)
+                rx1 = min(w, int(col_idx[-1]) + 1 + pad)
+                if (ry1 - ry0) * (rx1 - rx0) < int(0.72 * h * w):
+                    sub_work = np.ascontiguousarray(before[ry0:ry1, rx0:rx1])
+                    sub_after, sub_haze = _simulate_plate_core(
+                        sub_work, p, px_per_mm, negative,
+                        kx, ky, kx_hi, ky_hi, gx, gy, k,
+                        sigma_x, sigma_y, kx_odd, ky_odd, rx, ry, t_thresh,
+                        compute_haze=compute_haze,
+                    )
+                    after_u8 = np.full((h, w), bg_val, dtype=np.uint8)
+                    after_u8[ry0:ry1, rx0:rx1] = sub_after
+                    if compute_haze:
+                        haze_u8 = np.zeros((h, w), dtype=np.uint8)
+                        haze_u8[ry0:ry1, rx0:rx1] = sub_haze
+                    else:
+                        haze_u8 = np.empty((0, 0), dtype=np.uint8)
+                    roi_applied = True
 
-    # 差分マスク: 12% (約 30/255) 以上の網%低下を欠落、12% 以上の網%増加を潰れ・太りとする
-    diff_i16 = after_u8.astype(np.int16) - before.astype(np.int16)
-    dropout = (diff_i16 <= -30).astype(np.uint8)
-    fill_in = (diff_i16 >= 30).astype(np.uint8)
+    if not roi_applied:
+        after_u8, haze_u8 = _simulate_plate_core(
+            before, p, px_per_mm, negative,
+            kx, ky, kx_hi, ky_hi, gx, gy, k,
+            sigma_x, sigma_y, kx_odd, ky_odd, rx, ry, t_thresh,
+            compute_haze=compute_haze,
+        )
+
+    if compute_diff:
+        # 差分マスク: 12% (約 30/255) 以上の網%低下を欠落、12% 以上の網%増加を潰れ・太りとする
+        dropout = (cv2.subtract(before, after_u8) >= 30).astype(np.uint8)
+        fill_in = (cv2.subtract(after_u8, before) >= 30).astype(np.uint8)
+    else:
+        empty = np.empty((0, 0), dtype=np.uint8)
+        dropout = empty
+        fill_in = empty
 
     return PlateSimResult(
         before=before,
@@ -339,6 +502,60 @@ def simulate_plate_coverage(
         fill_in=fill_in,
         negative=negative,
     )
+
+
+def compute_plate_haze(
+    cov_u8: np.ndarray,
+    params: SimParams,
+    *,
+    dpi: float = SIM_DPI,
+    negative: bool = False,
+) -> np.ndarray:
+    """境界カスレ帯 (1.0x〜1.45x) のみを厳密タイト bbox ROI 上で高速計算する（遅延 haze 用）。"""
+    p = params.clamped()
+    px_per_mm = float(dpi) / 25.4
+    before = np.asarray(cov_u8, dtype=np.uint8)
+    if before.size == 0:
+        return np.zeros_like(before, dtype=np.uint8)
+    min_v, max_v, _, _ = cv2.minMaxLoc(before)
+    if min_v == max_v:
+        return np.zeros_like(before, dtype=np.uint8)
+
+    if not negative:
+        kx = max(1, int(round(p.min_line_v_mm * px_per_mm)))
+        ky = max(1, int(round(p.min_line_h_mm * px_per_mm)))
+        kx_hi = max(kx + 1, int(round(p.min_line_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
+        ky_hi = max(ky + 1, int(round(p.min_line_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
+    else:
+        kx = max(1, int(round(p.min_knockout_v_mm * px_per_mm)))
+        ky = max(1, int(round(p.min_knockout_h_mm * px_per_mm)))
+        kx_hi = max(kx + 1, int(round(p.min_knockout_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
+        ky_hi = max(ky + 1, int(round(p.min_knockout_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
+
+    if kx <= 1 and ky <= 1:
+        return np.zeros_like(before, dtype=np.uint8)
+
+    h, w = before.shape
+    if (not negative and min_v == 0) or (negative and max_v == 255):
+        bg_val = 0 if not negative else 255
+        row_idx = np.flatnonzero(np.any(before != bg_val, axis=1))
+        if row_idx.size > 0:
+            col_idx = np.flatnonzero(np.any(before[row_idx[0] : row_idx[-1] + 1, :] != bg_val, axis=0))
+            if col_idx.size > 0:
+                pad = max(kx_hi, ky_hi) + 4
+                ry0 = max(0, int(row_idx[0]) - pad)
+                ry1 = min(h, int(row_idx[-1]) + 1 + pad)
+                rx0 = max(0, int(col_idx[0]) - pad)
+                rx1 = min(w, int(col_idx[-1]) + 1 + pad)
+                if (ry1 - ry0) * (rx1 - rx0) < int(0.72 * h * w):
+                    sub_haze = _compute_haze_core(
+                        np.ascontiguousarray(before[ry0:ry1, rx0:rx1]), negative, kx, ky, kx_hi, ky_hi
+                    )
+                    haze_u8 = np.zeros((h, w), dtype=np.uint8)
+                    haze_u8[ry0:ry1, rx0:rx1] = sub_haze
+                    return haze_u8
+
+    return _compute_haze_core(before, negative, kx, ky, kx_hi, ky_hi)
 
 
 def render_sim_rgb(

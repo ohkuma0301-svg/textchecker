@@ -12,8 +12,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import math
+import os
 from pathlib import Path
 import re
 import unicodedata
@@ -24,8 +26,10 @@ import numpy as np
 
 from ..model import PROCESS_INKS, BBox, DocumentModel, Finding, PathObj
 from ..ocr import OcrAdapter, get_default_ocr
+from ..render import is_mupdf_spot_available
 from ..render.separations import find_ghostscript, is_white_ink_name
 from ..sim import SIM_DPI, SimParams, SimResult, simulate_mask
+from ..sim.engine import cv2_single_thread_pool_guard
 from ..sim.tile_renderer import (
     WORLD_TILE_MM,
     PlateTileSlice,
@@ -192,22 +196,44 @@ def _check_breakup_or_disappearance(
         )
         return reasons, lost_pct, focus
 
-    # 2) 各連結成分ごとの「分断」または「パーツ消滅（濁点・画線欠落）」
+    # 2) 各連結成分ごとの「分断」または「パーツ消滅（濁点・画線欠落）」をベクトル化 bincount で一括判定
+    #    （lbl_b == bi の全画面スキャンと np.unique を完全排除し 100% ビット完全一致）
     split_count = 0
     vanished_parts = 0
+    fg_idx = before_fg > 0
+    lb_fg = lbl_b[fg_idx]
+    la_fg = lbl_a[fg_idx]
+    nz = la_fg > 0
+    lb_nz = lb_fg[nz]
+    la_nz = la_fg[nz]
+
+    surviving_by_b = np.bincount(lb_nz, minlength=n_b) if lb_nz.size > 0 else np.zeros(n_b, dtype=np.int64)
+
+    # (bi, albl) の重複カウントを高速集計
+    pair_counts: dict[int, list[tuple[int, int]]] = {}
+    if lb_nz.size > 0:
+        if n_b * n_a <= 65536:
+            mat = np.bincount(lb_nz * n_a + la_nz, minlength=n_b * n_a).reshape(n_b, n_a)
+            for bi in valid_b:
+                row = mat[bi]
+                albls = np.flatnonzero(row)
+                if albls.size > 0:
+                    pair_counts[bi] = [(int(al), int(row[al])) for al in albls]
+        else:
+            keys = lb_nz.astype(np.int64) * n_a + la_nz.astype(np.int64)
+            ukeys, ucnts = np.unique(keys, return_counts=True)
+            for uk, uc in zip(ukeys.tolist(), ucnts.tolist()):
+                bi_k = uk // n_a
+                al_k = uk % n_a
+                pair_counts.setdefault(bi_k, []).append((al_k, uc))
+
     for bi in valid_b:
         b_area = int(stats_b[bi, cv2.CC_STAT_AREA])
-        b_mask = lbl_b == bi
-        overlap_labels, overlap_counts = np.unique(lbl_a[b_mask], return_counts=True)
-
-        surviving_px = 0
+        surviving_px = int(surviving_by_b[bi])
         matched_a_parts = 0
-        for albl, cnt in zip(overlap_labels, overlap_counts):
-            if albl == 0:
-                continue
-            surviving_px += int(cnt)
-            a_area = int(stats_a[albl, cv2.CC_STAT_AREA])
-            if a_area >= min_comp_px and cnt >= max(min_comp_px, int(b_area * 0.05)):
+        min_ov = max(min_comp_px, int(b_area * 0.05))
+        for albl, cnt in pair_counts.get(bi, ()):
+            if int(stats_a[albl, cv2.CC_STAT_AREA]) >= min_comp_px and cnt >= min_ov:
                 matched_a_parts += 1
 
         if b_area >= sig_comp_px and (surviving_px / b_area) < 0.12:
@@ -220,11 +246,17 @@ def _check_breakup_or_disappearance(
         elif matched_a_parts >= 2:
             split_count += 1
             if focus is None:
-                gap_ys, gap_xs = np.nonzero(b_mask & (after_fg == 0))
+                # フォーカス座標は異常発生時の 1 回だけ厳密計算
+                bx = int(stats_b[bi, cv2.CC_STAT_LEFT])
+                by = int(stats_b[bi, cv2.CC_STAT_TOP])
+                bw = int(stats_b[bi, cv2.CC_STAT_WIDTH])
+                bh = int(stats_b[bi, cv2.CC_STAT_HEIGHT])
+                sub_gap = (lbl_b[by : by + bh, bx : bx + bw] == bi) & (after_fg[by : by + bh, bx : bx + bw] == 0)
+                gap_ys, gap_xs = np.nonzero(sub_gap)
                 if len(gap_xs) > 0:
                     focus = (
-                        origin_mm[0] + float(gap_xs.mean()) / px_per_mm,
-                        origin_mm[1] + float(gap_ys.mean()) / px_per_mm,
+                        origin_mm[0] + float(bx + gap_xs.mean()) / px_per_mm,
+                        origin_mm[1] + float(by + gap_ys.mean()) / px_per_mm,
                     )
 
     if split_count > 0:
@@ -251,9 +283,21 @@ def _check_hole_collapse(
     reasons: list[str] = []
     focus: tuple[float, float] | None = None
 
-    pad = 2
-    b_pad = np.pad(before_fg, pad, mode="constant", constant_values=0)
-    a_pad = np.pad(after_fg, pad, mode="constant", constant_values=0)
+    pad = 1
+    # before_fg のタイト bbox のみに限定して連結成分＋bincount を実行（余白ゼロで ~5x 高速）
+    row_nz = np.flatnonzero(np.any(before_fg, axis=1))
+    if row_nz.size == 0:
+        return [], 0, 0.0, 0.0, None
+    y0_t, y1_t = int(row_nz[0]), int(row_nz[-1]) + 1
+    col_nz = np.flatnonzero(np.any(before_fg[y0_t:y1_t, :], axis=0))
+    if col_nz.size == 0:
+        return [], 0, 0.0, 0.0, None
+    x0_t, x1_t = int(col_nz[0]), int(col_nz[-1]) + 1
+    b_crop = before_fg[y0_t:y1_t, x0_t:x1_t]
+    a_crop = after_fg[y0_t:y1_t, x0_t:x1_t]
+
+    b_pad = np.pad(b_crop, pad, mode="constant", constant_values=0)
+    a_pad = np.pad(a_crop, pad, mode="constant", constant_values=0)
 
     n_holes, hole_lbl, hole_stats, hole_cent = cv2.connectedComponentsWithStats(
         (1 - b_pad).astype(np.uint8), connectivity=4
@@ -263,6 +307,9 @@ def _check_hole_collapse(
     # 最小等価直径 0.045mm 以上（極小漢字の閉じた穴まで捕捉）〜最大 25mm² 以下（表枠セルを除外）
     min_hole_area = max(9, int(round(math.pi * ((0.0225 * px_per_mm) ** 2))))
     max_hole_area = int(round(25.0 * (px_per_mm ** 2)))
+
+    # 全穴の残存白ピクセル数を単一 C ベクトル演算 np.bincount で一括取得
+    surviving_arr = np.bincount(hole_lbl[a_pad == 0], minlength=n_holes)
 
     collapsed = 0
     shrunk = 0
@@ -276,8 +323,7 @@ def _check_hole_collapse(
         h_area = int(hole_stats[hi, cv2.CC_STAT_AREA])
         if h_area < min_hole_area or h_area > max_hole_area:
             continue
-        h_mask = hole_lbl == hi
-        surviving = int(np.count_nonzero(h_mask & (a_pad == 0)))
+        surviving = int(surviving_arr[hi])
         sum_before_hole += h_area
         sum_after_hole += surviving
 
@@ -290,15 +336,15 @@ def _check_hole_collapse(
             collapsed += 1
             if focus is None:
                 focus = (
-                    origin_mm[0] + float(hole_cent[hi][0] - pad) / px_per_mm,
-                    origin_mm[1] + float(hole_cent[hi][1] - pad) / px_per_mm,
+                    origin_mm[0] + float(hole_cent[hi][0] - pad + x0_t) / px_per_mm,
+                    origin_mm[1] + float(hole_cent[hi][1] - pad + y0_t) / px_per_mm,
                 )
         elif shrink_ratio >= 0.60:
             shrunk += 1
             if focus is None:
                 focus = (
-                    origin_mm[0] + float(hole_cent[hi][0] - pad) / px_per_mm,
-                    origin_mm[1] + float(hole_cent[hi][1] - pad) / px_per_mm,
+                    origin_mm[0] + float(hole_cent[hi][0] - pad + x0_t) / px_per_mm,
+                    origin_mm[1] + float(hole_cent[hi][1] - pad + y0_t) / px_per_mm,
                 )
 
     total_hole_shrink_pct = (
@@ -397,77 +443,6 @@ def _should_accept_ocr_ng(
         return True, f"印刷後に判読性が急落（「{norm_before}」信頼度 {conf_before:.0%} → {conf_after:.0%}）"
 
     return False, None
-
-
-def _prep_ocr_strip(mask_01: np.ndarray) -> np.ndarray | None:
-    """0/1 マスクのインク外接をタイトにトリミングし、RapidOCR 最適な高さ 56px 白地黒文字 BGR へ変換する。"""
-    ys, xs = np.nonzero(mask_01)
-    if len(xs) == 0:
-        return None
-    y0, y1 = int(ys.min()), int(ys.max()) + 1
-    x0, x1 = int(xs.min()), int(xs.max()) + 1
-    crop = mask_01[y0:y1, x0:x1]
-    ch, cw = crop.shape
-    if ch < 2 or cw < 2:
-        return None
-    scale = _OCR_TARGET_HEIGHT_PX / float(ch)
-    dst_w = max(8, min(1600, int(round(cw * scale))))
-    dst_h = _OCR_TARGET_HEIGHT_PX
-    gray = ((1 - crop) * 255).astype(np.uint8)
-    interp = cv2.INTER_AREA if dst_w < cw else cv2.INTER_LINEAR
-    resized = cv2.resize(gray, (dst_w, dst_h), interpolation=interp)
-    padded = cv2.copyMakeBorder(
-        resized, _OCR_PAD_PX, _OCR_PAD_PX, _OCR_PAD_PX, _OCR_PAD_PX, cv2.BORDER_CONSTANT, value=255
-    )
-    return cv2.cvtColor(padded, cv2.COLOR_GRAY2BGR)
-
-
-def _rotate_mask(mask: np.ndarray, angle_cw: int) -> np.ndarray:
-    if angle_cw == 90:
-        return cv2.rotate(mask, cv2.ROTATE_90_CLOCKWISE)
-    if angle_cw == 180:
-        return cv2.rotate(mask, cv2.ROTATE_180)
-    if angle_cw == 270:
-        return cv2.rotate(mask, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    return mask
-
-
-def _ocr_line_auto_upright(
-    ocr: OcrAdapter,
-    before_01: np.ndarray,
-    after_01: np.ndarray,
-) -> tuple[str, float, str, float]:
-    """0°/90°/180°/270° 回転文字を自動で正立向きに揃えて Before/After の OCR 結果を返す。"""
-    h, w = before_01.shape
-    if h < 4 or w < 4:
-        return "", 0.0, "", 0.0
-
-    # 縦長ストリップ（90°横倒し文字列）は 90°CW / 90°CCW を最優先で試行、横長は 0° / 180° を優先
-    candidates = [90, 270, 0] if h > w * 1.35 else [0, 180]
-
-    best_angle = candidates[0]
-    best_tb = ""
-    best_cb = 0.0
-    for ang in candidates:
-        b_rot = _rotate_mask(before_01, ang)
-        b_img = _prep_ocr_strip(b_rot)
-        if b_img is None:
-            continue
-        tb, cb = ocr.recognize_line(b_img)
-        if _norm_ocr_text(tb) and cb > best_cb:
-            best_tb, best_cb, best_angle = tb, cb, ang
-        if best_cb >= 0.72:
-            break
-
-    if not _norm_ocr_text(best_tb) or best_cb < 0.60:
-        return best_tb, best_cb, "", 0.0
-
-    a_rot = _rotate_mask(after_01, best_angle)
-    a_img = _prep_ocr_strip(a_rot)
-    if a_img is None:
-        return best_tb, best_cb, "", 0.0
-    ta, ca = ocr.recognize_line(a_img)
-    return best_tb, best_cb, ta, ca
 
 
 def _assemble_line_ocr_images(
@@ -591,7 +566,7 @@ def _find_active_world_tiles(
     reg_mask: np.ndarray | None,
     extra_boxes: list[tuple[float, float, float, float]],
 ) -> list[tuple[int, int]]:
-    """事前分版済みのページ画像から、インキが存在する文字候補の 24mm ワールドタイル座標 (tx, ty) を返す。"""
+    """事前分版済みのページ画像から、インキが存在する文字候補の 24mm ワールドタイル座標 (tx, ty) を O(N_comp) で返す。"""
     h, w = cov_u8.shape
     if h == 0 or w == 0:
         return []
@@ -599,15 +574,21 @@ def _find_active_world_tiles(
     px_per_mm_x = w / max(page_w_mm, 1e-6)
     px_per_mm_y = h / max(page_h_mm, 1e-6)
 
-    binary = (cov_u8 >= 25).astype(np.uint8)
+    _, binary = cv2.threshold(cov_u8, 24, 1, cv2.THRESH_BINARY)
     if reg_mask is not None and reg_mask.shape == binary.shape:
         binary[reg_mask] = 0
 
-    # ページ全体を覆う巨大ベタ背景は除外し、文字・シンボル等の小〜中成分だけ残す
-    n, lbl, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    keep = np.zeros_like(binary)
+    nx = max(1, int(math.ceil(page_w_mm / WORLD_TILE_MM)))
+    ny = max(1, int(math.ceil(page_h_mm / WORLD_TILE_MM)))
+    active_cells: set[tuple[int, int]] = set()
+
+    # ページ全体を覆う巨大ベタ背景は除外し、文字・シンボル等の小〜中成分だけ stats bbox から直接セル化
+    n, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
     max_bg_w = int(w * 0.45)
     max_bg_h = int(h * 0.45)
+    tile_w_px = WORLD_TILE_MM * px_per_mm_x
+    tile_h_px = WORLD_TILE_MM * px_per_mm_y
+
     for i in range(1, n):
         cw = int(stats[i, cv2.CC_STAT_WIDTH])
         ch = int(stats[i, cv2.CC_STAT_HEIGHT])
@@ -622,19 +603,15 @@ def _find_active_world_tiles(
         # ヘアライン十字トンボ（> 4mm で充填率 < 5%）も除外
         if max(w_mm, h_mm) >= 4.0 and area / max(1, cw * ch) < 0.05:
             continue
-        keep[lbl == i] = 1
-
-    # 24mm ワールドグリッド上で活性タイル座標 (tx, ty) を特定
-    nx = max(1, int(math.ceil(page_w_mm / WORLD_TILE_MM)))
-    ny = max(1, int(math.ceil(page_h_mm / WORLD_TILE_MM)))
-
-    active_cells: set[tuple[int, int]] = set()
-    ys, xs = np.nonzero(keep)
-    if len(xs) > 0:
-        cxs = np.clip((xs / px_per_mm_x / WORLD_TILE_MM).astype(np.int32), 0, nx - 1)
-        cys = np.clip((ys / px_per_mm_y / WORLD_TILE_MM).astype(np.int32), 0, ny - 1)
-        for cy_i, cx_i in set(zip(cys.tolist(), cxs.tolist())):
-            active_cells.add((cx_i, cy_i))
+        left = int(stats[i, cv2.CC_STAT_LEFT])
+        top = int(stats[i, cv2.CC_STAT_TOP])
+        tx0 = max(0, min(nx - 1, int(left / tile_w_px)))
+        ty0 = max(0, min(ny - 1, int(top / tile_h_px)))
+        tx1 = max(tx0, min(nx - 1, int((left + cw - 1) / tile_w_px)))
+        ty1 = max(ty0, min(ny - 1, int((top + ch - 1) / tile_h_px)))
+        for ty in range(ty0, ty1 + 1):
+            for tx in range(tx0, tx1 + 1):
+                active_cells.add((tx, ty))
 
     # 白抜き指定領域が重なるタイルも必ず含める
     for bx0, by0, bx1, by1 in extra_boxes:
@@ -656,15 +633,28 @@ def _stitch_tile_with_collar(
     ty: int,
     collar_px: int,
 ) -> tuple[np.ndarray, np.ndarray, int, int]:
-    """24mm タイル境界をまたぐ文字を欠損なく判定するため、隣接キャッシュ済みタイルから余白帯をゼロコスト合成する。"""
+    """24mm タイル境界をまたぐ文字を欠損なく判定するため、隣接キャッシュ済みタイルが存在する辺のみ余白帯を合成する。"""
     ch, cw = center.before.shape
     c_px = max(0, min(collar_px, ch, cw))
-    out_b = np.zeros((ch + c_px * 2, cw + c_px * 2), dtype=np.uint8)
-    out_a = np.zeros((ch + c_px * 2, cw + c_px * 2), dtype=np.uint8)
-    out_b[c_px : c_px + ch, c_px : c_px + cw] = center.before
-    out_a[c_px : c_px + ch, c_px : c_px + cw] = center.after
     if c_px == 0:
-        return out_b, out_a, 0, 0
+        return center.before, center.after, 0, 0
+
+    has_left = any((tx - 1, ty + dy) in neighbors for dy in (-1, 0, 1))
+    has_right = any((tx + 1, ty + dy) in neighbors for dy in (-1, 0, 1))
+    has_top = any((tx + dx, ty - 1) in neighbors for dx in (-1, 0, 1))
+    has_bot = any((tx + dx, ty + 1) in neighbors for dx in (-1, 0, 1))
+    if not (has_left or has_right or has_top or has_bot):
+        return center.before, center.after, 0, 0
+
+    left_c = c_px if has_left else 0
+    right_c = c_px if has_right else 0
+    top_c = c_px if has_top else 0
+    bot_c = c_px if has_bot else 0
+
+    out_b = np.zeros((ch + top_c + bot_c, cw + left_c + right_c), dtype=np.uint8)
+    out_a = np.zeros((ch + top_c + bot_c, cw + left_c + right_c), dtype=np.uint8)
+    out_b[top_c : top_c + ch, left_c : left_c + cw] = center.before
+    out_a[top_c : top_c + ch, left_c : left_c + cw] = center.after
 
     for dy in (-1, 0, 1):
         for dx in (-1, 0, 1):
@@ -675,30 +665,30 @@ def _stitch_tile_with_collar(
                 continue
             nh, nw = nb.before.shape
             if dy == -1:
-                sy0, sy1 = max(0, nh - c_px), nh
-                dy0, dy1 = c_px - (sy1 - sy0), c_px
+                sy0, sy1 = max(0, nh - top_c), nh
+                dy0, dy1 = top_c - (sy1 - sy0), top_c
             elif dy == 0:
                 sy0, sy1 = 0, min(nh, ch)
-                dy0, dy1 = c_px, c_px + (sy1 - sy0)
+                dy0, dy1 = top_c, top_c + (sy1 - sy0)
             else:
-                sy0, sy1 = 0, min(nh, c_px)
-                dy0, dy1 = c_px + ch, c_px + ch + (sy1 - sy0)
+                sy0, sy1 = 0, min(nh, bot_c)
+                dy0, dy1 = top_c + ch, top_c + ch + (sy1 - sy0)
 
             if dx == -1:
-                sx0, sx1 = max(0, nw - c_px), nw
-                dx0, dx1 = c_px - (sx1 - sx0), c_px
+                sx0, sx1 = max(0, nw - left_c), nw
+                dx0, dx1 = left_c - (sx1 - sx0), left_c
             elif dx == 0:
                 sx0, sx1 = 0, min(nw, cw)
-                dx0, dx1 = c_px, c_px + (sx1 - sx0)
+                dx0, dx1 = left_c, left_c + (sx1 - sx0)
             else:
-                sx0, sx1 = 0, min(nw, c_px)
-                dx0, dx1 = c_px + cw, c_px + cw + (sx1 - sx0)
+                sx0, sx1 = 0, min(nw, right_c)
+                dx0, dx1 = left_c + cw, left_c + cw + (sx1 - sx0)
 
             if dy1 > dy0 and dx1 > dx0:
                 out_b[dy0:dy1, dx0:dx1] = nb.before[sy0:sy1, sx0:sx1]
                 out_a[dy0:dy1, dx0:dx1] = nb.after[sy0:sy1, sx0:sx1]
 
-    return out_b, out_a, c_px, c_px
+    return out_b, out_a, left_c, top_c
 
 
 def _segment_glyph_boxes_from_raster(
@@ -712,7 +702,18 @@ def _segment_glyph_boxes_from_raster(
     - 表の枠線・巨大図形・ヘアライン十字トンボ・バーコード縞を自動除外
     - 同一文字の分離パーツ（偏旁・濁点・半濁点・い/は/に/こ 等）は近接統合
     """
-    n, lbl, stats, _ = cv2.connectedComponentsWithStats(fg_bin, connectivity=8)
+    # タイト非ゼロ bbox にクロップしてから連結成分抽出（白余白の多いタイルを大幅高速化）
+    row_nz = np.flatnonzero(np.any(fg_bin, axis=1))
+    if row_nz.size == 0:
+        return []
+    ry0, ry1 = int(row_nz[0]), int(row_nz[-1]) + 1
+    col_nz = np.flatnonzero(np.any(fg_bin[ry0:ry1, :], axis=0))
+    if col_nz.size == 0:
+        return []
+    rx0, rx1 = int(col_nz[0]), int(col_nz[-1]) + 1
+    fg_crop = np.ascontiguousarray(fg_bin[ry0:ry1, rx0:rx1])
+
+    n, _, stats, _ = cv2.connectedComponentsWithStats(fg_crop, connectivity=8)
     if n <= 1:
         return []
 
@@ -722,8 +723,8 @@ def _segment_glyph_boxes_from_raster(
     min_area = max(12, int(round((0.04 * px_per_mm) ** 2)))
 
     for i in range(1, n):
-        x = int(stats[i, cv2.CC_STAT_LEFT])
-        y = int(stats[i, cv2.CC_STAT_TOP])
+        x = int(stats[i, cv2.CC_STAT_LEFT]) + rx0
+        y = int(stats[i, cv2.CC_STAT_TOP]) + ry0
         bw = int(stats[i, cv2.CC_STAT_WIDTH])
         bh = int(stats[i, cv2.CC_STAT_HEIGHT])
         area = int(stats[i, cv2.CC_STAT_AREA])
@@ -865,101 +866,6 @@ def _segment_glyph_boxes_from_raster(
         x0, y0, x1, y1 = gbox[root]
         merged.append((x0, y0, x1, y1))
     return merged
-
-
-def _group_bundles_into_ocr_lines(
-    bundles: list[_GlyphSimBundle],
-) -> list[tuple[str, list[_GlyphSimBundle]]]:
-    """タイル内の文字束を横組み（h）または縦/90°回転組み（v）の行へグルーピングする。
-
-    密集した 90° 回転段落でも「行内文字間 < 行間」の最小ギャップ比較により
-    行を跨がず正確に 1 行ずつ分離する。
-    """
-    n = len(bundles)
-    if n == 0:
-        return []
-    h_adj: list[list[int]] = [[] for _ in range(n)]
-    v_adj: list[list[int]] = [[] for _ in range(n)]
-    min_hx = [1e9] * n
-    min_vy = [1e9] * n
-    tight_h = [0] * n
-    tight_v = [0] * n
-
-    for i in range(n):
-        a = bundles[i].glyph
-        sa = max(a.width, a.height)
-        for j in range(i + 1, n):
-            b = bundles[j].glyph
-            sb = max(b.width, b.height)
-            ref = max(sa, sb)
-            if min(sa, sb) < ref * 0.35:
-                continue
-            gap_x = max(0.0, max(a.bbox[0] - b.bbox[2], b.bbox[0] - a.bbox[2]))
-            gap_y = max(0.0, max(a.bbox[1] - b.bbox[3], b.bbox[1] - a.bbox[3]))
-            if gap_x <= ref * 1.05 and abs(a.cy - b.cy) <= ref * 0.45:
-                h_adj[i].append(j)
-                h_adj[j].append(i)
-                if gap_x < min_hx[i]:
-                    min_hx[i] = gap_x
-                if gap_x < min_hx[j]:
-                    min_hx[j] = gap_x
-                if gap_x <= ref * 0.40:
-                    tight_h[i] += 1
-                    tight_h[j] += 1
-            if gap_y <= ref * 1.05 and abs(a.cx - b.cx) <= ref * 0.45:
-                v_adj[i].append(j)
-                v_adj[j].append(i)
-                if gap_y < min_vy[i]:
-                    min_vy[i] = gap_y
-                if gap_y < min_vy[j]:
-                    min_vy[j] = gap_y
-                if gap_y <= ref * 0.40:
-                    tight_v[i] += 1
-                    tight_v[j] += 1
-
-    # 最小文字間ギャップ（行内文字間は行間より必ず狭い）と近接数で縦/横を判定
-    is_v: list[bool] = []
-    for i in range(n):
-        ref_i = max(bundles[i].glyph.width, bundles[i].glyph.height)
-        if not v_adj[i]:
-            is_v.append(False)
-        elif not h_adj[i]:
-            is_v.append(True)
-        elif tight_v[i] != tight_h[i]:
-            is_v.append(tight_v[i] > tight_h[i])
-        elif abs(min_vy[i] - min_hx[i]) > ref_i * 0.05:
-            is_v.append(min_vy[i] < min_hx[i])
-        else:
-            is_v.append(len(v_adj[i]) > len(h_adj[i]))
-
-    visited = [False] * n
-    lines: list[tuple[str, list[_GlyphSimBundle]]] = []
-
-    def bfs(start: int, adj: list[list[int]], flag: bool) -> list[int]:
-        comp = [start]
-        visited[start] = True
-        head = 0
-        while head < len(comp):
-            u = comp[head]
-            head += 1
-            for w in adj[u]:
-                if not visited[w] and is_v[w] == flag:
-                    visited[w] = True
-                    comp.append(w)
-        return comp
-
-    for i in range(n):
-        if visited[i]:
-            continue
-        if is_v[i]:
-            comp = bfs(i, v_adj, True)
-            comp.sort(key=lambda idx: bundles[idx].glyph.bbox[1])
-            lines.append(("v", [bundles[idx] for idx in comp]))
-        else:
-            comp = bfs(i, h_adj, False)
-            comp.sort(key=lambda idx: bundles[idx].glyph.bbox[0])
-            lines.append(("h", [bundles[idx] for idx in comp]))
-    return lines
 
 
 def _emit_line_findings(
@@ -1221,18 +1127,30 @@ class PrintSimCheck(CheckPlugin):
                 stack_cnt = np.zeros(ref_shape, dtype=np.uint8)
                 for arr in valid_covs:
                     if arr.shape == ref_shape:
-                        stack_cnt += (arr >= 200).astype(np.uint8)
+                        _, m200 = cv2.threshold(arr, 199, 1, cv2.THRESH_BINARY)
+                        cv2.add(stack_cnt, m200, dst=stack_cnt)
                 reg_mask = stack_cnt >= 4
 
             neg_boxes = _page_neg_boxes(pg.index, negative_regions)
             norm_neg, _ = _normalize_neg_and_params(params, neg_boxes)
 
             coord_to_plates: dict[tuple[int, int], list[str]] = {}
+            has_base_covs = pg.index in base_plate_covs
             for pname in plates_to_check:
                 cov = cov_map.get(pname)
-                if cov is None or int(cov.max()) < 40:
+                if cov is None or cv2.minMaxLoc(cov)[1] < 40:
                     continue
-                for tx, ty in _find_active_world_tiles(cov, pg.width_mm, pg.height_mm, reg_mask, neg_boxes):
+                if has_base_covs:
+                    at_key = (pg.index, pname, norm_neg)
+                    cached_at = tile_cache.get_active_tiles(at_key)
+                    if cached_at is not None:
+                        coords = cached_at
+                    else:
+                        coords = _find_active_world_tiles(cov, pg.width_mm, pg.height_mm, reg_mask, neg_boxes)
+                        tile_cache.put_active_tiles(at_key, coords)
+                else:
+                    coords = _find_active_world_tiles(cov, pg.width_mm, pg.height_mm, reg_mask, neg_boxes)
+                for tx, ty in coords:
                     coord_to_plates.setdefault((tx, ty), []).append(pname)
 
             if not coord_to_plates:
@@ -1267,7 +1185,8 @@ class PrintSimCheck(CheckPlugin):
         pad_px = max(4, int(round(max(params.gain_v_mm, params.gain_h_mm, 0.08) * 1.8 * px_per_mm)))
         reach_rx = max(2, int(math.ceil((params.gain_h_mm + 0.06) * px_per_mm)))
         reach_ry = max(2, int(math.ceil((params.gain_v_mm + 0.06) * px_per_mm)))
-        reach_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (reach_rx * 2 + 1, reach_ry * 2 + 1))
+        # 分離可能矩形カーネル (O(Kx+Ky)) で近傍エンベロープを高速化
+        reach_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (reach_rx * 2 + 1, reach_ry * 2 + 1))
 
         findings: list[Finding] = []
         seen_centers: list[tuple[int, str, float, float]] = []
@@ -1280,30 +1199,75 @@ class PrintSimCheck(CheckPlugin):
             neg_boxes = _page_neg_boxes(page_idx, negative_regions)
             _, params_key = _normalize_neg_and_params(params, neg_boxes)
 
-            # 2) 未キャッシュの 24mm タイルを 4×4 マクロブロック単位で一括 2400 dpi 分版＆キャッシュ格納
-            raw_tiles_map = _ensure_exact_raw_tiles(
-                pdf_path=pdf_path,
-                page_idx=page_idx,
-                page_w_mm=pg.width_mm,
-                page_h_mm=pg.height_mm,
-                tile_jobs=jobs_here,
-                known_spots=known_spots,
-                use_gs=use_gs,
-                tile_cache=tile_cache,
-            )
-            ctx.check_cancelled()
+            # 2) + 3) プロデューサー・コンシューマー パイプライン:
+            #    MuPDF による未キャッシュタイル抽出と、抽出済みタイルの並列 uint8 シミュレーションを重ね合わせる
+            page_base_covs = base_plate_covs.get(page_idx)
+            raw_tiles_map: dict[tuple, Any] = {}
+            sim_map: dict[tuple[tuple, str], PlateTileSlice | None] = {}
 
-            # 3) 対象版のみ並列 uint8 物理シミュレーション＆プレビュー共有キャッシュへ格納
-            sim_tasks = []
-            for tx, ty, _, _, _, _, local_neg, raw_key in jobs_here:
-                rt = raw_tiles_map.get(raw_key)
-                if rt is None:
-                    continue
-                for pname in coord_to_plates[(tx, ty)]:
-                    sim_tasks.append((raw_key, rt, pname, params, params_key, local_neg))
+            if is_mupdf_spot_available() and len(jobs_here) > 1:
+                sim_workers = min(6, max(1, (os.cpu_count() or 4) - 1))
+                pending_futs: list[tuple[tuple[tuple, str], Any]] = []
+                with cv2_single_thread_pool_guard(1):
+                    with ThreadPoolExecutor(max_workers=sim_workers) as sim_pool:
+                        def _submit_tile_sims(tx_s: int, ty_s: int, rt_s, lneg_s: tuple, rkey_s: tuple) -> None:
+                            for pname_s in coord_to_plates[(tx_s, ty_s)]:
+                                if rt_s.padded_plates.get(pname_s) is None:
+                                    sim_map[(rkey_s, pname_s)] = None
+                                    continue
+                                skey_s = (rkey_s, pname_s, params_key, lneg_s)
+                                hit_s, cached_s = tile_cache.get_sim(skey_s)
+                                if hit_s:
+                                    sim_map[(rkey_s, pname_s)] = cached_s
+                                else:
+                                    fut_s = sim_pool.submit(
+                                        tile_cache.get_or_compute_sim,
+                                        rkey_s, rt_s, pname_s, params, params_key, lneg_s,
+                                        compute_haze=False,
+                                    )
+                                    pending_futs.append(((rkey_s, pname_s), fut_s))
 
-            sim_map = _warm_sim_slices_parallel(tile_cache, sim_tasks)
-            ctx.check_cancelled()
+                        for j in jobs_here:
+                            ctx.check_cancelled()
+                            tx_j, ty_j, x0_j, y0_j, x1_j, y1_j, lneg_j, rkey_j = j
+                            rt_j = tile_cache.get_raw(rkey_j)
+                            if rt_j is None:
+                                rt_j = _extract_raw_rect_tile(
+                                    pdf_path, page_idx, pg.width_mm, pg.height_mm,
+                                    x0_j, y0_j, x1_j, y1_j, SIM_DPI, known_spots,
+                                    base_plate_covs=page_base_covs,
+                                )
+                                tile_cache.put_raw(rkey_j, rt_j)
+                            raw_tiles_map[rkey_j] = rt_j
+                            _submit_tile_sims(tx_j, ty_j, rt_j, lneg_j, rkey_j)
+
+                        for k_s, fut_s in pending_futs:
+                            sim_map[k_s] = fut_s.result()
+                ctx.check_cancelled()
+            else:
+                raw_tiles_map = _ensure_exact_raw_tiles(
+                    pdf_path=pdf_path,
+                    page_idx=page_idx,
+                    page_w_mm=pg.width_mm,
+                    page_h_mm=pg.height_mm,
+                    tile_jobs=jobs_here,
+                    known_spots=known_spots,
+                    use_gs=use_gs,
+                    tile_cache=tile_cache,
+                    base_plate_covs=page_base_covs,
+                )
+                ctx.check_cancelled()
+
+                sim_tasks = []
+                for tx, ty, _, _, _, _, local_neg, raw_key in jobs_here:
+                    rt = raw_tiles_map.get(raw_key)
+                    if rt is None:
+                        continue
+                    for pname in coord_to_plates[(tx, ty)]:
+                        sim_tasks.append((raw_key, rt, pname, params, params_key, local_neg))
+
+                sim_map = _warm_sim_slices_parallel(tile_cache, sim_tasks, compute_haze=False)
+                ctx.check_cancelled()
 
             # 版ごとに隣接タイル検索辞書を構築（24mm 境界をまたぐ文字を欠損なく復元するため）
             slices_by_plate: dict[str, dict[tuple[int, int], PlateTileSlice]] = {}
@@ -1313,198 +1277,270 @@ class PrintSimCheck(CheckPlugin):
                     if sl is not None:
                         slices_by_plate.setdefault(pname, {})[(tx, ty)] = sl
 
-            # 4) 各タイル・各版で個別文字ごとのピンポイント物理判定を実行
-            for tx, ty, tile_x0, tile_y0, tile_x1, tile_y1, _, raw_key in jobs_here:
-                ctx.check_cancelled()
+            # 4) 各タイル・各版で個別文字ごとのピンポイント物理判定を並列実行
+            work_items: list[tuple[int, int, float, float, float, float, str, PlateTileSlice]] = []
+            for tx, ty, tile_x0, tile_y0, tile_x1, tile_y1, _, _ in jobs_here:
                 for pname in coord_to_plates[(tx, ty)]:
-                    ctx.check_cancelled()
                     ps = slices_by_plate.get(pname, {}).get((tx, ty))
-                    if ps is None or int(ps.before.max()) < 50:
+                    if ps is None or cv2.minMaxLoc(ps.before)[1] < 50:
                         done_steps += 1
-                        pct = min(98, 25 + int(round((done_steps / total_tile_plate_steps) * 73)))
-                        ctx.report_progress(pct, done_steps, total_tile_plate_steps, "simulate")
+                        continue
+                    work_items.append((tx, ty, tile_x0, tile_y0, tile_x1, tile_y1, pname, ps))
+
+            def _eval_one_tile_plate(
+                item: tuple[int, int, float, float, float, float, str, PlateTileSlice],
+            ) -> list[_GlyphSimBundle]:
+                tx, ty, tile_x0, tile_y0, tile_x1, tile_y1, pname, ps = item
+                ctx.check_cancelled()
+                nb_map = slices_by_plate.get(pname, {})
+                has_l = any((tx - 1, ty + dy) in nb_map for dy in (-1, 0, 1))
+                has_r = any((tx + 1, ty + dy) in nb_map for dy in (-1, 0, 1))
+                has_t = any((tx + dx, ty - 1) in nb_map for dx in (-1, 0, 1))
+                has_b = any((tx + dx, ty + 1) in nb_map for dx in (-1, 0, 1))
+                gb_key = (page_idx, tx, ty, pname, collar_px, has_l, has_r, has_t, has_b)
+                cached_gb = tile_cache.get_glyph_boxes(gb_key)
+                has_local_neg = any(
+                    not (bx1 <= tile_x0 - 2.5 or bx0 >= tile_x1 + 2.5 or by1 <= tile_y0 - 2.5 or by0 >= tile_y1 + 2.5)
+                    for bx0, by0, bx1, by1 in neg_boxes
+                )
+                # キャッシュ済みで文字枠 0 件かつ白抜き領域もなければステッチ・2値化を完全スキップ
+                if cached_gb is not None and not cached_gb and not has_local_neg:
+                    return []
+
+                stitched_b, stitched_a, off_x, off_y = _stitch_tile_with_collar(
+                    ps, nb_map, tx, ty, collar_px
+                )
+                ex0 = tile_x0 - off_x / px_per_mm
+                ey0 = tile_y0 - off_y / px_per_mm
+                ex1 = ex0 + stitched_b.shape[1] / px_per_mm
+                ey1 = ey0 + stitched_b.shape[0] / px_per_mm
+                th, tw = stitched_b.shape
+
+                # キャッシュ済み文字枠があり白抜き領域がない場合は、全画面 2値化をスキップし文字クロップ単位のみ 2値化
+                lazy_crop_thresh = cached_gb is not None and not has_local_neg
+                if lazy_crop_thresh:
+                    before_bin = None
+                    after_bin = None
+                    glyph_px_boxes = cached_gb
+                else:
+                    _, before_bin = cv2.threshold(stitched_b, 127, 1, cv2.THRESH_BINARY)
+                    _, after_bin = cv2.threshold(stitched_a, 127, 1, cv2.THRESH_BINARY)
+                    if cached_gb is not None:
+                        glyph_px_boxes = cached_gb
+                    else:
+                        glyph_px_boxes = _segment_glyph_boxes_from_raster(before_bin, ex0, ey0, px_per_mm)
+                        tile_cache.put_glyph_boxes(gb_key, glyph_px_boxes)
+                tile_bundles: list[_GlyphSimBundle] = []
+
+                # ポジ文字の個別チェック
+                for gx0, gy0, gx1, gy1 in glyph_px_boxes:
+                    ctx.check_cancelled()
+                    mm_x0 = ex0 + gx0 / px_per_mm
+                    mm_y0 = ey0 + gy0 / px_per_mm
+                    mm_x1 = ex0 + gx1 / px_per_mm
+                    mm_y1 = ey0 + gy1 / px_per_mm
+                    cx = (mm_x0 + mm_x1) * 0.5
+                    cy = (mm_y0 + mm_y1) * 0.5
+                    in_x = tile_x0 <= cx < tile_x1 or (tile_x1 >= pg.width_mm - 1e-3 and cx <= tile_x1 + 1e-3)
+                    in_y = tile_y0 <= cy < tile_y1 or (tile_y1 >= pg.height_mm - 1e-3 and cy <= tile_y1 + 1e-3)
+                    if not (in_x and in_y):
+                        continue
+                    if _point_in_negative_regions(page_idx, cx, cy, negative_regions):
                         continue
 
-                    stitched_b, stitched_a, off_x, off_y = _stitch_tile_with_collar(
-                        ps, slices_by_plate.get(pname, {}), tx, ty, collar_px
+                    cx0_p = max(0, gx0 - pad_px)
+                    cy0_p = max(0, gy0 - pad_px)
+                    cx1_p = min(tw, gx1 + pad_px)
+                    cy1_p = min(th, gy1 + pad_px)
+                    b_sub = np.zeros((cy1_p - cy0_p, cx1_p - cx0_p), dtype=np.uint8)
+                    if lazy_crop_thresh:
+                        _, b_tight = cv2.threshold(stitched_b[gy0:gy1, gx0:gx1], 127, 1, cv2.THRESH_BINARY)
+                        _, a_crop_bin = cv2.threshold(stitched_a[cy0_p:cy1_p, cx0_p:cx1_p], 127, 1, cv2.THRESH_BINARY)
+                        b_sub[gy0 - cy0_p : gy1 - cy0_p, gx0 - cx0_p : gx1 - cx0_p] = b_tight
+                        reach_mask = cv2.dilate(b_sub, reach_kernel)
+                        a_sub = cv2.bitwise_and(a_crop_bin, reach_mask)
+                    else:
+                        assert before_bin is not None and after_bin is not None
+                        b_tight = before_bin[gy0:gy1, gx0:gx1]
+                        b_sub[gy0 - cy0_p : gy1 - cy0_p, gx0 - cx0_p : gx1 - cx0_p] = b_tight
+                        reach_mask = cv2.dilate(b_sub, reach_kernel)
+                        a_sub = cv2.bitwise_and(after_bin[cy0_p:cy1_p, cx0_p:cx1_p], reach_mask)
+                    # 画素変化の向き（欠落あり／太りあり）を SIMD 判定し、不要な連結成分計算を完全スキップ
+                    has_loss = cv2.countNonZero(cv2.subtract(b_sub, a_sub)) > 0
+                    has_gain = cv2.countNonZero(cv2.subtract(a_sub, b_sub)) > 0
+                    if not has_loss and not has_gain:
+                        continue
+
+                    orig_mm = (ex0 + cx0_p / px_per_mm, ey0 + cy0_p / px_per_mm)
+                    if has_loss:
+                        reasons_a, lost_pct, focus_a = _check_breakup_or_disappearance(
+                            b_sub, a_sub, px_per_mm, orig_mm, negative=False
+                        )
+                    else:
+                        reasons_a, lost_pct, focus_a = [], 0.0, None
+
+                    if has_gain:
+                        reasons_b, collapsed_holes, max_shrink_pct, total_shrink_pct, focus_b = _check_hole_collapse(
+                            b_sub, a_sub, px_per_mm, orig_mm
+                        )
+                    else:
+                        reasons_b, collapsed_holes, max_shrink_pct, total_shrink_pct, focus_b = [], 0, 0.0, 0.0, None
+
+                    bridged_cnt = 0
+                    focus_br = None
+                    glyph_max_mm = max(mm_x1 - mm_x0, mm_y1 - mm_y0)
+                    if has_gain and not reasons_b and glyph_max_mm >= 0.85:
+                        # 先に白抜き余白縮小率 >= 28% を確認してから連結成分ブリッジ検査を呼ぶ（>90% スキップ）
+                        a_tight = a_sub[gy0 - cy0_p : gy1 - cy0_p, gx0 - cx0_p : gx1 - cx0_p]
+                        w_before = int(np.count_nonzero(b_tight == 0))
+                        w_after = int(np.count_nonzero(a_tight == 0))
+                        white_shrink_pct = (1.0 - (w_after / w_before)) * 100.0 if w_before > 0 else 0.0
+                        if white_shrink_pct >= 28.0:
+                            bridged_cnt, focus_br = _check_stroke_bridging(b_sub, a_sub, px_per_mm, orig_mm)
+                            if bridged_cnt > 0:
+                                reasons_b.append(
+                                    f"画線同士の癒着・潰れ（{bridged_cnt}箇所・白抜き余白 -{white_shrink_pct:.0f}%）"
+                                )
+                            else:
+                                focus_br = None
+
+                    if not (reasons_a or reasons_b):
+                        continue
+
+                    gc = GlyphCandidate(
+                        id=len(tile_bundles),
+                        page=page_idx,
+                        object_ids=[],
+                        bbox=(round(mm_x0, 3), round(mm_y0, 3), round(mm_x1, 3), round(mm_y1, 3)),
+                        ink_signature=((pname, 100),),
+                        ring_count=1,
+                        vertex_count=4,
+                        fill_area_ratio=0.5,
                     )
-                    ex0 = tile_x0 - off_x / px_per_mm
-                    ey0 = tile_y0 - off_y / px_per_mm
-                    ex1 = ex0 + stitched_b.shape[1] / px_per_mm
-                    ey1 = ey0 + stitched_b.shape[0] / px_per_mm
+                    tile_bundles.append(
+                        _GlyphSimBundle(
+                            glyph=gc,
+                            negative=False,
+                            eff_dpi=SIM_DPI,
+                            origin_mm=orig_mm,
+                            letter_before=b_sub,
+                            letter_after=a_sub,
+                            plate_name=pname,
+                            reasons_a=reasons_a,
+                            reasons_b=reasons_b,
+                            focus_point=focus_a or focus_b or focus_br,
+                            max_hole_shrink_pct=max_shrink_pct,
+                            total_hole_shrink_pct=total_shrink_pct,
+                            collapsed_holes=collapsed_holes,
+                            lost_area_pct=lost_pct,
+                            bridged_strokes=bridged_cnt,
+                        )
+                    )
 
-                    before_bin = (stitched_b >= 128).astype(np.uint8)
-                    after_bin = (stitched_a >= 128).astype(np.uint8)
-                    th, tw = before_bin.shape
-
-                    glyph_px_boxes = _segment_glyph_boxes_from_raster(before_bin, ex0, ey0, px_per_mm)
-                    tile_bundles: list[_GlyphSimBundle] = []
-
-                    # ポジ文字の個別チェック
-                    for gx0, gy0, gx1, gy1 in glyph_px_boxes:
-                        ctx.check_cancelled()
-                        mm_x0 = ex0 + gx0 / px_per_mm
-                        mm_y0 = ey0 + gy0 / px_per_mm
-                        mm_x1 = ex0 + gx1 / px_per_mm
-                        mm_y1 = ey0 + gy1 / px_per_mm
-                        cx = (mm_x0 + mm_x1) * 0.5
-                        cy = (mm_y0 + mm_y1) * 0.5
-                        # 当該 24mm タイルの所有範囲外の文字は隣接タイルが処理するためスキップ
+                # 白抜き（ネガ）領域内の白抜き文字の個別チェック
+                for bx0, by0, bx1, by1 in neg_boxes:
+                    if bx1 <= ex0 or bx0 >= ex1 or by1 <= ey0 or by0 >= ey1:
+                        continue
+                    nx0 = max(0, int(round((bx0 - ex0) * px_per_mm)))
+                    ny0 = max(0, int(round((by0 - ey0) * px_per_mm)))
+                    nx1 = min(tw, int(round((bx1 - ex0) * px_per_mm)))
+                    ny1 = min(th, int(round((by1 - ey0) * px_per_mm)))
+                    if nx1 - nx0 < 8 or ny1 - ny0 < 8:
+                        continue
+                    neg_before = (1 - before_bin[ny0:ny1, nx0:nx1]).astype(np.uint8)
+                    neg_after = (1 - after_bin[ny0:ny1, nx0:nx1]).astype(np.uint8)
+                    neg_boxes_px = _segment_glyph_boxes_from_raster(
+                        neg_before, ex0 + nx0 / px_per_mm, ey0 + ny0 / px_per_mm, px_per_mm
+                    )
+                    for ngx0, ngy0, ngx1, ngy1 in neg_boxes_px:
+                        mm_x0 = ex0 + (nx0 + ngx0) / px_per_mm
+                        mm_y0 = ey0 + (ny0 + ngy0) / px_per_mm
+                        mm_x1 = ex0 + (nx0 + ngx1) / px_per_mm
+                        mm_y1 = ey0 + (ny0 + ngy1) / px_per_mm
+                        cx, cy = (mm_x0 + mm_x1) * 0.5, (mm_y0 + mm_y1) * 0.5
                         in_x = tile_x0 <= cx < tile_x1 or (tile_x1 >= pg.width_mm - 1e-3 and cx <= tile_x1 + 1e-3)
                         in_y = tile_y0 <= cy < tile_y1 or (tile_y1 >= pg.height_mm - 1e-3 and cy <= tile_y1 + 1e-3)
                         if not (in_x and in_y):
                             continue
-                        if any(
-                            sp == page_idx and sn == pname and abs(sx - cx) < 0.25 and abs(sy - cy) < 0.25
-                            for sp, sn, sx, sy in seen_centers
-                        ):
+                        b_sub = neg_before[ngy0:ngy1, ngx0:ngx1]
+                        a_sub = neg_after[ngy0:ngy1, ngx0:ngx1]
+                        if np.array_equal(b_sub, a_sub):
                             continue
-                        seen_centers.append((page_idx, pname, cx, cy))
-
-                        if _point_in_negative_regions(page_idx, cx, cy, negative_regions):
-                            continue
-
-                        cx0_p = max(0, gx0 - pad_px)
-                        cy0_p = max(0, gy0 - pad_px)
-                        cx1_p = min(tw, gx1 + pad_px)
-                        cy1_p = min(th, gy1 + pad_px)
-                        b_sub = np.zeros((cy1_p - cy0_p, cx1_p - cx0_p), dtype=np.uint8)
-                        b_sub[gy0 - cy0_p : gy1 - cy0_p, gx0 - cx0_p : gx1 - cx0_p] = before_bin[gy0:gy1, gx0:gx1]
-                        reach_mask = cv2.dilate(b_sub, reach_kernel)
-                        a_sub = (after_bin[cy0_p:cy1_p, cx0_p:cx1_p] & reach_mask).astype(np.uint8)
-                        orig_mm = (ex0 + cx0_p / px_per_mm, ey0 + cy0_p / px_per_mm)
-
+                        orig_mm = (mm_x0, mm_y0)
                         reasons_a, lost_pct, focus_a = _check_breakup_or_disappearance(
-                            b_sub, a_sub, px_per_mm, orig_mm, negative=False
+                            b_sub, a_sub, px_per_mm, orig_mm, negative=True
                         )
-                        reasons_b, collapsed_holes, max_shrink_pct, total_shrink_pct, focus_b = _check_hole_collapse(
-                            b_sub, a_sub, px_per_mm, orig_mm
-                        )
-                        bridged_cnt, focus_br = _check_stroke_bridging(b_sub, a_sub, px_per_mm, orig_mm)
-                        glyph_max_mm = max(mm_x1 - mm_x0, mm_y1 - mm_y0)
-                        if bridged_cnt > 0 and not reasons_b and glyph_max_mm >= 0.85:
-                            b_tight = before_bin[gy0:gy1, gx0:gx1]
-                            a_tight = a_sub[gy0 - cy0_p : gy1 - cy0_p, gx0 - cx0_p : gx1 - cx0_p]
-                            w_before = int(np.count_nonzero(b_tight == 0))
-                            w_after = int(np.count_nonzero(a_tight == 0))
-                            white_shrink_pct = (1.0 - (w_after / w_before)) * 100.0 if w_before > 0 else 0.0
-                            if white_shrink_pct >= 28.0:
-                                reasons_b.append(f"画線同士の癒着・潰れ（{bridged_cnt}箇所・白抜き余白 -{white_shrink_pct:.0f}%）")
-                            else:
-                                bridged_cnt = 0
-                                focus_br = None
-                        elif not reasons_b:
-                            bridged_cnt = 0
-                            focus_br = None
-
-                        if not (reasons_a or reasons_b):
-                            continue
-
-                        gc = GlyphCandidate(
-                            id=len(tile_bundles),
-                            page=page_idx,
-                            object_ids=[],
-                            bbox=(round(mm_x0, 3), round(mm_y0, 3), round(mm_x1, 3), round(mm_y1, 3)),
-                            ink_signature=((pname, 100),),
-                            ring_count=1,
-                            vertex_count=4,
-                            fill_area_ratio=0.5,
-                        )
-                        tile_bundles.append(
-                            _GlyphSimBundle(
-                                glyph=gc,
-                                negative=False,
-                                eff_dpi=SIM_DPI,
-                                origin_mm=orig_mm,
-                                letter_before=b_sub,
-                                letter_after=a_sub,
-                                plate_name=pname,
-                                reasons_a=reasons_a,
-                                reasons_b=reasons_b,
-                                focus_point=focus_a or focus_b or focus_br,
-                                max_hole_shrink_pct=max_shrink_pct,
-                                total_hole_shrink_pct=total_shrink_pct,
-                                collapsed_holes=collapsed_holes,
-                                lost_area_pct=lost_pct,
-                                bridged_strokes=bridged_cnt,
+                        if reasons_a:
+                            gc = GlyphCandidate(
+                                id=len(tile_bundles),
+                                page=page_idx,
+                                object_ids=[],
+                                bbox=(round(mm_x0, 3), round(mm_y0, 3), round(mm_x1, 3), round(mm_y1, 3)),
+                                ink_signature=((pname, 100),),
+                                ring_count=1,
+                                vertex_count=4,
+                                fill_area_ratio=0.5,
                             )
-                        )
-
-                    # 白抜き（ネガ）領域内の白抜き文字の個別チェック
-                    for bx0, by0, bx1, by1 in neg_boxes:
-                        if bx1 <= ex0 or bx0 >= ex1 or by1 <= ey0 or by0 >= ey1:
-                            continue
-                        nx0 = max(0, int(round((bx0 - ex0) * px_per_mm)))
-                        ny0 = max(0, int(round((by0 - ey0) * px_per_mm)))
-                        nx1 = min(tw, int(round((bx1 - ex0) * px_per_mm)))
-                        ny1 = min(th, int(round((by1 - ey0) * px_per_mm)))
-                        if nx1 - nx0 < 8 or ny1 - ny0 < 8:
-                            continue
-                        neg_before = (1 - before_bin[ny0:ny1, nx0:nx1]).astype(np.uint8)
-                        neg_after = (1 - after_bin[ny0:ny1, nx0:nx1]).astype(np.uint8)
-                        neg_boxes_px = _segment_glyph_boxes_from_raster(
-                            neg_before, ex0 + nx0 / px_per_mm, ey0 + ny0 / px_per_mm, px_per_mm
-                        )
-                        for ngx0, ngy0, ngx1, ngy1 in neg_boxes_px:
-                            mm_x0 = ex0 + (nx0 + ngx0) / px_per_mm
-                            mm_y0 = ey0 + (ny0 + ngy0) / px_per_mm
-                            mm_x1 = ex0 + (nx0 + ngx1) / px_per_mm
-                            mm_y1 = ey0 + (ny0 + ngy1) / px_per_mm
-                            cx, cy = (mm_x0 + mm_x1) * 0.5, (mm_y0 + mm_y1) * 0.5
-                            in_x = tile_x0 <= cx < tile_x1 or (tile_x1 >= pg.width_mm - 1e-3 and cx <= tile_x1 + 1e-3)
-                            in_y = tile_y0 <= cy < tile_y1 or (tile_y1 >= pg.height_mm - 1e-3 and cy <= tile_y1 + 1e-3)
-                            if not (in_x and in_y):
-                                continue
-                            b_sub = neg_before[ngy0:ngy1, ngx0:ngx1]
-                            a_sub = neg_after[ngy0:ngy1, ngx0:ngx1]
-                            orig_mm = (mm_x0, mm_y0)
-                            reasons_a, lost_pct, focus_a = _check_breakup_or_disappearance(
-                                b_sub, a_sub, px_per_mm, orig_mm, negative=True
+                            tile_bundles.append(
+                                _GlyphSimBundle(
+                                    glyph=gc,
+                                    negative=True,
+                                    eff_dpi=SIM_DPI,
+                                    origin_mm=orig_mm,
+                                    letter_before=b_sub,
+                                    letter_after=a_sub,
+                                    plate_name=pname,
+                                    reasons_a=reasons_a,
+                                    reasons_b=[],
+                                    focus_point=focus_a,
+                                    lost_area_pct=lost_pct,
+                                )
                             )
-                            if reasons_a:
-                                gc = GlyphCandidate(
-                                    id=len(tile_bundles),
-                                    page=page_idx,
-                                    object_ids=[],
-                                    bbox=(round(mm_x0, 3), round(mm_y0, 3), round(mm_x1, 3), round(mm_y1, 3)),
-                                    ink_signature=((pname, 100),),
-                                    ring_count=1,
-                                    vertex_count=4,
-                                    fill_area_ratio=0.5,
-                                )
-                                tile_bundles.append(
-                                    _GlyphSimBundle(
-                                        glyph=gc,
-                                        negative=True,
-                                        eff_dpi=SIM_DPI,
-                                        origin_mm=orig_mm,
-                                        letter_before=b_sub,
-                                        letter_after=a_sub,
-                                        plate_name=pname,
-                                        reasons_a=reasons_a,
-                                        reasons_b=[],
-                                        focus_point=focus_a,
-                                        lost_area_pct=lost_pct,
-                                    )
-                                )
+                return tile_bundles
 
-                    # ざっくり行・列枠は出さず、異常が起きた個別文字だけをピンポイント出力
-                    if tile_bundles:
-                        _emit_line_findings(
-                            page_idx=page_idx,
-                            plate_label=pname,
-                            line_bbox=(tile_x0, tile_y0, tile_x1, tile_y1),
-                            bundles=tile_bundles,
-                            ocr_ng_reason=None,
-                            ocr_extra={},
-                            severe_crushing_is_ng=True,
-                            check_id=self.id,
-                            findings=findings,
-                        )
+            # OpenCV C++ 処理は GIL を解放するため、cv2_single_thread_pool_guard(1) 下での並列実行が最速
+            if len(work_items) > 1:
+                workers = min(6, os.cpu_count() or 4, len(work_items))
+                with cv2_single_thread_pool_guard(1):
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        eval_results = list(pool.map(_eval_one_tile_plate, work_items))
+            else:
+                eval_results = [_eval_one_tile_plate(it) for it in work_items]
 
-                    done_steps += 1
-                    pct_done = min(98, 25 + int(round((done_steps / total_tile_plate_steps) * 73)))
-                    ctx.report_progress(pct_done, done_steps, total_tile_plate_steps, "simulate")
+            # 決定論的な (ty, tx, pname) 順で重複除去・指摘出力
+            for item, tile_bundles in zip(work_items, eval_results):
+                _, _, tile_x0, tile_y0, tile_x1, tile_y1, pname, _ = item
+                deduped: list[_GlyphSimBundle] = []
+                for b in tile_bundles:
+                    if b.negative:
+                        deduped.append(b)
+                        continue
+                    cx = (b.glyph.bbox[0] + b.glyph.bbox[2]) * 0.5
+                    cy = (b.glyph.bbox[1] + b.glyph.bbox[3]) * 0.5
+                    if any(
+                        sp == page_idx and sn == pname and abs(sx - cx) < 0.25 and abs(sy - cy) < 0.25
+                        for sp, sn, sx, sy in seen_centers
+                    ):
+                        continue
+                    seen_centers.append((page_idx, pname, cx, cy))
+                    deduped.append(b)
+
+                if deduped:
+                    _emit_line_findings(
+                        page_idx=page_idx,
+                        plate_label=pname,
+                        line_bbox=(tile_x0, tile_y0, tile_x1, tile_y1),
+                        bundles=deduped,
+                        ocr_ng_reason=None,
+                        ocr_extra={},
+                        severe_crushing_is_ng=True,
+                        check_id=self.id,
+                        findings=findings,
+                    )
+
+                done_steps += 1
+                pct_done = min(98, 25 + int(round((done_steps / total_tile_plate_steps) * 73)))
+                ctx.report_progress(pct_done, done_steps, total_tile_plate_steps, "simulate")
 
         # NG（重大）を先に、同じ重要度内はページ・上から下・左から右に並べ替え
         findings.sort(key=lambda f: (0 if f.severity == "NG" else 1, f.page, round(f.bbox[1], 1), round(f.bbox[0], 1)))

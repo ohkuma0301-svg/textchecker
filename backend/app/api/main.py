@@ -31,11 +31,15 @@ from ..model import PROCESS_INKS, DocumentModel, Finding, InkInfo
 from ..render import (
     SeparationSet,
     compose_plates,
+    encode_fast_png,
+    encode_single_plate_png,
     find_ghostscript,
     infer_plate_display_rgb,
+    infer_spot_rgb_mupdf,
+    is_mupdf_spot_available,
     is_white_ink_name,
+    render_rect_plates_mupdf,
     render_separations,
-    render_single_plate_layer,
     sample_ink_values,
 )
 from ..report import build_report_pdf
@@ -46,9 +50,9 @@ from ..sim import (
     get_preset_store,
     prepare_viewport_sim,
     prepare_world_tiles,
-    render_base_sim_layer,
+    render_base_sim_layer_png,
     render_viewport_sim,
-    render_world_tile_layer,
+    render_world_tile_layer_png,
 )
 from ..testdata import generate_package_sample
 from PIL import Image
@@ -78,7 +82,61 @@ class JobState:
     )
     sim_tile_cache: SimTileCache = field(default_factory=SimTileCache)
     base_sim_png_cache: OrderedDict[tuple, bytes] = field(default_factory=OrderedDict)
+    base_sim_slice_cache: OrderedDict[tuple, Any] = field(default_factory=OrderedDict)
     base_sim_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _parse_plate_list(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    if raw == "":
+        return []
+    return [p for p in raw.split(",") if p]
+
+
+def _parse_neg_boxes(raw: str | None) -> list[tuple[float, float, float, float]]:
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+        if not isinstance(items, list):
+            return []
+        return [
+            (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+            for b in items
+            if isinstance(b, (list, tuple)) and len(b) == 4
+        ]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _build_sim_params(
+    min_line_v_mm: float,
+    min_line_h_mm: float,
+    min_knockout_v_mm: float,
+    min_knockout_h_mm: float,
+    gain_v_mm: float,
+    gain_h_mm: float,
+    bleed_strength: float,
+) -> SimParams:
+    return SimParams(
+        min_line_v_mm=min_line_v_mm,
+        min_line_h_mm=min_line_h_mm,
+        min_knockout_v_mm=min_knockout_v_mm,
+        min_knockout_h_mm=min_knockout_h_mm,
+        gain_v_mm=gain_v_mm,
+        gain_h_mm=gain_h_mm,
+        bleed_strength=bleed_strength,
+    ).clamped()
+
+
+def _plate_display_rgb(inks: dict[str, InkInfo], pname: str) -> tuple[int, int, int]:
+    info = inks.get(pname)
+    if info is not None:
+        return info.display_rgb
+    if is_white_ink_name(pname):
+        return (255, 255, 255)
+    return (160, 160, 160)
 
 
 class RunChecksRequest(BaseModel):
@@ -186,40 +244,67 @@ def create_app(
             eff_dpi = max(72, min(280, int((base_cap_px * 25.4) / long_mm)))
 
             covs: dict[str, np.ndarray] = {}
-            gs = find_ghostscript()
-            if gs is not None:
-                spots = [i.name for i in job.doc.inks.values() if i.kind == "spot"]
+            # 1) 最速 C ネイティブ MuPDF マルチ版セパレーション（Ghostscript 起動ゼロ）
+            if is_mupdf_spot_available():
                 try:
-                    sep = render_separations(
-                        job.pdf_path,
-                        job.work_dir / "seps",
-                        page_index=page_idx,
-                        dpi=eff_dpi,
-                        overprint=True,
-                        known_spots=spots,
-                    )
-                    job.separations[(page_idx, eff_dpi, True)] = sep
-                    for pname, tif_path in sep.plate_paths.items():
-                        # Ghostscript が実際に分離した未知の特色版（白版・スミ 等）を自動で doc.inks に登録
+                    covs, (bw, bh) = render_rect_plates_mupdf(job.pdf_path, page_idx, float(eff_dpi))
+                    for pname in covs:
                         if pname not in job.doc.inks:
-                            rgb = infer_plate_display_rgb(sep, pname, job.doc.inks)
                             kind = "process" if pname in PROCESS_INKS else "spot"
+                            if kind == "spot":
+                                rgb = (
+                                    (255, 255, 255)
+                                    if is_white_ink_name(pname)
+                                    else infer_spot_rgb_mupdf(job.pdf_path, page_idx, pname, covs)
+                                )
+                            else:
+                                rgb = (160, 160, 160)
                             job.doc.inks[pname] = InkInfo(pname, kind, rgb)
                         elif job.doc.inks[pname].kind == "spot":
                             if is_white_ink_name(pname):
                                 job.doc.inks[pname] = InkInfo(pname, "spot", (255, 255, 255))
                             elif job.doc.inks[pname].display_rgb == (128, 128, 128):
-                                rgb = infer_plate_display_rgb(sep, pname, {})
+                                rgb = infer_spot_rgb_mupdf(job.pdf_path, page_idx, pname, covs)
                                 job.doc.inks[pname] = InkInfo(pname, "spot", rgb)
-                        with Image.open(tif_path) as im:
-                            arr = 255 - np.asarray(im.convert("L"), dtype=np.uint8)
-                        covs[pname] = arr
-                    job.base_plate_size[page_idx] = (sep.width_px, sep.height_px)
+                    job.base_plate_size[page_idx] = (bw, bh)
                 except Exception:  # noqa: BLE001
                     covs = {}
 
+            # 2) フォールバック: Ghostscript tiffsep
             if not covs:
-                # Ghostscript 非搭載または失敗時は PyMuPDF csCMYK で全4版を抽出（RGBも自動CMYK分解）
+                gs = find_ghostscript()
+                if gs is not None:
+                    spots = [i.name for i in job.doc.inks.values() if i.kind == "spot"]
+                    try:
+                        sep = render_separations(
+                            job.pdf_path,
+                            job.work_dir / "seps",
+                            page_index=page_idx,
+                            dpi=eff_dpi,
+                            overprint=True,
+                            known_spots=spots,
+                        )
+                        job.separations[(page_idx, eff_dpi, True)] = sep
+                        for pname, tif_path in sep.plate_paths.items():
+                            if pname not in job.doc.inks:
+                                rgb = infer_plate_display_rgb(sep, pname, job.doc.inks)
+                                kind = "process" if pname in PROCESS_INKS else "spot"
+                                job.doc.inks[pname] = InkInfo(pname, kind, rgb)
+                            elif job.doc.inks[pname].kind == "spot":
+                                if is_white_ink_name(pname):
+                                    job.doc.inks[pname] = InkInfo(pname, "spot", (255, 255, 255))
+                                elif job.doc.inks[pname].display_rgb == (128, 128, 128):
+                                    rgb = infer_plate_display_rgb(sep, pname, {})
+                                    job.doc.inks[pname] = InkInfo(pname, "spot", rgb)
+                            with Image.open(tif_path) as im:
+                                arr = 255 - np.asarray(im.convert("L"), dtype=np.uint8)
+                            covs[pname] = arr
+                        job.base_plate_size[page_idx] = (sep.width_px, sep.height_px)
+                    except Exception:  # noqa: BLE001
+                        covs = {}
+
+            # 3) 最終フォールバック: PyMuPDF csCMYK
+            if not covs:
                 with pymupdf.open(job.pdf_path) as src:
                     pix = src[page_idx].get_pixmap(dpi=eff_dpi, colorspace=pymupdf.csCMYK, alpha=False)
                     cmyk = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 4)
@@ -232,7 +317,7 @@ def create_app(
 
     def _create_job_from_file(file_path: Path, original_name: str, work_dir: Path) -> JobState:
         try:
-            doc = load(file_path, original_name)
+            doc = load(file_path, original_name, parse_vectors=False)
         except IngestError as e:
             raise HTTPException(
                 status_code=422,
@@ -443,7 +528,7 @@ def create_app(
                 pix = src[page_idx].get_pixmap(dpi=eff_dpi, alpha=False)
                 return Response(content=pix.tobytes("png"), media_type="image/png")
 
-        enabled = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
+        enabled = _parse_plate_list(plates)
         has_spots = any(i.kind == "spot" for i in job.doc.inks.values())
 
         # 特色版がない（CMYK / RGB データ）または Ghostscript 非搭載環境は PyMuPDF csCMYK で高速分版
@@ -554,10 +639,8 @@ def create_app(
         cx1 = max(cx0 + 0.2, min(pg.width_mm, x1))
         cy1 = max(cy0 + 0.2, min(pg.height_mm, y1))
 
-        enabled_plates = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
-        target_sim_plates = (
-            None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
-        )
+        enabled_plates = _parse_plate_list(plates)
+        target_sim_plates = _parse_plate_list(sim_plates)
 
         # 全版カラーの元データ表示のみ PyMuPDF 直接クロップの超高速パスを使用
         if mode == "before" and enabled_plates is None and not mono:
@@ -569,26 +652,11 @@ def create_app(
                 pix = src[page_idx].get_pixmap(clip=clip, dpi=dpi, alpha=False)
                 return Response(content=pix.tobytes("png"), media_type="image/png")
 
-        sim_params = SimParams(
-            min_line_v_mm=min_line_v_mm,
-            min_line_h_mm=min_line_h_mm,
-            min_knockout_v_mm=min_knockout_v_mm,
-            min_knockout_h_mm=min_knockout_h_mm,
-            gain_v_mm=gain_v_mm,
-            gain_h_mm=gain_h_mm,
-            bleed_strength=bleed_strength,
-        ).clamped()
-
-        parsed_neg: list[tuple[float, float, float, float]] = []
-        if neg_boxes:
-            try:
-                raw_boxes = json.loads(neg_boxes)
-                if isinstance(raw_boxes, list):
-                    for b in raw_boxes:
-                        if isinstance(b, (list, tuple)) and len(b) == 4:
-                            parsed_neg.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
-            except Exception:
-                parsed_neg = []
+        sim_params = _build_sim_params(
+            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
+            gain_v_mm, gain_h_mm, bleed_strength,
+        )
+        parsed_neg = _parse_neg_boxes(neg_boxes)
 
         out_rgb, used_dpi, is_overview = render_viewport_sim(
             pdf_path=job.pdf_path,
@@ -610,11 +678,9 @@ def create_app(
             mono=mono,
         )
 
-        ok, enc = cv2.imencode(".png", cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if not ok:
-            raise HTTPException(status_code=500, detail="シミュレーション画像のエンコードに失敗しました。")
+        png_bytes = encode_fast_png(out_rgb, color_type=2)
         return Response(
-            content=enc.tobytes(),
+            content=png_bytes,
             media_type="image/png",
             headers={
                 "X-Sim-Dpi": str(int(round(used_dpi))),
@@ -637,22 +703,13 @@ def create_app(
         w, h = job.base_plate_size.get(page_idx, (16, 16))
         cov_u8 = covs.get(plate)
         if cov_u8 is None:
-            rgb = np.full((h, w, 3), 255, dtype=np.uint8)
+            png_bytes = encode_single_plate_png(np.zeros((h, w), dtype=np.uint8), (255, 255, 255), mono=mono)
         else:
-            info = job.doc.inks.get(plate)
-            if info is not None:
-                disp_rgb = info.display_rgb
-            elif is_white_ink_name(plate):
-                disp_rgb = (255, 255, 255)
-            else:
-                disp_rgb = (160, 160, 160)
-            rgb = render_single_plate_layer(cov_u8, disp_rgb, mono=mono)
+            disp_rgb = _plate_display_rgb(job.doc.inks, plate)
+            png_bytes = encode_single_plate_png(cov_u8, disp_rgb, mono=mono)
 
-        ok, enc = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if not ok:
-            raise HTTPException(status_code=500, detail="版レイヤーのエンコードに失敗しました。")
         return Response(
-            content=enc.tobytes(),
+            content=png_bytes,
             media_type="image/png",
             headers={"Cache-Control": "public, max-age=3600"},
         )
@@ -682,29 +739,13 @@ def create_app(
         covs = _ensure_base_plates(job, page_idx)
         pg = job.doc.pages[page_idx]
 
-        sim_params = SimParams(
-            min_line_v_mm=min_line_v_mm,
-            min_line_h_mm=min_line_h_mm,
-            min_knockout_v_mm=min_knockout_v_mm,
-            min_knockout_h_mm=min_knockout_h_mm,
-            gain_v_mm=gain_v_mm,
-            gain_h_mm=gain_h_mm,
-            bleed_strength=bleed_strength,
-        ).clamped()
-
-        parsed_neg: list[tuple[float, float, float, float]] = []
-        if neg_boxes:
-            try:
-                raw_boxes = json.loads(neg_boxes)
-                if isinstance(raw_boxes, list):
-                    for b in raw_boxes:
-                        if isinstance(b, (list, tuple)) and len(b) == 4:
-                            parsed_neg.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
-            except Exception:
-                parsed_neg = []
-
-        enabled_list = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
-        sim_list = None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
+        sim_params = _build_sim_params(
+            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
+            gain_v_mm, gain_h_mm, bleed_strength,
+        )
+        parsed_neg = _parse_neg_boxes(neg_boxes)
+        enabled_list = _parse_plate_list(plates)
+        sim_list = _parse_plate_list(sim_plates)
 
         cache_key = (
             page_idx,
@@ -732,7 +773,7 @@ def create_app(
                     headers={"Cache-Control": "public, max-age=3600"},
                 )
 
-        rgb = render_base_sim_layer(
+        png_bytes = render_base_sim_layer_png(
             base_covs=covs,
             page_w_mm=pg.width_mm,
             page_h_mm=pg.height_mm,
@@ -744,11 +785,10 @@ def create_app(
             enabled_plates=enabled_list,
             sim_plates=sim_list,
             mono=mono,
+            page_idx=page_idx,
+            sim_slice_cache=job.base_sim_slice_cache,
+            sim_slice_lock=job.base_sim_lock,
         )
-        ok, enc = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if not ok:
-            raise HTTPException(status_code=500, detail="広域シミュ版レイヤーのエンコードに失敗しました。")
-        png_bytes = enc.tobytes()
         with job.base_sim_lock:
             job.base_sim_png_cache[cache_key] = png_bytes
             job.base_sim_png_cache.move_to_end(cache_key)
@@ -795,30 +835,12 @@ def create_app(
             except ValueError:
                 continue
 
-        sim_params = SimParams(
-            min_line_v_mm=min_line_v_mm,
-            min_line_h_mm=min_line_h_mm,
-            min_knockout_v_mm=min_knockout_v_mm,
-            min_knockout_h_mm=min_knockout_h_mm,
-            gain_v_mm=gain_v_mm,
-            gain_h_mm=gain_h_mm,
-            bleed_strength=bleed_strength,
-        ).clamped()
-
-        parsed_neg: list[tuple[float, float, float, float]] = []
-        if neg_boxes:
-            try:
-                raw_boxes = json.loads(neg_boxes)
-                if isinstance(raw_boxes, list):
-                    for b in raw_boxes:
-                        if isinstance(b, (list, tuple)) and len(b) == 4:
-                            parsed_neg.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
-            except Exception:
-                parsed_neg = []
-
-        target_sim_plates = (
-            None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
+        sim_params = _build_sim_params(
+            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
+            gain_v_mm, gain_h_mm, bleed_strength,
         )
+        parsed_neg = _parse_neg_boxes(neg_boxes)
+        target_sim_plates = _parse_plate_list(sim_plates)
 
         def _on_tile_progress(percent: int, stage: str) -> None:
             with job.progress_lock:
@@ -839,6 +861,7 @@ def create_app(
                 mode=mode,
                 sim_plates=target_sim_plates,
                 progress_cb=_on_tile_progress,
+                base_plate_covs=job.base_plate_covs.get(page_idx),
             )
             with job.progress_lock:
                 job.tile_progress = {"running": False, "percent": 85, "stage": "render"}
@@ -876,33 +899,15 @@ def create_app(
             raise HTTPException(status_code=404, detail="ページが存在しません。")
         pg = job.doc.pages[page_idx]
 
-        sim_params = SimParams(
-            min_line_v_mm=min_line_v_mm,
-            min_line_h_mm=min_line_h_mm,
-            min_knockout_v_mm=min_knockout_v_mm,
-            min_knockout_h_mm=min_knockout_h_mm,
-            gain_v_mm=gain_v_mm,
-            gain_h_mm=gain_h_mm,
-            bleed_strength=bleed_strength,
-        ).clamped()
-
-        parsed_neg: list[tuple[float, float, float, float]] = []
-        if neg_boxes:
-            try:
-                raw_boxes = json.loads(neg_boxes)
-                if isinstance(raw_boxes, list):
-                    for b in raw_boxes:
-                        if isinstance(b, (list, tuple)) and len(b) == 4:
-                            parsed_neg.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
-            except Exception:
-                parsed_neg = []
-
-        enabled_list = None if plates is None else ([p for p in plates.split(",") if p] if plates != "" else [])
-        target_sim_plates = (
-            None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
+        sim_params = _build_sim_params(
+            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
+            gain_v_mm, gain_h_mm, bleed_strength,
         )
+        parsed_neg = _parse_neg_boxes(neg_boxes)
+        enabled_list = _parse_plate_list(plates)
+        target_sim_plates = _parse_plate_list(sim_plates)
 
-        rgb = render_world_tile_layer(
+        png_bytes = render_world_tile_layer_png(
             pdf_path=job.pdf_path,
             page_idx=page_idx,
             page_w_mm=pg.width_mm,
@@ -918,12 +923,10 @@ def create_app(
             sim_plates=target_sim_plates,
             mono=mono,
             max_px=max_px,
+            base_plate_covs=job.base_plate_covs.get(page_idx),
         )
-        ok, enc = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if not ok:
-            raise HTTPException(status_code=500, detail="ワールドタイルのエンコードに失敗しました。")
         return Response(
-            content=enc.tobytes(),
+            content=png_bytes,
             media_type="image/png",
             headers={"Cache-Control": "public, max-age=3600"},
         )
@@ -960,30 +963,12 @@ def create_app(
         cx1 = max(cx0 + 0.2, min(pg.width_mm, x1))
         cy1 = max(cy0 + 0.2, min(pg.height_mm, y1))
 
-        sim_params = SimParams(
-            min_line_v_mm=min_line_v_mm,
-            min_line_h_mm=min_line_h_mm,
-            min_knockout_v_mm=min_knockout_v_mm,
-            min_knockout_h_mm=min_knockout_h_mm,
-            gain_v_mm=gain_v_mm,
-            gain_h_mm=gain_h_mm,
-            bleed_strength=bleed_strength,
-        ).clamped()
-
-        parsed_neg: list[tuple[float, float, float, float]] = []
-        if neg_boxes:
-            try:
-                raw_boxes = json.loads(neg_boxes)
-                if isinstance(raw_boxes, list):
-                    for b in raw_boxes:
-                        if isinstance(b, (list, tuple)) and len(b) == 4:
-                            parsed_neg.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
-            except Exception:
-                parsed_neg = []
-
-        target_sim_plates = (
-            None if sim_plates is None else ([p for p in sim_plates.split(",") if p] if sim_plates != "" else [])
+        sim_params = _build_sim_params(
+            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
+            gain_v_mm, gain_h_mm, bleed_strength,
         )
+        parsed_neg = _parse_neg_boxes(neg_boxes)
+        target_sim_plates = _parse_plate_list(sim_plates)
 
         def _on_tile_progress(percent: int, stage: str) -> None:
             with job.progress_lock:
