@@ -18,23 +18,52 @@ CMYK_NAMES = ("Cyan", "Magenta", "Yellow", "Black")
 ALL_INKS = "__ALL__"  # Separation /All（レジストレーション）
 
 
+def _decode_bytes_safe(raw: bytes) -> str:
+    for enc in ("utf-8", "cp932", "euc_jp", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
 def name_str(n) -> str:
-    s = str(n)
-    if s.startswith("/"):
-        s = s[1:]
-    # pikepdf は #xx を復号済み。UTF-8 / Shift-JIS(CP932) の特色名が latin-1 で解釈された場合を補正
+    if isinstance(n, pikepdf.Name):
+        raw = bytes(n)
+        if raw.startswith(b"/"):
+            raw = raw[1:]
+        s = _decode_bytes_safe(raw)
+    else:
+        try:
+            s = str(n)
+        except UnicodeDecodeError:
+            raw = bytes(n)
+            if raw.startswith(b"/"):
+                raw = raw[1:]
+            s = _decode_bytes_safe(raw)
+        if s.startswith("/"):
+            s = s[1:]
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in s):
+        s = _decode_bytes_safe(s.encode("utf-8", "surrogateescape"))
+    # UTF-8 / Shift-JIS(CP932) の特色名が latin-1 で解釈された場合を補正
+    if any(0x80 <= ord(ch) <= 0xFF for ch in s) and all(ord(ch) <= 0xFF for ch in s):
+        try:
+            b = s.encode("latin-1")
+            for enc in ("utf-8", "cp932"):
+                try:
+                    s2 = b.decode(enc)
+                    if s2 != s:
+                        s = s2
+                        break
+                except UnicodeDecodeError:
+                    continue
+        except UnicodeEncodeError:
+            pass
     try:
-        b = s.encode("latin-1")
-        for enc in ("utf-8", "cp932"):
-            try:
-                s2 = b.decode(enc)
-                if s2 != s:
-                    return s2
-            except UnicodeDecodeError:
-                continue
+        s.encode("utf-8")
+        return s
     except UnicodeEncodeError:
-        pass
-    return s
+        return s.encode("utf-8", "replace").decode("utf-8")
 
 
 def cmyk_to_rgb(c, m, y, k) -> tuple[int, int, int]:
@@ -196,9 +225,24 @@ class ColorSpaceResolver:
                 if n in CMYK_NAMES or n in ("None", "All"):
                     continue
                 rgb = None
-                if colorants is not None and ("/" + n) in colorants:
-                    sub = self.resolve(colorants["/" + n], resources)
-                    rgb = sub.spot_display.get(n)
+                if colorants is not None:
+                    sub_obj = None
+                    try:
+                        if ("/" + n) in colorants:
+                            sub_obj = colorants["/" + n]
+                    except Exception:  # noqa: BLE001
+                        sub_obj = None
+                    if sub_obj is None:
+                        try:
+                            for ck, cv in colorants.items():
+                                if name_str(ck) == n:
+                                    sub_obj = cv
+                                    break
+                        except Exception:  # noqa: BLE001
+                            sub_obj = None
+                    if sub_obj is not None:
+                        sub = self.resolve(sub_obj, resources)
+                        rgb = sub.spot_display.get(n)
                 if rgb is None:
                     unit = [1.0 if j == i else 0.0 for j in range(len(names))]
                     rgb = self._display(alt, functions.evaluate(arr[3], unit))

@@ -90,6 +90,28 @@ def _is_esko(pdf: pikepdf.Pdf, producer: str, creator: str) -> bool:
     return False
 
 
+def _safe_docinfo_str(val) -> str:
+    if val is None:
+        return ""
+    try:
+        s = str(val)
+    except UnicodeDecodeError:
+        raw = bytes(val)
+        for enc in ("utf-8", "cp932", "latin-1"):
+            try:
+                s = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            s = raw.decode("utf-8", "replace")
+    try:
+        s.encode("utf-8")
+        return s
+    except UnicodeEncodeError:
+        return s.encode("utf-8", "replace").decode("utf-8")
+
+
 def detect(path: Path, original_name: str) -> DetectResult:
     with open(path, "rb") as f:
         head = f.read(1024)
@@ -115,8 +137,8 @@ def detect(path: Path, original_name: str) -> DetectResult:
         return DetectResult("unsupported", f"PDFとして読み込めませんでした: {e}")
 
     with pdf:
-        producer = str(pdf.docinfo.get("/Producer", "")) if pdf.docinfo else ""
-        creator = str(pdf.docinfo.get("/Creator", "")) if pdf.docinfo else ""
+        producer = _safe_docinfo_str(pdf.docinfo.get("/Producer")) if pdf.docinfo else ""
+        creator = _safe_docinfo_str(pdf.docinfo.get("/Creator")) if pdf.docinfo else ""
         is_ai = ext == ".ai" or _is_illustrator(pdf)
         if is_ai:
             text = _page_text(path)

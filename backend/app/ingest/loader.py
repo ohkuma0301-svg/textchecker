@@ -48,6 +48,38 @@ def _box(page_obj, key: str, base, fallback=None):
     )
 
 
+def _safe_text(obj, default: str = "") -> str:
+    if obj is None:
+        return default
+    try:
+        s = str(obj)
+    except UnicodeDecodeError:
+        raw = bytes(obj)
+        for enc in ("utf-8", "cp932", "euc_jp", "latin-1"):
+            try:
+                s = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            s = raw.decode("utf-8", "replace")
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in s):
+        raw = s.encode("utf-8", "surrogateescape")
+        for enc in ("utf-8", "cp932", "euc_jp", "latin-1"):
+            try:
+                s = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            s = raw.decode("utf-8", "replace")
+    try:
+        s.encode("utf-8")
+        return s
+    except UnicodeEncodeError:
+        return s.encode("utf-8", "replace").decode("utf-8")
+
+
 def _layers(pdf: pikepdf.Pdf) -> list[Layer]:
     ocp = pdf.Root.get("/OCProperties")
     if ocp is None:
@@ -58,7 +90,7 @@ def _layers(pdf: pikepdf.Pdf) -> list[Layer]:
         off = {o.objgen for o in d["/OFF"]}
     out = []
     for ocg in ocp.get("/OCGs", []):
-        name = str(ocg.get("/Name", "?"))
+        name = _safe_text(ocg.get("/Name"), "?")
         out.append(Layer(name=name, visible=ocg.objgen not in off))
     return out
 
@@ -83,8 +115,8 @@ def _live_text(path: Path, page_index: int, base) -> list[LiveTextSpan]:
                         LiveTextSpan(
                             page=page_index,
                             bbox=(min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])),
-                            text=text,
-                            font=span.get("font", ""),
+                            text=_safe_text(text),
+                            font=_safe_text(span.get("font", "")),
                         )
                     )
     return spans

@@ -17,6 +17,7 @@ import ctypes
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
 import threading
 
 import numpy as np
@@ -50,32 +51,55 @@ def is_mupdf_spot_available() -> bool:
     return bool(getattr(m, "FZ_ENABLE_SPOT_RENDERING", 0) == 1 and hasattr(m, "fz_page_separations"))
 
 
+_RE_PCT_HEX = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+def _sanitize_utf8(s: str) -> str:
+    """サロゲート文字等の UTF-8 エンコード不能文字を確実に除去・置換する。"""
+    try:
+        s.encode("utf-8")
+        return s
+    except UnicodeEncodeError:
+        return s.encode("utf-8", "replace").decode("utf-8")
+
+
+def _decode_raw_pdf_bytes(raw_bytes: bytes) -> str:
+    for enc in ("utf-8", "cp932", "euc_jp", "latin-1"):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", "replace")
+
+
 def decode_mupdf_plate_name(raw_name: str) -> str:
-    """MuPDF の `fz_separation_name` が返す文字列（生 CP932 / UTF-8 / latin-1 化バイト列）を復号する。"""
+    """MuPDF の `fz_separation_name` が返す文字列（surrogateescape 化 CP932 / UTF-8 / latin-1 / %XX）を復号する。"""
     if not raw_name:
         return raw_name
-    # MuPDF は PDF Name オブジェクトの生バイト列を latin-1 的に返すことがある
-    try:
-        raw_bytes = raw_name.encode("latin-1")
-        try:
-            decoded = raw_bytes.decode("utf-8")
-            if decoded != raw_name:
-                return decoded
-        except UnicodeDecodeError:
-            pass
-        try:
-            decoded = raw_bytes.decode("cp932")
-            if decoded != raw_name:
-                return decoded
-        except UnicodeDecodeError:
-            pass
-    except UnicodeEncodeError:
-        pass
+    # 1) PyMuPDF SWIG は PDF Name 内の非 UTF-8 バイト列（Illustrator の Shift-JIS/CP932 特色名等）を
+    #    UTF-8 surrogateescape（U+DC80..U+DCFF）で返すため、元バイト列へ戻してから CP932 等で復号する。
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw_name):
+        raw_bytes = raw_name.encode("utf-8", "surrogateescape")
+        return _sanitize_utf8(_decode_raw_pdf_bytes(raw_bytes))
 
-    # URL エンコード等が含まれる場合は既存 Ghostscript デコーダーへフォールバック
-    if "%" in raw_name:
-        return decode_gs_plate_name(raw_name)
-    return raw_name
+    # 2) 生バイト列が latin-1 として解釈された場合（全文字 <= 0xFF かつ 0x80..0xFF を含む）
+    if any(0x80 <= ord(ch) <= 0xFF for ch in raw_name) and all(ord(ch) <= 0xFF for ch in raw_name):
+        try:
+            raw_bytes = raw_name.encode("latin-1")
+            for enc in ("utf-8", "cp932"):
+                try:
+                    decoded = raw_bytes.decode(enc)
+                    if decoded != raw_name:
+                        return _sanitize_utf8(decoded)
+                except UnicodeDecodeError:
+                    continue
+        except UnicodeEncodeError:
+            pass
+
+    # 3) URL エンコード (%XX) が含まれる場合は既存 Ghostscript デコーダーへフォールバック
+    if _RE_PCT_HEX.search(raw_name):
+        return _sanitize_utf8(decode_gs_plate_name(raw_name))
+    return _sanitize_utf8(raw_name)
 
 
 def _file_cache_key(pdf_path: Path, page_idx: int) -> tuple[str, int, int, int]:
@@ -216,8 +240,8 @@ def render_rect_plates_mupdf(
             enabled_spot_names: list[str] = []
             if active_plates_hint is not None and entry.spot_names:
                 for i, sname in enumerate(entry.spot_names):
-                    if sname in active_plates_hint:
-                        m.fz_set_separation_behavior(seps := entry.seps, i, m.FZ_SEPARATION_SPOT)
+                    if sname in ("All", "None") or sname in active_plates_hint:
+                        m.fz_set_separation_behavior(entry.seps, i, m.FZ_SEPARATION_SPOT)
                         enabled_spot_names.append(sname)
                     else:
                         m.fz_set_separation_behavior(entry.seps, i, m.FZ_SEPARATION_DISABLED)
