@@ -19,8 +19,8 @@ from ..model import (
 )
 from ..pdf.colorspace import ALL_INKS, PROCESS_DISPLAY, ColorSpaceResolver
 from ..pdf.interpreter import ContentInterpreter, apply, display_matrix
-from ..render.mupdf_sep import extract_page_spot_names, is_mupdf_spot_available
-from .detect import DetectResult, detect
+from ..render.mupdf_sep import extract_page_spots_and_live_text, is_mupdf_spot_available
+from .detect import DetectResult, detect_from_pdf, detect_header
 
 # 高速ストリームスキャン用正規表現（parse_vectors=False 時）
 _RE_RGB_OP = re.compile(rb"(?:^|[\s\x00-\x20])(?:rg|RG)(?=[\s\x00-\x20/\[(]|$)")
@@ -95,30 +95,29 @@ def _layers(pdf: pikepdf.Pdf) -> list[Layer]:
     return out
 
 
-def _live_text(path: Path, page_index: int, base) -> list[LiveTextSpan]:
+def _live_text(doc: pymupdf.Document, page_index: int, base) -> list[LiveTextSpan]:
     """PyMuPDF でライブテキスト（アウトライン化されていない文字）を検出する。"""
     spans: list[LiveTextSpan] = []
-    with pymupdf.open(path) as doc:
-        page = doc[page_index]
-        inv = ~page.transformation_matrix  # MuPDF 座標 → PDF ユーザー空間
-        d = page.get_text("dict")
-        for block in d.get("blocks", []):
-            for line in block.get("lines", []):
-                for span in line.get("spans", []):
-                    text = span.get("text", "").strip()
-                    if not text:
-                        continue
-                    r = pymupdf.Rect(span["bbox"]) * inv
-                    p0 = apply(base, r.x0, r.y0)
-                    p1 = apply(base, r.x1, r.y1)
-                    spans.append(
-                        LiveTextSpan(
-                            page=page_index,
-                            bbox=(min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])),
-                            text=_safe_text(text),
-                            font=_safe_text(span.get("font", "")),
-                        )
+    page = doc[page_index]
+    inv = ~page.transformation_matrix  # MuPDF 座標 → PDF ユーザー空間
+    d = page.get_text("dict")
+    for block in d.get("blocks", []):
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                text = span.get("text", "").strip()
+                if not text:
+                    continue
+                r = pymupdf.Rect(span["bbox"]) * inv
+                p0 = apply(base, r.x0, r.y0)
+                p1 = apply(base, r.x1, r.y1)
+                spans.append(
+                    LiveTextSpan(
+                        page=page_index,
+                        bbox=(min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])),
+                        text=_safe_text(text),
+                        font=_safe_text(span.get("font", "")),
                     )
+                )
     return spans
 
 
@@ -267,58 +266,97 @@ def _fast_scan_page_signals(
 
 
 def load(path: Path, original_name: str, *, parse_vectors: bool = True) -> DocumentModel:
-    det = detect(path, original_name)
-    if det.kind in ("unsupported", "ai_no_pdf", "ai_legacy"):
-        raise IngestError(det)
+    head_res = detect_header(path, original_name)
+    if head_res is not None:
+        raise IngestError(head_res)
 
-    source_format = {"pdf": "pdf", "esko_pdf": "esko_pdf", "ai": "ai"}[det.kind]
-    doc = DocumentModel(source_name=original_name, source_format=source_format, producer=det.producer)  # type: ignore[arg-type]
-    resolver = ColorSpaceResolver()
-    spot_display: dict[str, tuple[int, int, int]] = {}
-    used_inks: set[str] = set()
-    transparency = False
-    unresolved = 0
-    mupdf_spots_ok = is_mupdf_spot_available()
+    try:
+        pdf = pikepdf.open(path)
+    except pikepdf.PasswordError:
+        raise IngestError(DetectResult("unsupported", "パスワード保護されたPDFは解析できません。"))
+    except Exception as e:  # noqa: BLE001
+        raise IngestError(DetectResult("unsupported", f"PDFとして読み込めませんでした: {e}"))
 
-    with pikepdf.open(path) as pdf:
-        doc.layers = _layers(pdf)
-        visited_xobjs: set[tuple[int, int]] = set()
-        visited_signal_xobjs: set[tuple[int, int]] = set()
-        for i, page in enumerate(pdf.pages):
-            _scan_resources_spots(page.obj.get("/Resources"), resolver, spot_display, visited_xobjs)
-            media = [float(v) for v in page.obj.get("/MediaBox", [0, 0, 595, 842])]
-            rotate = int(page.obj.get("/Rotate", 0)) % 360
-            base = display_matrix((media[0], media[1], media[2], media[3]), rotate)
-            mb = _box(page.obj, "/MediaBox", base)
-            w = mb[2] - mb[0]
-            h = mb[3] - mb[1]
-            pg = Page(
-                index=i,
-                width_mm=w,
-                height_mm=h,
-                media_box=mb,
-                trim_box=_box(page.obj, "/TrimBox", base),
-                bleed_box=_box(page.obj, "/BleedBox", base),
-                rotate=rotate,
-            )
-            if parse_vectors:
-                res = ContentInterpreter(i, page, resolver).run()
-                pg.objects = res.objects
-                spot_display.update(res.spot_display)
-                used_inks |= res.used_inks
-                transparency |= res.uses_transparency
-                unresolved += res.unresolved_color_count
-            else:
-                u_cnt, t_flag = _fast_scan_page_signals(page.obj, visited_signal_xobjs)
-                unresolved += u_cnt
-                transparency |= t_flag
-                if mupdf_spots_ok:
+    with pdf:
+        det = detect_from_pdf(pdf, path, original_name)
+        if det.kind in ("unsupported", "ai_no_pdf", "ai_legacy"):
+            raise IngestError(det)
+
+        source_format = {"pdf": "pdf", "esko_pdf": "esko_pdf", "ai": "ai"}[det.kind]
+        doc = DocumentModel(source_name=original_name, source_format=source_format, producer=det.producer)  # type: ignore[arg-type]
+        resolver = ColorSpaceResolver()
+        spot_display: dict[str, tuple[int, int, int]] = {}
+        used_inks: set[str] = set()
+        transparency = False
+        unresolved = 0
+        mupdf_spots_ok = is_mupdf_spot_available()
+
+        mupdf_doc: pymupdf.Document | None = None
+        try:
+            doc.layers = _layers(pdf)
+            visited_xobjs: set[tuple[int, int]] = set()
+            visited_signal_xobjs: set[tuple[int, int]] = set()
+            for i, page in enumerate(pdf.pages):
+                _scan_resources_spots(page.obj.get("/Resources"), resolver, spot_display, visited_xobjs)
+                media = [float(v) for v in page.obj.get("/MediaBox", [0, 0, 595, 842])]
+                rotate = int(page.obj.get("/Rotate", 0)) % 360
+                base = display_matrix((media[0], media[1], media[2], media[3]), rotate)
+                mb = _box(page.obj, "/MediaBox", base)
+                w = mb[2] - mb[0]
+                h = mb[3] - mb[1]
+                pg = Page(
+                    index=i,
+                    width_mm=w,
+                    height_mm=h,
+                    media_box=mb,
+                    trim_box=_box(page.obj, "/TrimBox", base),
+                    bleed_box=_box(page.obj, "/BleedBox", base),
+                    rotate=rotate,
+                )
+                if parse_vectors:
+                    res = ContentInterpreter(i, page, resolver).run()
+                    pg.objects = res.objects
+                    spot_display.update(res.spot_display)
+                    used_inks |= res.used_inks
+                    transparency |= res.uses_transparency
+                    unresolved += res.unresolved_color_count
+                else:
+                    u_cnt, t_flag = _fast_scan_page_signals(page.obj, visited_signal_xobjs)
+                    unresolved += u_cnt
+                    transparency |= t_flag
+
+                if not parse_vectors and mupdf_spots_ok:
                     try:
-                        used_inks.update(extract_page_spot_names(path, i))
+                        # MuPDF の共有ページキャッシュをここで温め、特色名とライブテキストを 1 回で同時取得
+                        page_spots, raw_spans = extract_page_spots_and_live_text(path, i)
+                        used_inks.update(page_spots)
+                        pg.live_text = [
+                            LiveTextSpan(
+                                page=i,
+                                bbox=(
+                                    min(p0[0], p1[0]),
+                                    min(p0[1], p1[1]),
+                                    max(p0[0], p1[0]),
+                                    max(p0[1], p1[1]),
+                                ),
+                                text=_safe_text(txt),
+                                font=_safe_text(fnt),
+                            )
+                            for (bx0, by0, bx1, by1), txt, fnt in raw_spans
+                            for p0, p1 in ((apply(base, bx0, by0), apply(base, bx1, by1)),)
+                        ]
                     except Exception:  # noqa: BLE001
-                        pass
-            pg.live_text = _live_text(path, i, base)
-            doc.pages.append(pg)
+                        if mupdf_doc is None:
+                            mupdf_doc = pymupdf.open(path)
+                        pg.live_text = _live_text(mupdf_doc, i, base)
+                else:
+                    if mupdf_doc is None:
+                        mupdf_doc = pymupdf.open(path)
+                    pg.live_text = _live_text(mupdf_doc, i, base)
+                doc.pages.append(pg)
+        finally:
+            if mupdf_doc is not None:
+                mupdf_doc.close()
 
     # 版リスト: プロセス4色（使用の有無に関わらず）＋使用されている特色
     for n in PROCESS_INKS:

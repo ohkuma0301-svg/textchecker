@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 from pathlib import Path
 import threading
 from typing import Callable, Literal
@@ -25,11 +27,15 @@ from ..render import (
     encode_uniform_plate_png,
     encode_white_plate_png,
     find_ghostscript,
+    is_mupdf_spot_available,
+    is_white_ink_name,
     make_plate_lut,
+    render_rect_plates_mupdf,
 )
-from .engine import SIM_DPI, simulate_plate_coverage
+from .engine import SIM_DPI, cv2_single_thread_pool_guard, simulate_plate_coverage
 from .presets import SimParams
 from .tile_cache import (
+    BEFORE_TILE_DPI,
     MAX_EXACT_TILES,
     MAX_EXACT_TILES_GS,
     MAX_EXACT_TILES_GS_DESKTOP,
@@ -89,6 +95,7 @@ __all__ = [
     "render_viewport_sim",
     "render_world_tile_layer",
     "render_world_tile_layer_png",
+    "try_get_cached_world_tile_layer_png",
 ]
 
 
@@ -504,24 +511,130 @@ def prepare_world_tiles(
         _report(100, "done")
         return {"tiles": {}, "dpi": int(round(SIM_DPI))}
 
-    if any(tile_cache.get_raw(j[7]) is None for j in tile_jobs):
+    if any(
+        tile_cache.get_raw(j[7]) is None
+        and (mode != "before" or tile_cache.get_raw(("before_tile", page_idx, j[0], j[1])) is None)
+        for j in tile_jobs
+    ):
         _report(15, "separate")
 
-    raw_tiles_map = _ensure_exact_raw_tiles(
-        pdf_path=pdf_path,
-        page_idx=page_idx,
-        page_w_mm=page_w_mm,
-        page_h_mm=page_h_mm,
-        tile_jobs=tile_jobs,
-        known_spots=known_spots,
-        use_gs=use_gs,
-        tile_cache=tile_cache,
-        base_plate_covs=base_plate_covs,
-    )
+    if mode == "before" and is_mupdf_spot_available():
+        # 元データ／見当ズレ表示専用: 2400dpi raw_tile が未キャッシュなら余白ゼロ 1200dpi (1134px) で一括高速抽出
+        raw_tiles_map: dict[tuple, RawMultiPlateTile] = {}
+        missing_before: list[tuple[int, int, float, float, float, float, tuple, tuple]] = []
+        for j in tile_jobs:
+            tx, ty, _, _, _, _, _, raw_key = j
+            rt = tile_cache.get_raw(raw_key)
+            if rt is None:
+                rt = tile_cache.get_raw(("before_tile", page_idx, tx, ty))
+            if rt is not None:
+                raw_tiles_map[raw_key] = rt
+            else:
+                missing_before.append(j)
+
+        if missing_before:
+            # 2x2 スーパータイル単位で MuPDF C-native 1200dpi (padding 0mm) を一括描画
+            groups: dict[tuple[int, int], list[tuple]] = {}
+            for j in missing_before:
+                groups.setdefault((j[0] // 2, j[1] // 2), []).append(j)
+
+            for grp in groups.values():
+                ux0 = min(j[2] for j in grp)
+                uy0 = min(j[3] for j in grp)
+                ux1 = max(j[4] for j in grp)
+                uy1 = max(j[5] for j in grp)
+
+                grp_hint: set[str] | None = None
+                if base_plate_covs:
+                    grp_hint, _ = _compute_tile_hint_from_base_covs(
+                        base_plate_covs, page_w_mm, page_h_mm, ux0, uy0, ux1, uy1, safety_mm=0.5
+                    )
+                    if not grp_hint:
+                        scale = BEFORE_TILE_DPI / 25.4
+                        for tx, ty, tx0_mm, ty0_mm, tx1_mm, ty1_mm, _, raw_key in grp:
+                            tw = max(1, int(round((tx1_mm - tx0_mm) * scale)))
+                            th = max(1, int(round((ty1_mm - ty0_mm) * scale)))
+                            empty_rt = RawMultiPlateTile(
+                                height=th,
+                                width=tw,
+                                dpi=BEFORE_TILE_DPI,
+                                pad_box=(tx0_mm, ty0_mm, tx1_mm, ty1_mm),
+                                crop_box=(0, 0, tw, th),
+                                padded_plates={},
+                                before_crops={},
+                            )
+                            tile_cache.put_raw(("before_tile", page_idx, tx, ty), empty_rt)
+                            raw_tiles_map[raw_key] = empty_rt
+                        continue
+
+                try:
+                    batch_plates, (bw_px, bh_px) = render_rect_plates_mupdf(
+                        pdf_path,
+                        page_idx,
+                        BEFORE_TILE_DPI,
+                        clip_mm=(ux0, uy0, ux1, uy1),
+                        active_plates_hint=grp_hint,
+                        disable_aa=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    batch_plates = None
+                    bw_px = bh_px = 0
+
+                if batch_plates is None:
+                    fallback_map = _ensure_exact_raw_tiles(
+                        pdf_path=pdf_path,
+                        page_idx=page_idx,
+                        page_w_mm=page_w_mm,
+                        page_h_mm=page_h_mm,
+                        tile_jobs=grp,
+                        known_spots=known_spots,
+                        use_gs=use_gs,
+                        tile_cache=tile_cache,
+                        base_plate_covs=base_plate_covs,
+                    )
+                    raw_tiles_map.update(fallback_map)
+                    continue
+
+                b_span_x = max(ux1 - ux0, 1e-6)
+                b_span_y = max(uy1 - uy0, 1e-6)
+                for tx, ty, tx0_mm, ty0_mm, tx1_mm, ty1_mm, _, raw_key in grp:
+                    bx0 = max(0, min(bw_px - 1, int(round(((tx0_mm - ux0) / b_span_x) * bw_px))))
+                    by0 = max(0, min(bh_px - 1, int(round(((ty0_mm - uy0) / b_span_y) * bh_px))))
+                    bx1 = max(bx0 + 1, min(bw_px, int(round(((tx1_mm - ux0) / b_span_x) * bw_px))))
+                    by1 = max(by0 + 1, min(bh_px, int(round(((ty1_mm - uy0) / b_span_y) * bh_px))))
+                    crops: dict[str, np.ndarray | None] = {}
+                    for pname, full_cov in batch_plates.items():
+                        sub = full_cov[by0:by1, bx0:bx1]
+                        if int(cv2.minMaxLoc(sub)[1]) > 0:
+                            crops[pname] = np.ascontiguousarray(sub) if len(grp) > 1 else sub
+                    rt = RawMultiPlateTile(
+                        height=by1 - by0,
+                        width=bx1 - bx0,
+                        dpi=BEFORE_TILE_DPI,
+                        pad_box=(tx0_mm, ty0_mm, tx1_mm, ty1_mm),
+                        crop_box=(0, 0, bx1 - bx0, by1 - by0),
+                        padded_plates={},
+                        before_crops=crops,
+                    )
+                    tile_cache.put_raw(("before_tile", page_idx, tx, ty), rt)
+                    raw_tiles_map[raw_key] = rt
+    else:
+        raw_tiles_map = _ensure_exact_raw_tiles(
+            pdf_path=pdf_path,
+            page_idx=page_idx,
+            page_w_mm=page_w_mm,
+            page_h_mm=page_h_mm,
+            tile_jobs=tile_jobs,
+            known_spots=known_spots,
+            use_gs=use_gs,
+            tile_cache=tile_cache,
+            base_plate_covs=base_plate_covs,
+        )
     _report(50 if mode != "before" else 80, "simulate" if mode != "before" else "render")
 
     sim_tasks = []
     tiles_meta: dict[str, dict] = {}
+    used_dpi = BEFORE_TILE_DPI if (mode == "before" and is_mupdf_spot_available()) else SIM_DPI
     for tx, ty, tx0_mm, ty0_mm, tx1_mm, ty1_mm, local_neg, raw_key in tile_jobs:
         rt = raw_tiles_map.get(raw_key)
         active_here: list[str] = []
@@ -543,9 +656,58 @@ def prepare_world_tiles(
 
     if sim_tasks:
         _warm_sim_slices_parallel(tile_cache, sim_tasks, progress_cb=progress_cb, compute_haze=True)
+    elif mode == "before":
+        # before モードの単版 PNG を並列事前エンコード（1134px <= 1536px 時は resize 不要 & guard 不要）
+        pre_max_px = 1536
+        png_tasks: list[tuple[tuple, np.ndarray, int, int, tuple[int, int, int], bool]] = []
+        needs_resize = False
+        for tx, ty, _, _, _, _, _, raw_key in tile_jobs:
+            rt = raw_tiles_map.get(raw_key)
+            if rt is None:
+                continue
+            dst_h, dst_w = _scale_dims_to_max_px(rt.height, rt.width, pre_max_px)
+            eff_max_key = 0 if (dst_h == rt.height and dst_w == rt.width) else pre_max_px
+            if eff_max_key != 0:
+                needs_resize = True
+            for pname in all_ink_names:
+                cov = rt.before_crops.get(pname)
+                if cov is None:
+                    continue
+                disp_rgb = _plate_display_rgb(inks, pname)
+                is_mono = is_white_ink_name(pname) or disp_rgb == (255, 255, 255)
+                lkey = (page_idx, tx, ty, "before", pname, is_mono, eff_max_key)
+                if tile_cache.get_layer_png(lkey) is None:
+                    png_tasks.append((lkey, cov, dst_w, dst_h, disp_rgb, is_mono))
+
+        if png_tasks:
+            def _enc_tile_png(item: tuple[tuple, np.ndarray, int, int, tuple[int, int, int], bool]) -> tuple[tuple, bytes]:
+                lk, arr, dw, dh, rgb, is_mono = item
+                h0, w0 = arr.shape
+                min_v, max_v = cv2.minMaxLoc(arr)[:2]
+                if min_v == max_v:
+                    return lk, encode_uniform_plate_png(dh, dw, int(min_v), rgb, mono=is_mono)
+                if dw != w0 or dh != h0:
+                    interp = cv2.INTER_LINEAR if max(h0, w0) < max(dh, dw) * 2 else cv2.INTER_AREA
+                    arr = cv2.resize(arr, (dw, dh), interpolation=interp)
+                return lk, encode_single_plate_png(arr, rgb, mono=is_mono)
+
+            if len(png_tasks) > 1:
+                workers = min(4 if not needs_resize else 8, os.cpu_count() or 4, len(png_tasks))
+                if needs_resize:
+                    with cv2_single_thread_pool_guard(1):
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            for lk, png_bytes in pool.map(_enc_tile_png, png_tasks):
+                                tile_cache.put_layer_png(lk, png_bytes)
+                else:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for lk, png_bytes in pool.map(_enc_tile_png, png_tasks):
+                            tile_cache.put_layer_png(lk, png_bytes)
+            else:
+                lk, png_bytes = _enc_tile_png(png_tasks[0])
+                tile_cache.put_layer_png(lk, png_bytes)
 
     _report(85, "render")
-    return {"tiles": tiles_meta, "dpi": int(round(SIM_DPI))}
+    return {"tiles": tiles_meta, "dpi": int(round(used_dpi))}
 
 
 def render_world_tile_layer(
@@ -628,6 +790,33 @@ def render_world_tile_layer(
     if dst_w != rgb.shape[1] or dst_h != rgb.shape[0]:
         rgb = cv2.resize(rgb, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
     return rgb
+
+
+def try_get_cached_world_tile_layer_png(
+    tile_cache: SimTileCache,
+    page_idx: int,
+    tx: int,
+    ty: int,
+    mode: str,
+    inks: dict[str, InkInfo],
+    enabled_plates: list[str] | None,
+    mono: bool,
+    max_px: int,
+) -> bytes | None:
+    """`mode == "before"` 単版 PNG がキャッシュ済みならスレッドプール不要で即返す。"""
+    if mode != "before":
+        return None
+    all_ink_names = list(inks.keys()) if inks else list(PROCESS_INKS)
+    selected_plates = (
+        all_ink_names if enabled_plates is None else [p for p in enabled_plates if p in all_ink_names]
+    )
+    if len(selected_plates) != 1:
+        return None
+    pname = selected_plates[0]
+    cached_png = tile_cache.get_layer_png((page_idx, tx, ty, "before", pname, bool(mono), 0))
+    if cached_png is None:
+        cached_png = tile_cache.get_layer_png((page_idx, tx, ty, "before", pname, bool(mono), int(max_px)))
+    return cached_png
 
 
 def render_world_tile_layer_png(
@@ -717,9 +906,17 @@ def render_world_tile_layer_png(
             return encode_single_plate_png(np.zeros((16, 16), dtype=np.uint8), (255, 255, 255), mono=mono)
 
         pname = selected_plates[0]
+        if mode == "before":
+            # リサイズなし (eff_max_key=0) キャッシュを優先チェック（1200dpi=1134px <= 1536px で 100% ヒット）
+            cached_png = tile_cache.get_layer_png((page_idx, tx, ty, "before", pname, bool(mono), 0))
+            if cached_png is None:
+                cached_png = tile_cache.get_layer_png((page_idx, tx, ty, "before", pname, bool(mono), int(max_px)))
+            if cached_png is not None:
+                return cached_png
+
         disp_rgb = _plate_display_rgb(inks, pname)
         if not mono and disp_rgb == (255, 255, 255):
-            scale_px = SIM_DPI / 25.4
+            scale_px = (BEFORE_TILE_DPI if (mode == "before" and is_mupdf_spot_available()) else SIM_DPI) / 25.4
             h_est, w_est = _scale_dims_to_max_px(
                 max(1, int(round((tile_y1 - tile_y0) * scale_px))),
                 max(1, int(round((tile_x1 - tile_x0) * scale_px))),
@@ -736,13 +933,39 @@ def render_world_tile_layer_png(
             if b[2] > tile_x0 - 2.0 and b[0] < tile_x1 + 2.0 and b[3] > tile_y0 - 2.0 and b[1] < tile_y1 + 2.0
         )
         raw_key = ("raw_tile", page_idx, tx, ty)
-        raw_tile = tile_cache.get_or_compute_raw(
-            raw_key,
-            lambda: _extract_raw_rect_tile(
-                pdf_path, page_idx, page_w_mm, page_h_mm, tile_x0, tile_y0, tile_x1, tile_y1, SIM_DPI, known_spots,
-                base_plate_covs=base_plate_covs,
-            ),
-        )
+        if mode == "before" and is_mupdf_spot_available():
+            raw_tile = tile_cache.get_raw(raw_key)
+            if raw_tile is None:
+                raw_tile = tile_cache.get_raw(("before_tile", page_idx, tx, ty))
+            if raw_tile is None:
+                b_plates, (bw_px, bh_px) = render_rect_plates_mupdf(
+                    pdf_path,
+                    page_idx,
+                    BEFORE_TILE_DPI,
+                    clip_mm=(tile_x0, tile_y0, tile_x1, tile_y1),
+                    disable_aa=True,
+                )
+                crops = {
+                    pn: arr for pn, arr in b_plates.items() if int(cv2.minMaxLoc(arr)[1]) > 0
+                }
+                raw_tile = RawMultiPlateTile(
+                    height=bh_px,
+                    width=bw_px,
+                    dpi=BEFORE_TILE_DPI,
+                    pad_box=(tile_x0, tile_y0, tile_x1, tile_y1),
+                    crop_box=(0, 0, bw_px, bh_px),
+                    padded_plates={},
+                    before_crops=crops,
+                )
+                tile_cache.put_raw(("before_tile", page_idx, tx, ty), raw_tile)
+        else:
+            raw_tile = tile_cache.get_or_compute_raw(
+                raw_key,
+                lambda: _extract_raw_rect_tile(
+                    pdf_path, page_idx, page_w_mm, page_h_mm, tile_x0, tile_y0, tile_x1, tile_y1, SIM_DPI, known_spots,
+                    base_plate_covs=base_plate_covs,
+                ),
+            )
 
         cov_u8: np.ndarray | None
         if mode == "after" and pname in sim_plate_set:
@@ -767,16 +990,21 @@ def render_world_tile_layer_png(
         dst_h, dst_w = _scale_dims_to_max_px(h, w, max_px)
 
         if cov_u8 is None:
-            return encode_uniform_plate_png(dst_h, dst_w, 0, disp_rgb, mono=mono)
+            out_png = encode_uniform_plate_png(dst_h, dst_w, 0, disp_rgb, mono=mono)
+        else:
+            min_v, max_v, _, _ = cv2.minMaxLoc(cov_u8)
+            if min_v == max_v:
+                out_png = encode_uniform_plate_png(dst_h, dst_w, int(min_v), disp_rgb, mono=mono)
+            else:
+                if dst_w != w or dst_h != h:
+                    interp = cv2.INTER_LINEAR if max(h, w) < max(dst_w, dst_h) * 2 else cv2.INTER_AREA
+                    cov_u8 = cv2.resize(cov_u8, (dst_w, dst_h), interpolation=interp)
+                out_png = encode_single_plate_png(cov_u8, disp_rgb, mono=mono)
 
-        min_v, max_v, _, _ = cv2.minMaxLoc(cov_u8)
-        if min_v == max_v:
-            return encode_uniform_plate_png(dst_h, dst_w, int(min_v), disp_rgb, mono=mono)
-
-        if dst_w != w or dst_h != h:
-            interp = cv2.INTER_LINEAR if max(h, w) < max(dst_w, dst_h) * 2 else cv2.INTER_AREA
-            cov_u8 = cv2.resize(cov_u8, (dst_w, dst_h), interpolation=interp)
-        return encode_single_plate_png(cov_u8, disp_rgb, mono=mono)
+        if mode == "before":
+            eff_max_key = 0 if (dst_h == h and dst_w == w) else int(max_px)
+            tile_cache.put_layer_png((page_idx, tx, ty, "before", pname, bool(mono), eff_max_key), out_png)
+        return out_png
 
     if mode == "diff" and selected_plates:
         if tile_x1 <= tile_x0 or tile_y1 <= tile_y0:

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  analyzeRegistration,
   ApiError,
   buildBaseSimLayerUrl,
   buildPlateLayerUrl,
@@ -18,6 +17,8 @@ import { LeftPanel } from "./components/LeftPanel";
 import { PreviewCanvas } from "./components/PreviewCanvas";
 import { PreviewToolbar } from "./components/PreviewToolbar";
 import { RightPanel } from "./components/RightPanel";
+import { useBasePlateLayers } from "./hooks/useBasePlateLayers";
+import { useRegistration } from "./hooks/useRegistration";
 import { useViewport } from "./hooks/useViewport";
 import { useWorldTileCache } from "./hooks/useWorldTileCache";
 import {
@@ -32,10 +33,8 @@ import type {
   Finding,
   JobSummary,
   NegativeRegion,
-  PlateShifts,
   PreviewMode,
   PrintPreset,
-  RegViewMode,
   SimParams,
 } from "./types";
 import { isWhiteLikeInk } from "./utils/platePng";
@@ -90,21 +89,6 @@ export function App() {
 
   const [previewMode, setPreviewMode] = useState<PreviewMode>("before");
   const [splitRightMode, setSplitRightMode] = useState<"after" | "diff">("after");
-
-  // 見当ズレ（版ズレ）シミュレーター独立ステート（印刷シミュと完全分離）
-  const [regViewMode, setRegViewMode] = useState<RegViewMode>("highlight");
-  const [regMaxShiftMm, setRegMaxShiftMm] = useState<number>(0.2);
-  const [regShifts, setRegShifts] = useState<PlateShifts>({});
-  const [regLockedPlates, setRegLockedPlates] = useState<Record<string, boolean>>({});
-  const [regHighlightGaps, setRegHighlightGaps] = useState<boolean>(true);
-  const [regMinGapMm, setRegMinGapMm] = useState<number>(0.03);
-  const [regAnalyzing, setRegAnalyzing] = useState<boolean>(false);
-  const [regStale, setRegStale] = useState<boolean>(false);
-  const [regHasAnalyzed, setRegHasAnalyzed] = useState<boolean>(false);
-  const [regOverlayKey, setRegOverlayKey] = useState<string | null>(null);
-  const [regGapTiles, setRegGapTiles] = useState<string[]>([]);
-  const [regFindings, setRegFindings] = useState<Finding[]>([]);
-  const regAbortRef = useRef<AbortController | null>(null);
 
   const [enabledPlates, setEnabledPlates] = useState<Record<string, boolean>>({});
   const [simPlates, setSimPlates] = useState<Record<string, boolean>>({});
@@ -169,23 +153,41 @@ export function App() {
     return selected;
   }, [job, enabledPlates]);
 
-  const regStats = useMemo(() => {
-    let maxAxis = 0;
-    let maxMag = 0;
-    let shiftedCount = 0;
-    for (const [dx, dy] of Object.values(regShifts)) {
-      const ax = Math.max(Math.abs(dx), Math.abs(dy));
-      const mag = Math.hypot(dx, dy);
-      if (ax > maxAxis) maxAxis = ax;
-      if (mag > maxMag) maxMag = mag;
-      if (mag > 0.004) shiftedCount += 1;
-    }
-    return {
-      padMm: maxAxis > 0 ? maxAxis + 0.2 : 0,
-      maxMag,
-      shiftedCount,
-    };
-  }, [regShifts]);
+  const {
+    regViewMode,
+    regMaxShiftMm,
+    setRegMaxShiftMm,
+    regShifts,
+    regLockedPlates,
+    regHighlightGaps,
+    regMinGapMm,
+    regAnalyzing,
+    regStale,
+    regHasAnalyzed,
+    regOverlayKey,
+    regGapTiles,
+    regFindings,
+    regStats,
+    regNgCount,
+    regWarnCount,
+    resetForJob: resetRegForJob,
+    handleRandomizeReg,
+    handleResetReg,
+    handleUpdatePlateShift,
+    handleToggleLockPlate,
+    handleToggleRegHighlightGaps,
+    handleChangeRegViewMode,
+    handleChangeRegMinGapMm,
+    handleRunRegAnalyze,
+  } = useRegistration({
+    job,
+    pageIdx,
+    activePlateList,
+    t,
+    setStatusNote,
+    setUploadError,
+    setSelectedFindingId,
+  });
 
   const handleChangeAppMode = useCallback((next: AppMode) => {
     setAppMode(next);
@@ -289,24 +291,12 @@ export function App() {
       setEnabledPlates(nextPlates);
       setSimPlates(nextSimPlates);
       setPlateMono(false);
-      // 見当ズレ状態もリセット
-      regAbortRef.current?.abort();
-      regAbortRef.current = null;
-      const zeroShifts: PlateShifts = {};
-      for (const ink of summary.inks) zeroShifts[ink.name] = [0, 0];
-      setRegShifts(zeroShifts);
-      setRegLockedPlates({});
-      setRegFindings([]);
-      setRegOverlayKey(null);
-      setRegGapTiles([]);
-      setRegHasAnalyzed(false);
-      setRegStale(false);
-      setRegAnalyzing(false);
+      resetRegForJob(summary.inks);
       if (summary.pages[0]) {
         window.requestAnimationFrame(() => fitToStage(summary.pages[0], false));
       }
     },
-    [fitToStage, clearWorldTiles, resetTileStatus, setDraftNegBox, setRulerLine]
+    [fitToStage, clearWorldTiles, resetTileStatus, setDraftNegBox, setRulerLine, resetRegForJob]
   );
 
   const handleFile = useCallback(
@@ -579,184 +569,6 @@ export function App() {
     await cancelChecks(job.job_id);
   }, [job, t]);
 
-  // === 見当ズレ（版ズレ）操作ハンドラ ===
-  const executeRegAnalyze = useCallback(
-    async (
-      shiftsOverride?: PlateShifts,
-      minGapOverride?: number,
-      showZeroAlert = false
-    ) => {
-      if (!job) return;
-      const targetShifts = shiftsOverride ?? regShifts;
-      const targetMinGap = minGapOverride ?? regMinGapMm;
-      const hasAnyShift = Object.values(targetShifts).some(
-        ([dx, dy]) => Math.hypot(dx, dy) > 0.004
-      );
-      if (!hasAnyShift) {
-        regAbortRef.current?.abort();
-        regAbortRef.current = null;
-        setRegFindings([]);
-        setRegOverlayKey(null);
-        setRegGapTiles([]);
-        setRegHasAnalyzed(false);
-        setRegStale(false);
-        setRegAnalyzing(false);
-        if (showZeroAlert) setStatusNote(t.regZeroShiftNote);
-        return;
-      }
-
-      regAbortRef.current?.abort();
-      const ac = new AbortController();
-      regAbortRef.current = ac;
-      setRegAnalyzing(true);
-      setUploadError(null);
-      try {
-        const res = await analyzeRegistration(job.job_id, pageIdx, targetShifts, {
-          enabledPlates: activePlateList,
-          minGapMm: targetMinGap,
-          signal: ac.signal,
-        });
-        if (ac.signal.aborted) return;
-        setRegFindings(res.findings);
-        setRegOverlayKey(res.overlay_key);
-        setRegGapTiles(res.gap_tiles);
-        setRegHasAnalyzed(true);
-        setRegStale(false);
-        setSelectedFindingId(null);
-        const nNg = res.findings.filter((f) => f.severity === "NG").length;
-        const nWarn = res.findings.filter((f) => f.severity !== "NG").length;
-        setStatusNote(res.findings.length === 0 ? t.regNoGapsNote : t.regSummaryNote(nNg, nWarn));
-      } catch (e) {
-        if (e instanceof DOMException && e.name === "AbortError") return;
-        setUploadError(e instanceof Error ? e.message : String(e));
-      } finally {
-        if (regAbortRef.current === ac) {
-          regAbortRef.current = null;
-          setRegAnalyzing(false);
-        }
-      }
-    },
-    [job, pageIdx, regShifts, regMinGapMm, activePlateList, t]
-  );
-
-  const handleRandomizeReg = useCallback(() => {
-    if (!job || job.inks.length === 0) return;
-    const maxMm = Math.max(0, Math.min(5, regMaxShiftMm));
-    const next: PlateShifts = {};
-    for (const ink of job.inks) {
-      if (regLockedPlates[ink.name]) {
-        next[ink.name] = regShifts[ink.name] ?? [0, 0];
-      } else if (maxMm <= 0) {
-        next[ink.name] = [0, 0];
-      } else {
-        const theta = Math.random() * Math.PI * 2;
-        const r = maxMm * (0.35 + 0.65 * Math.random());
-        const dx = Math.round(Math.cos(theta) * r * 100) / 100;
-        const dy = Math.round(Math.sin(theta) * r * 100) / 100;
-        next[ink.name] = [dx, dy];
-      }
-    }
-    setRegShifts(next);
-    setRegOverlayKey(null);
-    setRegGapTiles([]);
-    setRegStale(true);
-    setStatusNote(null);
-    if (regHighlightGaps || regViewMode === "highlight") {
-      void executeRegAnalyze(next, regMinGapMm, false);
-    }
-  }, [
-    job,
-    regMaxShiftMm,
-    regLockedPlates,
-    regShifts,
-    regHighlightGaps,
-    regViewMode,
-    regMinGapMm,
-    executeRegAnalyze,
-  ]);
-
-  const handleResetReg = useCallback(() => {
-    regAbortRef.current?.abort();
-    regAbortRef.current = null;
-    const next: PlateShifts = {};
-    if (job) {
-      for (const ink of job.inks) next[ink.name] = [0, 0];
-    }
-    setRegShifts(next);
-    setRegFindings([]);
-    setRegOverlayKey(null);
-    setRegGapTiles([]);
-    setRegHasAnalyzed(false);
-    setRegStale(false);
-    setRegAnalyzing(false);
-    setSelectedFindingId(null);
-    setStatusNote(null);
-  }, [job]);
-
-  const handleUpdatePlateShift = useCallback((plate: string, axis: 0 | 1, mm: number) => {
-    const clamped = Math.round(Math.max(-5, Math.min(5, mm)) * 100) / 100;
-    setRegShifts((prev) => {
-      const cur = prev[plate] ?? [0, 0];
-      const nextPair: [number, number] = axis === 0 ? [clamped, cur[1]] : [cur[0], clamped];
-      return { ...prev, [plate]: nextPair };
-    });
-    setRegOverlayKey(null);
-    setRegGapTiles([]);
-    setRegStale(true);
-  }, []);
-
-  const handleToggleLockPlate = useCallback((plate: string) => {
-    setRegLockedPlates((prev) => ({ ...prev, [plate]: !prev[plate] }));
-  }, []);
-
-  const handleToggleRegHighlightGaps = useCallback(
-    (checked: boolean) => {
-      setRegHighlightGaps(checked);
-      setRegViewMode((m) => (m === "split" ? m : checked ? "highlight" : "shifted"));
-      if (checked && (regStale || !regOverlayKey) && regStats.shiftedCount > 0) {
-        void executeRegAnalyze(regShifts, regMinGapMm, false);
-      }
-    },
-    [regStale, regOverlayKey, regStats.shiftedCount, regShifts, regMinGapMm, executeRegAnalyze]
-  );
-
-  const handleChangeRegViewMode = useCallback(
-    (mode: RegViewMode) => {
-      setRegViewMode(mode);
-      if (mode === "highlight") {
-        setRegHighlightGaps(true);
-        if ((regStale || !regOverlayKey) && regStats.shiftedCount > 0) {
-          void executeRegAnalyze(regShifts, regMinGapMm, false);
-        }
-      } else if (mode === "shifted") {
-        setRegHighlightGaps(false);
-      }
-    },
-    [regStale, regOverlayKey, regStats.shiftedCount, regShifts, regMinGapMm, executeRegAnalyze]
-  );
-
-  const handleChangeRegMinGapMm = useCallback((mm: number) => {
-    setRegMinGapMm(mm);
-    setRegStale(true);
-  }, []);
-
-  const handleRunRegAnalyze = useCallback(() => {
-    void executeRegAnalyze(regShifts, regMinGapMm, true);
-  }, [executeRegAnalyze, regShifts, regMinGapMm]);
-
-  useEffect(() => {
-    // ページ切替時は前ページの白フチオーバーレイをクリア
-    regAbortRef.current?.abort();
-    regAbortRef.current = null;
-    setRegOverlayKey(null);
-    setRegGapTiles([]);
-    setRegFindings([]);
-    setRegHasAnalyzed(false);
-    setRegAnalyzing(false);
-    setRegStale(regStats.shiftedCount > 0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pageIdx]);
-
   const togglePlate = useCallback((name: string) => {
     setEnabledPlates((prev) => ({ ...prev, [name]: prev[name] === false }));
   }, []);
@@ -781,20 +593,16 @@ export function App() {
     setEnabledPlates(next);
   }, [job]);
 
-  const basePlateLayers = useMemo(() => {
-    if (!job) return [];
-    return job.inks.map((ink) => ({
-      name: ink.name,
-      colorUrl: buildPlateLayerUrl(job.job_id, pageIdx, ink.name, false),
-      monoUrl: buildPlateLayerUrl(job.job_id, pageIdx, ink.name, true),
-    }));
-  }, [job, pageIdx]);
+  const basePlateLayers = useBasePlateLayers(job, pageIdx);
 
   const baseSimPlateLayers = useMemo(() => {
     if (!job || appMode !== "print_sim" || previewMode === "before") return [];
     const simSet = new Set(simPlateList);
+    const baseByName = new Map(basePlateLayers.map((l) => [l.name, l]));
     return job.inks.map((ink) => {
       if (!simSet.has(ink.name)) {
+        const existing = baseByName.get(ink.name);
+        if (existing) return existing;
         return {
           name: ink.name,
           colorUrl: buildPlateLayerUrl(job.job_id, pageIdx, ink.name, false),
@@ -815,7 +623,7 @@ export function App() {
         }),
       };
     });
-  }, [job, appMode, pageIdx, previewMode, simParams, pageNegBoxes, simPlateList]);
+  }, [job, appMode, pageIdx, previewMode, simParams, pageNegBoxes, simPlateList, basePlateLayers]);
 
   // 広域差分マーク（版別の透過 PNG。版 ON/OFF やカラー/モノクロ切替で再取得ゼロ）
   const baseDiffMarkLayers = useMemo(() => {
@@ -845,14 +653,6 @@ export function App() {
 
   const ngCount = useMemo(() => findings.filter((f) => f.severity === "NG").length, [findings]);
   const warnCount = useMemo(() => findings.filter((f) => f.severity !== "NG").length, [findings]);
-  const regNgCount = useMemo(
-    () => regFindings.filter((f) => f.severity === "NG").length,
-    [regFindings]
-  );
-  const regWarnCount = useMemo(
-    () => regFindings.filter((f) => f.severity !== "NG").length,
-    [regFindings]
-  );
   const activeNgCount = appMode === "registration" ? regNgCount : ngCount;
   const activeWarnCount = appMode === "registration" ? regWarnCount : warnCount;
 

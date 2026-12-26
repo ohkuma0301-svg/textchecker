@@ -192,3 +192,57 @@ def test_white_underbase_plate_does_not_mask_spot_white_gap(tmp_path: Path) -> N
     assert len(findings) >= 1, "白押さえ下地があっても金色↔黒間の白フチを検出すべき"
     assert set(findings[0]["extra"]["plates"]) == {"金色", "黒"}
     assert 0.18 <= findings[0]["measured"] <= 0.34
+
+
+def test_separated_plates_with_paper_gap_has_zero_false_gaps(tmp_path: Path) -> None:
+    """元々 0.30mm 紙白で離れている 2 版同士は、大きくズレても白フチ（隙間）誤検出 0 件であること。"""
+    pdf_path = tmp_path / "separated_gap.pdf"
+    db = DocBuilder()
+    p = db.new_page(40.0, 40.0)
+    # Cyan (5..20mm) と Magenta (20.3..35mm) は元々 0.30mm の紙白隙間あり
+    p.rect(5.0, 10.0, 15.0, 20.0, color=CMYK(c=1.0))
+    p.rect(20.3, 10.0, 14.7, 20.0, color=CMYK(m=1.0))
+    db.save(pdf_path)
+
+    client = _make_app(tmp_path)
+    with open(pdf_path, "rb") as f:
+        jid = client.post(
+            "/api/jobs", files={"file": ("separated_gap.pdf", f, "application/pdf")}
+        ).json()["job_id"]
+
+    r = client.post(
+        f"/api/jobs/{jid}/pages/0/registration/analyze",
+        json={"shifts": {"Cyan": [0.0, 0.0], "Magenta": [0.50, 0.0]}},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["findings"] == [], f"元々離れた紙白隙間を誤検出: {body['findings']}"
+    assert body["gap_pixel_count"] == 0
+
+
+def test_t_junction_line_on_paper_does_not_leak_gap_onto_paper(tmp_path: Path) -> None:
+    """白紙へ伸びる T 字路細線がズレても、接触シーム (x=25mm) 以外の紙白領域へ白フチが漏れないこと。"""
+    pdf_path = tmp_path / "t_junction.pdf"
+    db = DocBuilder()
+    p = db.new_page(40.0, 40.0)
+    # 右側の Yellow ベタ (x=25..38mm, y=5..35mm)
+    p.rect(25.0, 5.0, 13.0, 30.0, color=CMYK(y=1.0))
+    # 白紙を 20mm 横断して x=25mm でのみ Yellow に接する Magenta 水平バー (x=5..25mm, y=18..20mm)
+    p.rect(5.0, 18.0, 20.0, 2.0, color=CMYK(m=1.0))
+    db.save(pdf_path)
+
+    client = _make_app(tmp_path)
+    with open(pdf_path, "rb") as f:
+        jid = client.post(
+            "/api/jobs", files={"file": ("t_junction.pdf", f, "application/pdf")}
+        ).json()["job_id"]
+
+    # Magenta を上へ -0.25mm シフト -> 白紙側 (x=5..20mm) のエッジは単なる紙白移動跡で白フチではない
+    r = client.post(
+        f"/api/jobs/{jid}/pages/0/registration/analyze",
+        json={"shifts": {"Yellow": [0.0, 0.0], "Magenta": [0.0, -0.25]}},
+    )
+    assert r.status_code == 200, r.text
+    findings = r.json()["findings"]
+    for f in findings:
+        assert f["bbox"][0] >= 22.0, f"T 字路の紙白側 (x<22mm) へ白フチがリークした: {f}"

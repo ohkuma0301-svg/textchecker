@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 from typing import Any, Literal
 
+import anyio
 import cv2
 import numpy as np
 import pymupdf
@@ -27,6 +28,7 @@ from ..sim import (
     render_viewport_sim,
     render_world_tile_layer_png,
 )
+from ..sim.tile_renderer import try_get_cached_world_tile_layer_png
 from ..sim.registration import (
     analyze_registration_white_gaps,
     encode_reg_gap_overlay_png,
@@ -67,7 +69,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         page_idx: int,
         req: RegistrationAnalyzeRequest,
     ) -> dict[str, Any]:
-        """見当ズレ（版ズレ）設定に対する白フチ（隙間・トラッピング不足）を 1200 dpi で自動検出しハイライトを生成する。"""
+        """見当ズレ（版ズレ）設定に対する白フチ（隙間・トラッピング不足）を適応 DPI (254/600 dpi) で自動検出しハイライトを生成する。"""
         job, pg = _require_job_page(job_id, page_idx)
         covs = ensure_base_plates(job, page_idx)
         clamped_shifts = {
@@ -92,7 +94,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         )
 
     @router.get("/api/jobs/{job_id}/pages/{page_idx}/registration/overlay")
-    def get_registration_overlay(
+    async def get_registration_overlay(
         job_id: str,
         page_idx: int,
         key: str = Query(...),
@@ -112,14 +114,14 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         )
 
     @router.get("/api/jobs/{job_id}/pages/{page_idx}/registration/tile-overlay/{tx}/{ty}")
-    def get_registration_tile_overlay(
+    async def get_registration_tile_overlay(
         job_id: str,
         page_idx: int,
         tx: int,
         ty: int,
         key: str = Query(...),
     ) -> Response:
-        """1200 dpi 24mm タイル単位の白フチ強調透過 PNG を返す。"""
+        """高解像度 24mm タイル単位の白フチ強調透過 PNG を返す。"""
         job, _ = _require_job_page(job_id, page_idx)
         png = get_reg_tile_overlay_png(job.reg_cache, key, tx, ty)
         if png is None:
@@ -308,7 +310,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         )
 
     @router.get("/api/jobs/{job_id}/pages/{page_idx}/plate-layer")
-    def get_base_plate_layer(
+    async def get_base_plate_layer(
         job_id: str,
         page_idx: int,
         plate: str = Query(...),
@@ -316,15 +318,31 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
     ) -> Response:
         """事前分版済み1版分の乗算合成用PNGをメモリから即座に返す（Photoshop風0ms切替用）。"""
         job, _ = _require_job_page(job_id, page_idx)
-        covs = ensure_base_plates(job, page_idx)
-        w, h = job.base_plate_size.get(page_idx, (16, 16))
-        cov_u8 = covs.get(plate)
-        if cov_u8 is None:
-            png_bytes = encode_single_plate_png(np.zeros((h, w), dtype=np.uint8), (255, 255, 255), mono=mono)
-        else:
-            disp_rgb = plate_display_rgb(job.doc.inks, plate)
-            png_bytes = encode_single_plate_png(cov_u8, disp_rgb, mono=mono)
+        cache_key = (page_idx, plate, bool(mono))
+        cached_png = job.base_plate_png_cache.get(cache_key)
+        if cached_png is not None:
+            return Response(
+                content=cached_png,
+                media_type="image/png",
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
 
+        def _build_miss() -> bytes:
+            covs = ensure_base_plates(job, page_idx)
+            hit = job.base_plate_png_cache.get(cache_key)
+            if hit is not None:
+                return hit
+            w, h = job.base_plate_size.get(page_idx, (16, 16))
+            cov_u8 = covs.get(plate)
+            if cov_u8 is None:
+                out = encode_single_plate_png(np.zeros((h, w), dtype=np.uint8), (255, 255, 255), mono=mono)
+            else:
+                disp_rgb = plate_display_rgb(job.doc.inks, plate)
+                out = encode_single_plate_png(cov_u8, disp_rgb, mono=mono)
+            job.base_plate_png_cache[cache_key] = out
+            return out
+
+        png_bytes = await anyio.to_thread.run_sync(_build_miss)
         return Response(
             content=png_bytes,
             media_type="image/png",
@@ -481,7 +499,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
             raise
 
     @router.get("/api/jobs/{job_id}/pages/{page_idx}/world-tiles/{tx}/{ty}/layer")
-    def get_world_tile_layer(
+    async def get_world_tile_layer(
         job_id: str,
         page_idx: int,
         tx: int,
@@ -502,32 +520,44 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
     ) -> Response:
         """キャッシュ済み 24mm ワールドタイル (tx, ty) の 1 版または差分／透過差分マーク PNG を返す。"""
         job, pg = _require_job_page(job_id, page_idx)
+        enabled_list = parse_plate_list(plates)
+
+        cached_png = try_get_cached_world_tile_layer_png(
+            job.sim_tile_cache, page_idx, tx, ty, mode, job.doc.inks, enabled_list, mono, max_px
+        )
+        if cached_png is not None:
+            return Response(
+                content=cached_png,
+                media_type="image/png",
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
 
         sim_params = build_sim_params(
             min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
             gain_v_mm, gain_h_mm, bleed_strength,
         )
         parsed_neg = parse_neg_boxes(neg_boxes)
-        enabled_list = parse_plate_list(plates)
         target_sim_plates = parse_plate_list(sim_plates)
 
-        png_bytes = render_world_tile_layer_png(
-            pdf_path=job.pdf_path,
-            page_idx=page_idx,
-            page_w_mm=pg.width_mm,
-            page_h_mm=pg.height_mm,
-            tx=tx,
-            ty=ty,
-            mode=mode,
-            sim_params=sim_params,
-            neg_boxes=parsed_neg,
-            tile_cache=job.sim_tile_cache,
-            inks=job.doc.inks,
-            enabled_plates=enabled_list,
-            sim_plates=target_sim_plates,
-            mono=mono,
-            max_px=max_px,
-            base_plate_covs=job.base_plate_covs.get(page_idx),
+        png_bytes = await anyio.to_thread.run_sync(
+            lambda: render_world_tile_layer_png(
+                pdf_path=job.pdf_path,
+                page_idx=page_idx,
+                page_w_mm=pg.width_mm,
+                page_h_mm=pg.height_mm,
+                tx=tx,
+                ty=ty,
+                mode=mode,
+                sim_params=sim_params,
+                neg_boxes=parsed_neg,
+                tile_cache=job.sim_tile_cache,
+                inks=job.doc.inks,
+                enabled_plates=enabled_list,
+                sim_plates=target_sim_plates,
+                mono=mono,
+                max_px=max_px,
+                base_plate_covs=job.base_plate_covs.get(page_idx),
+            )
         )
         return Response(
             content=png_bytes,

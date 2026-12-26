@@ -369,13 +369,19 @@ def encode_single_plate_png(
     - mono=False: 8bit インデックスカラー PNG（IHDR type=3 + 768byte PLTE チャンク）
                   OpenCV / PIL / 全ブラウザで `render_single_plate_layer` と 0px 誤差で展開される。
     """
+    h, w = cov_u8.shape
+    min_v, max_v = cv2.minMaxLoc(cov_u8)[:2]
+    if min_v == max_v:
+        if int(min_v) == 0 and not mono:
+            return encode_white_plate_png(h, w)
+        return encode_uniform_plate_png(h, w, int(min_v), display_rgb, mono=mono)
+
     if mono:
         gray_u8 = cv2.LUT(cov_u8, _MONO_COV_LUT)
         return encode_fast_png(gray_u8, color_type=0)
 
     rgb_key = (int(display_rgb[0]), int(display_rgb[1]), int(display_rgb[2]))
     if rgb_key == (255, 255, 255):
-        h, w = cov_u8.shape
         return encode_white_plate_png(h, w)
 
     lut = make_plate_lut(rgb_key, mono=False)

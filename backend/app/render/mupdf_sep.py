@@ -12,6 +12,7 @@ CMYK + 全特色版（Shift-JIS/UTF-8 特色名・白版・オーバープリン
 
 from __future__ import annotations
 
+import atexit
 from collections import OrderedDict
 import ctypes
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from pathlib import Path
 import re
 import threading
 
+import cv2
 import numpy as np
 import pymupdf
 from pymupdf import mupdf as m
@@ -30,6 +32,46 @@ from .separations import decode_gs_plate_name, infer_rgb_from_composite, is_whit
 MM_TO_PT: float = 72.0 / 25.4
 _MUPDF_LOCK = threading.RLock()
 _MAX_CACHED_PAGES = 6
+
+# Pre-faulted scratch buffer for MuPDF CMYK+Spot pixmaps (strictly guarded by _MUPDF_LOCK).
+# Avoids Windows soft page faults on repeated super-tile allocations (~7.8x faster alloc+memset).
+_SCRATCH_BUF: object | None = None
+_SCRATCH_CAP: int = 0
+_MAX_SCRATCH_BYTES: int = 32 * 1024 * 1024
+
+
+def _free_scratch_buf() -> None:
+    global _SCRATCH_BUF, _SCRATCH_CAP
+    if _SCRATCH_BUF is not None:
+        buf = _SCRATCH_BUF
+        _SCRATCH_BUF = None
+        _SCRATCH_CAP = 0
+        try:
+            if hasattr(m, "delete_bytes"):
+                m.delete_bytes(buf)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(_free_scratch_buf)
+
+
+def _get_scratch_buf(need_bytes: int) -> object | None:
+    """`_MUPDF_LOCK` 保持中に再利用可能な pre-faulted MuPDF バッファを返す。"""
+    global _SCRATCH_BUF, _SCRATCH_CAP
+    if (
+        need_bytes <= 0
+        or need_bytes > _MAX_SCRATCH_BYTES
+        or not hasattr(m, "new_bytes")
+        or not hasattr(m, "fz_new_pixmap_with_bbox_and_data")
+    ):
+        return None
+    if _SCRATCH_BUF is None or _SCRATCH_CAP < need_bytes:
+        _free_scratch_buf()
+        new_cap = min(_MAX_SCRATCH_BYTES, max(need_bytes, _SCRATCH_CAP * 2, 4 * 1024 * 1024))
+        _SCRATCH_BUF = m.new_bytes(new_cap)
+        _SCRATCH_CAP = new_cap
+    return _SCRATCH_BUF
 
 
 @dataclass
@@ -201,6 +243,29 @@ def extract_page_spot_names(pdf_path: Path, page_idx: int) -> list[str]:
         return list(entry.spot_names)
 
 
+def extract_page_spots_and_live_text(
+    pdf_path: Path,
+    page_idx: int,
+) -> tuple[list[str], list[tuple[tuple[float, float, float, float], str, str]]]:
+    """キャッシュ済み MuPDF ページから特色版名とライブテキスト span を 1 回のオープンで同時取得する。"""
+    with _MUPDF_LOCK:
+        entry = _get_cached_page(pdf_path, page_idx)
+        spots = list(entry.spot_names)
+        page = entry.page
+        inv = ~page.transformation_matrix  # MuPDF 座標 → PDF ユーザー空間
+        d = page.get_text("dict")
+        raw_spans: list[tuple[tuple[float, float, float, float], str, str]] = []
+        for block in d.get("blocks", []):
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    text = span.get("text", "").strip()
+                    if not text:
+                        continue
+                    r = pymupdf.Rect(span["bbox"]) * inv
+                    raw_spans.append(((float(r.x0), float(r.y0), float(r.x1), float(r.y1)), text, str(span.get("font", ""))))
+        return spots, raw_spans
+
+
 def render_rect_plates_mupdf(
     pdf_path: Path,
     page_idx: int,
@@ -208,6 +273,7 @@ def render_rect_plates_mupdf(
     clip_mm: tuple[float, float, float, float] | None = None,
     *,
     active_plates_hint: set[str] | None = None,
+    disable_aa: bool | None = None,
 ) -> tuple[dict[str, np.ndarray], tuple[int, int]]:
     """MuPDF C ネイティブ描画で CMYK + 全特色版を 0..255 網%配列（0=紙白, 255=100%）として返す。
 
@@ -254,16 +320,27 @@ def render_rect_plates_mupdf(
             bbox = m.FzIrect(bx0, by0, bx1, by1)
             mat = m.FzMatrix(scale, 0, 0, scale, 0, 0)
             scissor = m.fz_rect_from_irect(bbox)
-            disable_aa = float(dpi) >= 1800.0
+            use_disable_aa = (float(dpi) >= 1800.0) if disable_aa is None else bool(disable_aa)
+            pix = None
+            dev = None
+            raw_buf = None
+            interleaved = None
             try:
-                pix = m.fz_new_pixmap_with_bbox(m.fz_device_cmyk(), bbox, entry.seps, 0)
-                # 減法混色 CMYK+Spot を 0% インキ（紙白）で高速クリア（ctypes.memset で ~4.6x 高速）
-                pw_clear_h = int(pix.h())
-                pw_clear_stride = int(pix.stride())
-                ctypes.memset(int(pix.samples()), 0, pw_clear_h * pw_clear_stride)
-                # 2400 dpi 等の高解像度領域は Ghostscript 同様アンチエイリアスを無効化し、
-                # エッジ鮮鋭度・微小穴再現性・描画速度を完全一致させる。
-                if disable_aa:
+                est_bytes = (bx1 - bx0) * (by1 - by0) * (4 + len(enabled_spot_names)) + (by1 - by0) * 16 + 64
+                scratch = _get_scratch_buf(est_bytes)
+                if scratch is not None:
+                    pix = m.fz_new_pixmap_with_bbox_and_data(m.fz_device_cmyk(), bbox, entry.seps, 0, scratch)
+                    clear_bytes = int(pix.h()) * int(pix.stride())
+                    if clear_bytes > _SCRATCH_CAP:
+                        del pix
+                        pix = m.fz_new_pixmap_with_bbox(m.fz_device_cmyk(), bbox, entry.seps, 0)
+                        clear_bytes = int(pix.h()) * int(pix.stride())
+                else:
+                    pix = m.fz_new_pixmap_with_bbox(m.fz_device_cmyk(), bbox, entry.seps, 0)
+                    clear_bytes = int(pix.h()) * int(pix.stride())
+                ctypes.memset(int(pix.samples()), 0, clear_bytes)
+                # 高解像度・見当ズレ検査領域はアンチエイリアスを無効化し、エッジ鮮鋭度と物理幅精度を確保する
+                if use_disable_aa:
                     prev_gaa = int(m.fz_graphics_aa_level())
                     prev_taa = int(m.fz_text_aa_level())
                     m.fz_set_aa_level(0)
@@ -272,51 +349,48 @@ def render_rect_plates_mupdf(
                     m.fz_run_display_list(entry.dlist.this, dev, mat, scissor, m.FzCookie())
                 finally:
                     m.fz_close_device(dev)
-                    if disable_aa:
+                    if use_disable_aa:
                         m.fz_set_graphics_aa_level(prev_gaa)
                         m.fz_set_text_aa_level(prev_taa)
+
+                w = int(pix.w())
+                h = int(pix.h())
+                n = int(pix.n())
+                stride = int(pix.stride())
+                expected_n = 4 + len(enabled_spot_names)
+                if n < 4:
+                    raise RuntimeError(f"予期しない pixmap チャンネル数: n={n}, expected={expected_n}")
+
+                # `pix` のメモリを参照している間に各版を独立な contiguous uint8 配列へコピー
+                raw_buf = (ctypes.c_ubyte * (h * stride)).from_address(int(pix.samples()))
+                interleaved = np.frombuffer(raw_buf, dtype=np.uint8).reshape(h, stride)[:, : w * n].reshape(h, w, n)
+
+                plates: dict[str, np.ndarray] = {}
+                for idx_c, pname in enumerate(PROCESS_INKS):
+                    if active_plates_hint is not None and pname not in active_plates_hint:
+                        continue
+                    plates[pname] = np.ascontiguousarray(interleaved[:, :, idx_c])
+
+                for idx_s, sname in enumerate(enabled_spot_names):
+                    ch = 4 + idx_s
+                    if ch >= n:
+                        break
+                    if not sname or sname in ("All", "None"):
+                        continue
+                    if active_plates_hint is not None and sname not in active_plates_hint:
+                        continue
+                    if sname in plates:
+                        plates[sname] = np.maximum(plates[sname], interleaved[:, :, ch])
+                    else:
+                        plates[sname] = np.ascontiguousarray(interleaved[:, :, ch])
             finally:
+                del interleaved
+                del raw_buf
+                del dev
+                del pix
                 if beh_changed:
                     for i in range(len(entry.spot_names)):
                         m.fz_set_separation_behavior(entry.seps, i, m.FZ_SEPARATION_SPOT)
-
-            w = int(pix.w())
-            h = int(pix.h())
-            n = int(pix.n())
-            stride = int(pix.stride())
-            expected_n = 4 + len(enabled_spot_names)
-            if n < 4:
-                raise RuntimeError(f"予期しない pixmap チャンネル数: n={n}, expected={expected_n}")
-
-            # `pix` のメモリを参照している間に各版を独立な contiguous uint8 配列へコピー
-            raw_buf = (ctypes.c_ubyte * (h * stride)).from_address(int(pix.samples()))
-            interleaved = np.frombuffer(raw_buf, dtype=np.uint8).reshape(h, stride)[:, : w * n].reshape(h, w, n)
-
-            plates: dict[str, np.ndarray] = {}
-            for idx_c, pname in enumerate(PROCESS_INKS):
-                if active_plates_hint is not None and pname not in active_plates_hint:
-                    continue
-                plates[pname] = np.ascontiguousarray(interleaved[:, :, idx_c])
-
-            for idx_s, sname in enumerate(enabled_spot_names):
-                ch = 4 + idx_s
-                if ch >= n:
-                    break
-                if not sname or sname in ("All", "None"):
-                    continue
-                if active_plates_hint is not None and sname not in active_plates_hint:
-                    continue
-                if sname in plates:
-                    # もしプロセス版名や既存版と重複した場合は最大値で安全に合成
-                    plates[sname] = np.maximum(plates[sname], interleaved[:, :, ch])
-                else:
-                    plates[sname] = np.ascontiguousarray(interleaved[:, :, ch])
-
-            # 明示的に C ラッパー参照を解放
-            del interleaved
-            del raw_buf
-            del dev
-            del pix
         else:
             clip_pt = pymupdf.Rect(bx0 / scale, by0 / scale, bx1 / scale, by1 / scale)
             pix = entry.dlist.get_pixmap(
@@ -338,25 +412,196 @@ def render_rect_plates_mupdf(
     return plates, (w, h)
 
 
-def infer_spot_rgb_mupdf(
+def render_super_tile_crops_mupdf(
     pdf_path: Path,
     page_idx: int,
-    plate_name: str,
-    plates_cov_u8: dict[str, np.ndarray],
-) -> tuple[int, int, int]:
-    """未知特色版（`known_inks` 未登録）の表示 RGB を MuPDF 合成レンダリングから推定する。"""
-    if is_white_ink_name(plate_name):
-        return (255, 255, 255)
-    target_cov = plates_cov_u8.get(plate_name)
-    if target_cov is None:
-        return (160, 160, 160)
-    h, w = target_cov.shape
+    dpi: float,
+    super_clip_mm: tuple[float, float, float, float],
+    tile_clips_mm: dict[tuple[int, int], tuple[float, float, float, float]],
+    *,
+    super_active_plates_hint: set[str],
+    tile_plate_hints: dict[tuple[int, int], set[str]] | None = None,
+    target_plates: set[str] | None = None,
+    disable_aa: bool = True,
+) -> tuple[dict[tuple[int, int], dict[str, np.ndarray]], dict[tuple[int, int], tuple[int, int]]]:
+    """スーパータイルを MuPDF で 1 回だけ描画し、必要な各タイル矩形・該当版のみを直接切り出す。
+
+    フルスーパータイル配列および各タイルに不在な版のコピーを完全に排除する。
+    """
+    if not is_mupdf_spot_available():
+        raise RuntimeError("PyMuPDF の特色セパレーション描画 (FZ_ENABLE_SPOT_RENDERING) が無効です。")
+
+    scale = float(dpi) / 72.0
+    crops_by_coord: dict[tuple[int, int], dict[str, np.ndarray]] = {}
+    sizes_by_coord: dict[tuple[int, int], tuple[int, int]] = {}
 
     with _MUPDF_LOCK:
         entry = _get_cached_page(pdf_path, page_idx)
-        # 合成 RGB は高速にピクセル一致する同サイズの DisplayList で描画
-        scale_x = float(w) / max(entry.page_w_pt, 1e-6)
-        scale_y = float(h) / max(entry.page_h_pt, 1e-6)
+        full_w = max(1, int(round(entry.page_w_pt * scale)))
+        full_h = max(1, int(round(entry.page_h_pt * scale)))
+
+        cx0, cy0, cx1, cy1 = super_clip_mm
+        bx0 = max(0, min(full_w - 1, int(math.floor(cx0 * MM_TO_PT * scale))))
+        by0 = max(0, min(full_h - 1, int(math.floor(cy0 * MM_TO_PT * scale))))
+        bx1 = max(bx0 + 1, min(full_w, int(math.ceil(cx1 * MM_TO_PT * scale))))
+        by1 = max(by0 + 1, min(full_h, int(math.ceil(cy1 * MM_TO_PT * scale))))
+
+        if entry.seps is not None:
+            beh_changed = False
+            enabled_spot_names: list[str] = []
+            if entry.spot_names:
+                for i, sname in enumerate(entry.spot_names):
+                    if sname in ("All", "None") or sname in super_active_plates_hint:
+                        m.fz_set_separation_behavior(entry.seps, i, m.FZ_SEPARATION_SPOT)
+                        enabled_spot_names.append(sname)
+                    else:
+                        m.fz_set_separation_behavior(entry.seps, i, m.FZ_SEPARATION_DISABLED)
+                        beh_changed = True
+            else:
+                enabled_spot_names = list(entry.spot_names)
+
+            bbox = m.FzIrect(bx0, by0, bx1, by1)
+            mat = m.FzMatrix(scale, 0, 0, scale, 0, 0)
+            scissor = m.fz_rect_from_irect(bbox)
+            pix = None
+            dev = None
+            raw_buf = None
+            interleaved = None
+            try:
+                est_bytes = (bx1 - bx0) * (by1 - by0) * (4 + len(enabled_spot_names)) + (by1 - by0) * 16 + 64
+                scratch = _get_scratch_buf(est_bytes)
+                if scratch is not None:
+                    pix = m.fz_new_pixmap_with_bbox_and_data(m.fz_device_cmyk(), bbox, entry.seps, 0, scratch)
+                    clear_bytes = int(pix.h()) * int(pix.stride())
+                    if clear_bytes > _SCRATCH_CAP:
+                        del pix
+                        pix = m.fz_new_pixmap_with_bbox(m.fz_device_cmyk(), bbox, entry.seps, 0)
+                        clear_bytes = int(pix.h()) * int(pix.stride())
+                else:
+                    pix = m.fz_new_pixmap_with_bbox(m.fz_device_cmyk(), bbox, entry.seps, 0)
+                    clear_bytes = int(pix.h()) * int(pix.stride())
+                ctypes.memset(int(pix.samples()), 0, clear_bytes)
+                if disable_aa:
+                    prev_gaa = int(m.fz_graphics_aa_level())
+                    prev_taa = int(m.fz_text_aa_level())
+                    m.fz_set_aa_level(0)
+                dev = m.fz_new_draw_device(m.FzMatrix(1, 0, 0, 1, 0, 0), pix)
+                try:
+                    m.fz_run_display_list(entry.dlist.this, dev, mat, scissor, m.FzCookie())
+                finally:
+                    m.fz_close_device(dev)
+                    if disable_aa:
+                        m.fz_set_graphics_aa_level(prev_gaa)
+                        m.fz_set_text_aa_level(prev_taa)
+
+                w = int(pix.w())
+                h = int(pix.h())
+                n = int(pix.n())
+                stride = int(pix.stride())
+                if n < 4:
+                    raise RuntimeError(f"予期しない pixmap チャンネル数: n={n}")
+
+                raw_buf = (ctypes.c_ubyte * (h * stride)).from_address(int(pix.samples()))
+                interleaved = np.frombuffer(raw_buf, dtype=np.uint8).reshape(h, stride)[:, : w * n].reshape(h, w, n)
+
+                ch_by_name: dict[str, list[int]] = {}
+                for idx_c, pname in enumerate(PROCESS_INKS):
+                    if pname in super_active_plates_hint and (target_plates is None or pname in target_plates):
+                        ch_by_name.setdefault(pname, []).append(idx_c)
+                for idx_s, sname in enumerate(enabled_spot_names):
+                    ch = 4 + idx_s
+                    if ch >= n:
+                        break
+                    if not sname or sname in ("All", "None"):
+                        continue
+                    if sname in super_active_plates_hint and (target_plates is None or sname in target_plates):
+                        ch_by_name.setdefault(sname, []).append(ch)
+
+                for coord, (tpx0, tpy0, tpx1, tpy1) in tile_clips_mm.items():
+                    tbx0 = max(0, min(w - 1, int(math.floor(tpx0 * MM_TO_PT * scale)) - bx0))
+                    tby0 = max(0, min(h - 1, int(math.floor(tpy0 * MM_TO_PT * scale)) - by0))
+                    tbx1 = max(tbx0 + 1, min(w, int(math.ceil(tpx1 * MM_TO_PT * scale)) - bx0))
+                    tby1 = max(tby0 + 1, min(h, int(math.ceil(tpy1 * MM_TO_PT * scale)) - by0))
+                    sizes_by_coord[coord] = (tbx1 - tbx0, tby1 - tby0)
+
+                    want_hint = tile_plate_hints.get(coord, super_active_plates_hint) if tile_plate_hints else super_active_plates_hint
+                    tile_plates: dict[str, np.ndarray] = {}
+                    for pname, ch_list in ch_by_name.items():
+                        if pname not in want_hint:
+                            continue
+                        arr = np.ascontiguousarray(interleaved[tby0:tby1, tbx0:tbx1, ch_list[0]])
+                        for extra_ch in ch_list[1:]:
+                            arr = np.maximum(arr, interleaved[tby0:tby1, tbx0:tbx1, extra_ch])
+                        tile_plates[pname] = arr
+                    crops_by_coord[coord] = tile_plates
+            finally:
+                del interleaved
+                del raw_buf
+                del dev
+                del pix
+                if beh_changed:
+                    for i in range(len(entry.spot_names)):
+                        m.fz_set_separation_behavior(entry.seps, i, m.FZ_SEPARATION_SPOT)
+        else:
+            clip_pt = pymupdf.Rect(bx0 / scale, by0 / scale, bx1 / scale, by1 / scale)
+            pix = entry.dlist.get_pixmap(
+                matrix=pymupdf.Matrix(scale, scale),
+                clip=clip_pt,
+                colorspace=pymupdf.csCMYK,
+                alpha=False,
+            )
+            w, h = int(pix.width), int(pix.height)
+            cmyk = np.frombuffer(pix.samples, dtype=np.uint8).reshape(h, w, 4)
+            for coord, (tpx0, tpy0, tpx1, tpy1) in tile_clips_mm.items():
+                tbx0 = max(0, min(w - 1, int(math.floor(tpx0 * MM_TO_PT * scale)) - bx0))
+                tby0 = max(0, min(h - 1, int(math.floor(tpy0 * MM_TO_PT * scale)) - by0))
+                tbx1 = max(tbx0 + 1, min(w, int(math.ceil(tpx1 * MM_TO_PT * scale)) - bx0))
+                tby1 = max(tby0 + 1, min(h, int(math.ceil(tpy1 * MM_TO_PT * scale)) - by0))
+                sizes_by_coord[coord] = (tbx1 - tbx0, tby1 - tby0)
+                want_hint = tile_plate_hints.get(coord, super_active_plates_hint) if tile_plate_hints else super_active_plates_hint
+                crops_by_coord[coord] = {
+                    pname: np.ascontiguousarray(cmyk[tby0:tby1, tbx0:tbx1, idx_c])
+                    for idx_c, pname in enumerate(PROCESS_INKS)
+                    if pname in want_hint and (target_plates is None or pname in target_plates)
+                }
+            del cmyk
+            del pix
+
+    return crops_by_coord, sizes_by_coord
+
+
+def infer_spot_rgbs_mupdf_batch(
+    pdf_path: Path,
+    page_idx: int,
+    plate_names: list[str],
+    plates_cov_u8: dict[str, np.ndarray],
+    *,
+    max_side: int = 320,
+) -> dict[str, tuple[int, int, int]]:
+    """複数の未知特色版の表示 RGB を、縮小合成 RGB 1 回のみの描画で一括推定する。"""
+    result: dict[str, tuple[int, int, int]] = {}
+    to_infer: list[str] = []
+    for pname in plate_names:
+        if is_white_ink_name(pname):
+            result[pname] = (255, 255, 255)
+        elif plates_cov_u8.get(pname) is None:
+            result[pname] = (160, 160, 160)
+        else:
+            to_infer.append(pname)
+
+    if not to_infer:
+        return result
+
+    ref_cov = plates_cov_u8[to_infer[0]]
+    h, w = ref_cov.shape
+    scale_thumb = min(1.0, float(max_side) / float(max(h, w, 1)))
+    tw = max(1, int(round(w * scale_thumb)))
+    th = max(1, int(round(h * scale_thumb)))
+
+    with _MUPDF_LOCK:
+        entry = _get_cached_page(pdf_path, page_idx)
+        scale_x = float(tw) / max(entry.page_w_pt, 1e-6)
+        scale_y = float(th) / max(entry.page_h_pt, 1e-6)
         pix = entry.dlist.get_pixmap(
             matrix=pymupdf.Matrix(scale_x, scale_y),
             colorspace=pymupdf.csRGB,
@@ -364,4 +609,24 @@ def infer_spot_rgb_mupdf(
         )
         comp_rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
 
-    return infer_rgb_from_composite(comp_rgb, plates_cov_u8, plate_name)
+    ch, cw = comp_rgb.shape[:2]
+    thumb_covs: dict[str, np.ndarray] = {}
+    for pname, cov in plates_cov_u8.items():
+        if cov.shape == (ch, cw):
+            thumb_covs[pname] = cov
+        else:
+            thumb_covs[pname] = cv2.resize(cov, (cw, ch), interpolation=cv2.INTER_AREA)
+
+    for pname in to_infer:
+        result[pname] = infer_rgb_from_composite(comp_rgb, thumb_covs, pname)
+    return result
+
+
+def infer_spot_rgb_mupdf(
+    pdf_path: Path,
+    page_idx: int,
+    plate_name: str,
+    plates_cov_u8: dict[str, np.ndarray],
+) -> tuple[int, int, int]:
+    """未知特色版（`known_inks` 未登録）の表示 RGB を MuPDF 合成レンダリングから推定する。"""
+    return infer_spot_rgbs_mupdf_batch(pdf_path, page_idx, [plate_name], plates_cov_u8)[plate_name]

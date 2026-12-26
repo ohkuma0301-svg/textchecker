@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import os
@@ -12,6 +13,7 @@ import threading
 import time
 from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image
 import pymupdf
@@ -21,9 +23,11 @@ from ..model import PROCESS_INKS, DocumentModel, Finding, InkInfo
 from ..render import (
     SeparationSet,
     clear_mupdf_sep_cache,
+    encode_single_plate_png,
+    encode_white_plate_png,
     find_ghostscript,
     infer_plate_display_rgb,
-    infer_spot_rgb_mupdf,
+    infer_spot_rgbs_mupdf_batch,
     is_mupdf_spot_available,
     is_white_ink_name,
     render_rect_plates_mupdf,
@@ -46,6 +50,7 @@ class JobState:
     # page_index -> {plate_name: uint8 0..255 coverage}（アップロード時に1回だけ全版分版してメモリ保持）
     base_plate_covs: dict[int, dict[str, np.ndarray]] = field(default_factory=dict)
     base_plate_size: dict[int, tuple[int, int]] = field(default_factory=dict)
+    base_plate_png_cache: dict[tuple[int, str, bool], bytes] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     last_sim_params: dict[str, Any] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event)
@@ -74,6 +79,7 @@ class JobState:
         self.reg_cache.clear()
         with self.sep_lock:
             self.base_plate_covs.clear()
+            self.base_plate_png_cache.clear()
             self.separations.clear()
         with self.base_sim_lock:
             self.base_sim_png_cache.clear()
@@ -264,32 +270,35 @@ def ensure_base_plates(job: JobState, page_idx: int) -> dict[str, np.ndarray]:
             return job.base_plate_covs[page_idx]
 
         pg = job.doc.pages[page_idx]
-        base_cap_px = 4200 if os.environ.get("TC_DESKTOP_MODE") == "1" else 1800
+        base_cap_px = 1400
         long_mm = max(pg.width_mm, pg.height_mm, 1.0)
-        eff_dpi = max(72, min(280, int((base_cap_px * 25.4) / long_mm)))
+        eff_dpi = max(28, min(280, int((base_cap_px * 25.4) / long_mm)))
 
         covs: dict[str, np.ndarray] = {}
         if is_mupdf_spot_available():
             try:
                 covs, (bw, bh) = render_rect_plates_mupdf(job.pdf_path, page_idx, float(eff_dpi))
+                need_infer: list[str] = []
                 for pname in covs:
                     if pname not in job.doc.inks:
                         kind = "process" if pname in PROCESS_INKS else "spot"
                         if kind == "spot":
-                            rgb = (
-                                (255, 255, 255)
-                                if is_white_ink_name(pname)
-                                else infer_spot_rgb_mupdf(job.pdf_path, page_idx, pname, covs)
-                            )
+                            if is_white_ink_name(pname):
+                                job.doc.inks[pname] = InkInfo(pname, "spot", (255, 255, 255))
+                            else:
+                                need_infer.append(pname)
+                                job.doc.inks[pname] = InkInfo(pname, "spot", (160, 160, 160))
                         else:
-                            rgb = (160, 160, 160)
-                        job.doc.inks[pname] = InkInfo(pname, kind, rgb)
+                            job.doc.inks[pname] = InkInfo(pname, kind, (160, 160, 160))
                     elif job.doc.inks[pname].kind == "spot":
                         if is_white_ink_name(pname):
                             job.doc.inks[pname] = InkInfo(pname, "spot", (255, 255, 255))
                         elif job.doc.inks[pname].display_rgb == (128, 128, 128):
-                            rgb = infer_spot_rgb_mupdf(job.pdf_path, page_idx, pname, covs)
-                            job.doc.inks[pname] = InkInfo(pname, "spot", rgb)
+                            need_infer.append(pname)
+                if need_infer:
+                    inferred = infer_spot_rgbs_mupdf_batch(job.pdf_path, page_idx, need_infer, covs)
+                    for pname, rgb in inferred.items():
+                        job.doc.inks[pname] = InkInfo(pname, "spot", rgb)
                 job.base_plate_size[page_idx] = (bw, bh)
             except Exception:  # noqa: BLE001
                 covs = {}
@@ -335,4 +344,46 @@ def ensure_base_plates(job: JobState, page_idx: int) -> dict[str, np.ndarray]:
             job.base_plate_size[page_idx] = (pix.width, pix.height)
 
         job.base_plate_covs[page_idx] = covs
+
+        # 初期 plate-layer 要求を 0.1ms で即応するため、空版は単一キャッシュ共有・非空版のみ並列事前エンコード
+        bw_c, bh_c = job.base_plate_size.get(page_idx, (0, 0))
+        white_png_cached: bytes | None = None
+        encode_tasks: list[tuple[str, bool, np.ndarray, tuple[int, int, int]]] = []
+        for pname, cov_u8 in covs.items():
+            h_p, w_p = cov_u8.shape
+            disp_rgb = plate_display_rgb(job.doc.inks, pname)
+            is_white = is_white_ink_name(pname) or disp_rgb == (255, 255, 255)
+            is_empty = int(cv2.minMaxLoc(cov_u8)[1]) == 0
+            if is_white:
+                if white_png_cached is None or (bh_c, bw_c) != (h_p, w_p):
+                    white_png_cached = encode_white_plate_png(h_p, w_p)
+                    bw_c, bh_c = w_p, h_p
+                job.base_plate_png_cache[(page_idx, pname, False)] = white_png_cached
+                if is_empty:
+                    job.base_plate_png_cache[(page_idx, pname, True)] = encode_single_plate_png(
+                        cov_u8, disp_rgb, mono=True
+                    )
+                else:
+                    encode_tasks.append((pname, True, cov_u8, disp_rgb))
+            elif is_empty:
+                if white_png_cached is None or (bh_c, bw_c) != (h_p, w_p):
+                    white_png_cached = encode_white_plate_png(h_p, w_p)
+                    bw_c, bh_c = w_p, h_p
+                job.base_plate_png_cache[(page_idx, pname, False)] = white_png_cached
+            else:
+                encode_tasks.append((pname, False, cov_u8, disp_rgb))
+
+        if encode_tasks:
+            def _enc_one(item: tuple[str, bool, np.ndarray, tuple[int, int, int]]) -> tuple[tuple[int, str, bool], bytes]:
+                pn, is_mono, arr, rgb = item
+                return (page_idx, pn, is_mono), encode_single_plate_png(arr, rgb, mono=is_mono)
+
+            if len(encode_tasks) > 1:
+                with ThreadPoolExecutor(max_workers=min(6, len(encode_tasks))) as pool:
+                    for key, png_bytes in pool.map(_enc_one, encode_tasks):
+                        job.base_plate_png_cache[key] = png_bytes
+            else:
+                key, png_bytes = _enc_one(encode_tasks[0])
+                job.base_plate_png_cache[key] = png_bytes
+
         return covs

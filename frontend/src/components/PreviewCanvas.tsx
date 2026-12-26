@@ -239,23 +239,17 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
               <div className="plate-stack-layer">
                 {basePlateLayers.map((layer) => {
                   const isOn = enabledPlates[layer.name] !== false;
+                  const url = plateMono ? layer.monoUrl : layer.colorUrl;
+                  if (!url) return null;
                   return (
-                    <React.Fragment key={layer.name}>
-                      <img
-                        src={layer.colorUrl}
-                        alt=""
-                        className="plate-layer-img"
-                        draggable={false}
-                        style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
-                      />
-                      <img
-                        src={layer.monoUrl}
-                        alt=""
-                        className="plate-layer-img"
-                        draggable={false}
-                        style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
-                      />
-                    </React.Fragment>
+                    <img
+                      key={layer.name}
+                      src={url}
+                      alt=""
+                      className="plate-layer-img"
+                      draggable={false}
+                      style={{ visibility: isOn ? "visible" : "hidden" }}
+                    />
                   );
                 })}
               </div>
@@ -315,23 +309,17 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
                 <div className="plate-stack-layer">
                   {baseSimPlateLayers.map((layer) => {
                     const isOn = enabledPlates[layer.name] !== false;
+                    const url = plateMono ? layer.monoUrl : layer.colorUrl;
+                    if (!url) return null;
                     return (
-                      <React.Fragment key={layer.name}>
-                        <img
-                          src={layer.colorUrl}
-                          alt=""
-                          className="plate-layer-img"
-                          draggable={false}
-                          style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
-                        />
-                        <img
-                          src={layer.monoUrl}
-                          alt=""
-                          className="plate-layer-img"
-                          draggable={false}
-                          style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
-                        />
-                      </React.Fragment>
+                      <img
+                        key={layer.name}
+                        src={url}
+                        alt=""
+                        className="plate-layer-img"
+                        draggable={false}
+                        style={{ visibility: isOn ? "visible" : "hidden" }}
+                      />
                     );
                   })}
                 </div>
@@ -403,23 +391,17 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
                 <div className="plate-stack-layer diff-bg-stack">
                   {basePlateLayers.map((layer) => {
                     const isOn = enabledPlates[layer.name] !== false;
+                    const url = plateMono ? layer.monoUrl : layer.colorUrl;
+                    if (!url) return null;
                     return (
-                      <React.Fragment key={layer.name}>
-                        <img
-                          src={layer.colorUrl}
-                          alt=""
-                          className="plate-layer-img"
-                          draggable={false}
-                          style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
-                        />
-                        <img
-                          src={layer.monoUrl}
-                          alt=""
-                          className="plate-layer-img"
-                          draggable={false}
-                          style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
-                        />
-                      </React.Fragment>
+                      <img
+                        key={layer.name}
+                        src={url}
+                        alt=""
+                        className="plate-layer-img"
+                        draggable={false}
+                        style={{ visibility: isOn ? "visible" : "hidden" }}
+                      />
                     );
                   })}
                 </div>
@@ -515,6 +497,8 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
                 <div className="plate-stack-layer">
                   {basePlateLayers.map((layer) => {
                     const isOn = enabledPlates[layer.name] !== false;
+                    const url = plateMono ? layer.monoUrl : layer.colorUrl;
+                    if (!url) return null;
                     const [dxMm, dyMm] = regShifts[layer.name] ?? [0, 0];
                     const shiftStyle: React.CSSProperties = {
                       transform:
@@ -523,28 +507,17 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
                           : undefined,
                     };
                     return (
-                      <React.Fragment key={layer.name}>
-                        <img
-                          src={layer.colorUrl}
-                          alt=""
-                          className="plate-layer-img"
-                          draggable={false}
-                          style={{
-                            ...shiftStyle,
-                            visibility: isOn && !plateMono ? "visible" : "hidden",
-                          }}
-                        />
-                        <img
-                          src={layer.monoUrl}
-                          alt=""
-                          className="plate-layer-img"
-                          draggable={false}
-                          style={{
-                            ...shiftStyle,
-                            visibility: isOn && plateMono ? "visible" : "hidden",
-                          }}
-                        />
-                      </React.Fragment>
+                      <img
+                        key={layer.name}
+                        src={url}
+                        alt=""
+                        className="plate-layer-img"
+                        draggable={false}
+                        style={{
+                          ...shiftStyle,
+                          visibility: isOn ? "visible" : "hidden",
+                        }}
+                      />
                     );
                   })}
                 </div>

@@ -112,7 +112,8 @@ def _safe_docinfo_str(val) -> str:
         return s.encode("utf-8", "replace").decode("utf-8")
 
 
-def detect(path: Path, original_name: str) -> DetectResult:
+def detect_header(path: Path, original_name: str) -> DetectResult | None:
+    """ヘッダのみで非PDF/旧形式を即判定する。PDF として開ける場合は None を返す。"""
     with open(path, "rb") as f:
         head = f.read(1024)
     ext = Path(original_name).suffix.lower()
@@ -128,6 +129,44 @@ def detect(path: Path, original_name: str) -> DetectResult:
 
     if b"%PDF-" not in head:
         return DetectResult("unsupported", "対応していないファイル形式です（PDF / AI のみ対応）。")
+    return None
+
+
+def detect_from_pdf(pdf: pikepdf.Pdf, path: Path, original_name: str) -> DetectResult:
+    """既に開いている `pikepdf.Pdf` を再利用して形式を判定する（二重オープン回避）。"""
+    ext = Path(original_name).suffix.lower()
+    producer = _safe_docinfo_str(pdf.docinfo.get("/Producer")) if pdf.docinfo else ""
+    creator = _safe_docinfo_str(pdf.docinfo.get("/Creator")) if pdf.docinfo else ""
+    is_ai = ext == ".ai" or _is_illustrator(pdf)
+    if is_ai:
+        text = _page_text(path)
+        if any(m in text for m in AI_PLACEHOLDER_MARKERS) and _has_ai_private_data(pdf):
+            return DetectResult(
+                "ai_no_pdf",
+                "このAIファイルは「PDF互換ファイルを作成」がオフの状態で保存されているため、"
+                "製版データを解析できません。Illustratorで開き、保存オプションの"
+                "「PDF互換ファイルを作成」にチェックを入れて再保存してください。",
+                producer,
+                creator,
+            )
+        if any(m in text for m in AI_PLACEHOLDER_MARKERS):
+            return DetectResult(
+                "ai_no_pdf",
+                "このAIファイルにはPDF互換データが含まれていません。"
+                "「PDF互換ファイルを作成」をオンにして再保存してください。",
+                producer,
+                creator,
+            )
+        return DetectResult("ai", "", producer, creator)
+    if _is_esko(pdf, producer, creator):
+        return DetectResult("esko_pdf", "", producer, creator)
+    return DetectResult("pdf", "", producer, creator)
+
+
+def detect(path: Path, original_name: str) -> DetectResult:
+    head_res = detect_header(path, original_name)
+    if head_res is not None:
+        return head_res
 
     try:
         pdf = pikepdf.open(path)
@@ -137,29 +176,4 @@ def detect(path: Path, original_name: str) -> DetectResult:
         return DetectResult("unsupported", f"PDFとして読み込めませんでした: {e}")
 
     with pdf:
-        producer = _safe_docinfo_str(pdf.docinfo.get("/Producer")) if pdf.docinfo else ""
-        creator = _safe_docinfo_str(pdf.docinfo.get("/Creator")) if pdf.docinfo else ""
-        is_ai = ext == ".ai" or _is_illustrator(pdf)
-        if is_ai:
-            text = _page_text(path)
-            if any(m in text for m in AI_PLACEHOLDER_MARKERS) and _has_ai_private_data(pdf):
-                return DetectResult(
-                    "ai_no_pdf",
-                    "このAIファイルは「PDF互換ファイルを作成」がオフの状態で保存されているため、"
-                    "製版データを解析できません。Illustratorで開き、保存オプションの"
-                    "「PDF互換ファイルを作成」にチェックを入れて再保存してください。",
-                    producer,
-                    creator,
-                )
-            if any(m in text for m in AI_PLACEHOLDER_MARKERS):
-                return DetectResult(
-                    "ai_no_pdf",
-                    "このAIファイルにはPDF互換データが含まれていません。"
-                    "「PDF互換ファイルを作成」をオンにして再保存してください。",
-                    producer,
-                    creator,
-                )
-            return DetectResult("ai", "", producer, creator)
-        if _is_esko(pdf, producer, creator):
-            return DetectResult("esko_pdf", "", producer, creator)
-        return DetectResult("pdf", "", producer, creator)
+        return detect_from_pdf(pdf, path, original_name)

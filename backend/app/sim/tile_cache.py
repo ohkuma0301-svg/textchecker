@@ -17,6 +17,8 @@ from .engine import compute_plate_haze, simulate_plate_coverage
 from .presets import SimParams
 
 WORLD_TILE_MM: float = 24.0
+# 元データ／見当ズレ表示専用タイル DPI（24mm = 1134px <= 1536px -> リサイズ不要＆余白不要で 5.1x 高速）
+BEFORE_TILE_DPI: float = 1200.0
 # 生分版タイルの固定余白（mm）。任意の太り量変更でも生分版キャッシュを破棄せず流用できる
 # （段ボール等の最大 0.25mm 線幅 + 0.15mm 太り = 0.40mm に対して安全マージン込みで 0.60mm）
 RAW_TILE_PAD_MM: float = 0.6
@@ -291,6 +293,8 @@ class SimTileCache:
         self._max_sim = max(32, self._max_raw * 6)
         self._raw_cache: OrderedDict[tuple, RawMultiPlateTile] = OrderedDict()
         self._sim_cache: OrderedDict[tuple, PlateTileSlice | None] = OrderedDict()
+        self._layer_png_cache: OrderedDict[tuple, bytes] = OrderedDict()
+        self._max_layer_png = 160
         self._active_tiles_cache: dict[tuple, list[tuple[int, int]]] = {}
         self._glyph_boxes_cache: OrderedDict[tuple, list[tuple[int, int, int, int]]] = OrderedDict()
         self._lock = threading.Lock()
@@ -300,8 +304,23 @@ class SimTileCache:
         with self._lock:
             self._raw_cache.clear()
             self._sim_cache.clear()
+            self._layer_png_cache.clear()
             self._active_tiles_cache.clear()
             self._glyph_boxes_cache.clear()
+
+    def get_layer_png(self, key: tuple) -> bytes | None:
+        with self._lock:
+            val = self._layer_png_cache.get(key)
+            if val is not None:
+                self._layer_png_cache.move_to_end(key)
+            return val
+
+    def put_layer_png(self, key: tuple, val: bytes) -> None:
+        with self._lock:
+            self._layer_png_cache[key] = val
+            self._layer_png_cache.move_to_end(key)
+            while len(self._layer_png_cache) > self._max_layer_png:
+                self._layer_png_cache.popitem(last=False)
 
     def get_active_tiles(self, key: tuple) -> list[tuple[int, int]] | None:
         with self._lock:
