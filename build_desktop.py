@@ -36,11 +36,7 @@ def main() -> None:
 
     pyinstaller = _find_pyinstaller()
     sep = os.pathsep  # Windows=';', macOS/Linux=':'
-
-    # rapidocr のモデル・設定ファイルをすべて同梱
-    import rapidocr
-
-    rapidocr_dir = Path(rapidocr.__file__).resolve().parent
+    bundle_ocr = os.environ.get("TC_BUNDLE_OCR") == "1"
 
     cmd = [
         pyinstaller,
@@ -57,9 +53,17 @@ def main() -> None:
         str(BACKEND),
         "--add-data",
         f"{FRONTEND_DIST}{sep}frontend/dist",
-        "--add-data",
-        f"{rapidocr_dir}{sep}rapidocr",
     ]
+
+    if bundle_ocr:
+        import rapidocr
+
+        rapidocr_dir = Path(rapidocr.__file__).resolve().parent
+        cmd.extend(["--add-data", f"{rapidocr_dir}{sep}rapidocr"])
+    else:
+        # 本番の 2400 dpi 版別ラスター判定は OCR 不要のため、軽量・高速起動パッケージとして除外
+        for mod in ("rapidocr", "onnxruntime", "pyclipper", "shapely.tests"):
+            cmd.extend(["--exclude-module", mod])
 
     if sys.platform == "win32" and (TOOLS_GS / "bin" / "gswin64c.exe").is_file():
         cmd.extend(["--add-data", f"{TOOLS_GS}{sep}tools/gs"])
@@ -76,8 +80,6 @@ def main() -> None:
             "--collect-all",
             "shapely",
             "--collect-all",
-            "onnxruntime",
-            "--collect-all",
             "uvicorn",
             "--hidden-import",
             "uvicorn.logging",
@@ -90,6 +92,8 @@ def main() -> None:
             str(BACKEND / "app" / "desktop.py"),
         ]
     )
+    if bundle_ocr:
+        cmd[-1:-1] = ["--collect-all", "onnxruntime"]
 
     print("Running PyInstaller...")
     subprocess.run(cmd, check=True)

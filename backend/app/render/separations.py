@@ -200,6 +200,7 @@ def encode_fast_png(
     *,
     color_type: int,
     plte_rgb: bytes | None = None,
+    trns: bytes | None = None,
     compress_level: int = 1,
 ) -> bytes:
     """PNG フィルタ=0 + zlib(level=1) で高速 PNG エンコードする（OpenCV の 5 フィルタ探索と BGR 変換を完全回避）。
@@ -237,9 +238,44 @@ def encode_fast_png(
     parts = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr)]
     if color_type == 3 and plte_rgb is not None:
         parts.append(_png_chunk(b"PLTE", plte_rgb))
+        if trns is not None:
+            parts.append(_png_chunk(b"tRNS", trns))
     parts.append(_png_chunk(b"IDAT", idat))
     parts.append(_png_chunk(b"IEND", b""))
     return b"".join(parts)
+
+
+_DIFF_MARKS_PLTE = bytes([
+    0, 0, 0,        # 0: transparent
+    96, 165, 250,   # 1: haze (skyblue)
+    37, 99, 235,    # 2: dropout (blue)
+    239, 68, 68,    # 3: fill-in / gain (red)
+])
+_DIFF_MARKS_TRNS = bytes([0, 225, 245, 245])
+
+
+@lru_cache(maxsize=64)
+def encode_empty_diff_marks_png(h: int, w: int) -> bytes:
+    """完全透過の差分マーク PNG（差分なし版向け 0ms キャッシュ応答）。"""
+    return encode_fast_png(
+        np.zeros((h, w), dtype=np.uint8),
+        color_type=3,
+        plte_rgb=_DIFF_MARKS_PLTE,
+        trns=_DIFF_MARKS_TRNS,
+    )
+
+
+def encode_diff_marks_png(idx_u8: np.ndarray) -> bytes:
+    """差分マーク配列 (0=透過, 1=カスレ水色, 2=欠落青, 3=潰れ赤) を透過インデックス PNG で超高速出力する。"""
+    if cv2.minMaxLoc(idx_u8)[1] == 0:
+        h, w = idx_u8.shape
+        return encode_empty_diff_marks_png(h, w)
+    return encode_fast_png(
+        idx_u8,
+        color_type=3,
+        plte_rgb=_DIFF_MARKS_PLTE,
+        trns=_DIFF_MARKS_TRNS,
+    )
 
 
 def _grayscale_png_to_indexed_png(gray_png: bytes, palette_rgb_bytes: bytes) -> bytes:

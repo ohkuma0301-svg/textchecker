@@ -51,6 +51,9 @@ export interface Messages {
   negSection: (count: number) => string;
   negEndMode: string;
   negAddBox: string;
+  negAutoDetect: string;
+  negAutoDetectFound: (count: number) => string;
+  negAutoDetectNone: string;
   negHint: string;
   negNone: string;
   negLabel: (idx: number) => string;
@@ -162,6 +165,9 @@ const MESSAGES: Record<Lang, Messages> = {
     negSection: (c) => `白抜き（ネガ）領域 (${c})`,
     negEndMode: "枠指定を終了",
     negAddBox: "＋ 枠を追加",
+    negAutoDetect: "自動検出",
+    negAutoDetectFound: (c) => `白抜き部分の候補を ${c} 箇所検出して追加しました。`,
+    negAutoDetectNone: "白抜き文字の候補領域は見つかりませんでした（必要時は「＋ 枠を追加」で手動指定できます）。",
     negHint: "プレビュー上をドラッグして白抜き文字の範囲を囲んでください",
     negNone: "指定なし（すべてポジ文字として判定）",
     negLabel: (i) => `白抜き #${i}`,
@@ -272,6 +278,9 @@ const MESSAGES: Record<Lang, Messages> = {
     negSection: (c) => `Knockout (Negative) Areas (${c})`,
     negEndMode: "Finish Drawing",
     negAddBox: "+ Add Area",
+    negAutoDetect: "Auto Detect",
+    negAutoDetectFound: (c) => `Auto-detected and added ${c} knockout area(s).`,
+    negAutoDetectNone: "No knockout text areas found (you can still draw one manually).",
     negHint: "Drag on the preview to enclose knockout (white) text.",
     negNone: "None (all text simulated as positive ink)",
     negLabel: (i) => `Knockout #${i}`,
@@ -382,6 +391,9 @@ const MESSAGES: Record<Lang, Messages> = {
     negSection: (c) => `Vùng chữ âm bản / chữ trắng (${c})`,
     negEndMode: "Kết thúc vẽ khung",
     negAddBox: "+ Thêm vùng",
+    negAutoDetect: "Tự động tìm",
+    negAutoDetectFound: (c) => `Đã tự động phát hiện và thêm ${c} vùng chữ âm bản.`,
+    negAutoDetectNone: "Không tìm thấy vùng chữ âm bản (bạn vẫn có thể khoanh thủ công).",
     negHint: "Kéo chuột trên bản xem trước để khoanh vùng chữ âm bản (chữ trắng).",
     negNone: "Không có (mô phỏng toàn bộ là chữ dương bản)",
     negLabel: (i) => `Âm bản #${i}`,

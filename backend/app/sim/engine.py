@@ -370,6 +370,95 @@ def _simulate_plate_core(
     return after_u8, haze_u8
 
 
+def _find_sparse_active_rects(
+    before: np.ndarray,
+    pad: int,
+    bg_val: int,
+    block: int = 128,
+) -> list[tuple[int, int, int, int]] | None:
+    """128×128 粗グリッドで「非均一セルまたは隣接セルと値が異なるセル」の連結外接矩形群を返す。
+
+    - 全画素が同一値の内部セル（pad px 近傍まで完全均一）は Opening / GaussianBlur の不動点のため
+      100% ビット完全一致のまま演算スキップできる。
+    - 面積削減率が十分（< 65%）な場合のみ矩形リスト `[(y0, y1, x0, x1), ...]` を返し、そうでなければ None。
+    """
+    h, w = before.shape
+    if h < block * 3 or w < block * 3:
+        return None
+
+    nh = (h + block - 1) // block
+    nw = (w + block - 1) // block
+    cmin = np.empty((nh, nw), dtype=np.uint8)
+    cmax = np.empty((nh, nw), dtype=np.uint8)
+
+    bh = h // block
+    bw = w // block
+    if bh > 0 and bw > 0:
+        grid = before[: bh * block, : bw * block].reshape(bh, block, bw, block)
+        cmin[:bh, :bw] = grid.min(axis=(1, 3))
+        cmax[:bh, :bw] = grid.max(axis=(1, 3))
+    if bw < nw and bh > 0:
+        r_strip = before[: bh * block, bw * block :].reshape(bh, block, w - bw * block)
+        cmin[:bh, bw] = r_strip.min(axis=(1, 2))
+        cmax[:bh, bw] = r_strip.max(axis=(1, 2))
+    if bh < nh and bw > 0:
+        b_strip = before[bh * block :, : bw * block].reshape(h - bh * block, bw, block)
+        cmin[bh, :bw] = b_strip.min(axis=(0, 2))
+        cmax[bh, :bw] = b_strip.max(axis=(0, 2))
+    if bh < nh and bw < nw:
+        corner = before[bh * block :, bw * block :]
+        cmin[bh, bw] = corner.min()
+        cmax[bh, bw] = corner.max()
+
+    # セル内変化あり、または隣接セルと値が異なるセルを活性マーク
+    active = cmin != cmax
+    if nh > 1:
+        diff_v = (cmin[:-1, :] != cmin[1:, :]) | (cmax[:-1, :] != cmax[1:, :])
+        active[:-1, :] |= diff_v
+        active[1:, :] |= diff_v
+    if nw > 1:
+        diff_h = (cmin[:, :-1] != cmin[:, 1:]) | (cmax[:, :-1] != cmax[:, 1:])
+        active[:, :-1] |= diff_h
+        active[:, 1:] |= diff_h
+
+    # 外周境界は BORDER_CONSTANT=0 の影響を受けるため、bg_val 以外の外周セルも必ず活性扱い
+    active[0, :] |= (cmin[0, :] != bg_val) | (cmax[0, :] != bg_val)
+    active[nh - 1, :] |= (cmin[nh - 1, :] != bg_val) | (cmax[nh - 1, :] != bg_val)
+    active[:, 0] |= (cmin[:, 0] != bg_val) | (cmax[:, 0] != bg_val)
+    active[:, nw - 1] |= (cmin[:, nw - 1] != bg_val) | (cmax[:, nw - 1] != bg_val)
+
+    # pad px 分だけ粗グリッドを膨張（通常 1 セル）
+    dil_r = max(1, (pad + block - 1) // block)
+    k = dil_r * 2 + 1
+    active_u8 = cv2.dilate(active.astype(np.uint8), np.ones((k, k), dtype=np.uint8))
+
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(active_u8, connectivity=8)
+    if n_cc <= 1:
+        return []
+
+    rects: list[tuple[int, int, int, int]] = []
+    total_area = 0
+    for i in range(1, n_cc):
+        gx0 = int(stats[i, cv2.CC_STAT_LEFT])
+        gy0 = int(stats[i, cv2.CC_STAT_TOP])
+        gw = int(stats[i, cv2.CC_STAT_WIDTH])
+        gh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        y0 = gy0 * block
+        y1 = min(h, (gy0 + gh) * block)
+        x0 = gx0 * block
+        x1 = min(w, (gx0 + gw) * block)
+        py0 = max(0, y0 - pad)
+        py1 = min(h, y1 + pad)
+        px0 = max(0, x0 - pad)
+        px1 = min(w, x1 + pad)
+        total_area += (py1 - py0) * (px1 - px0)
+        rects.append((y0, y1, x0, x1))
+
+    if total_area >= int(0.68 * h * w):
+        return None
+    return rects
+
+
 def simulate_plate_coverage(
     cov_u8: np.ndarray,
     params: SimParams,
@@ -442,20 +531,43 @@ def simulate_plate_coverage(
         ry = max(1, int(math.ceil(gy * 1.6)) + 1) if gy >= 1e-4 else 0
         t_thresh = 0.5 * (1.0 - math.erf(1.0 / (math.sqrt(2.0) * k)))
 
-    # 厳密タイト bbox ROI クロップ:
-    # - ポジ(negative=False): 紙白背景(0)は BORDER_CONSTANT=0 と完全一致するためビット完全等価
-    # - ネガ(negative=True) : ベタ背景(255)は反転後 0 となり同様にビット完全等価
+    # 1) 厳密タイト bbox ROI クロップ（背景が均一 0 / 255 のとき最速）
+    # 2) さらに 128×128 粗グリッドで非均一領域＋境界のみ抽出し、ベタ255内部や空帯を 100% ビット一致スキップ
     h, w = before.shape
     roi_applied = False
-    if (not negative and min_v == 0) or (negative and max_v == 255):
-        bg_val = 0 if not negative else 255
+    bg_val = 0 if not negative else 255
+    pad_a = max(kx_hi, ky_hi) if compute_haze else max(kx, ky)
+    pad = pad_a + max(kx_odd // 2, ky_odd // 2, rx, ry) + 4
+
+    sparse_rects = _find_sparse_active_rects(before, pad, bg_val, block=128)
+    if sparse_rects is not None:
+        after_u8 = before.copy()
+        haze_u8 = np.zeros((h, w), dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
+        for y0, y1, x0, x1 in sparse_rects:
+            py0 = max(0, y0 - pad)
+            py1 = min(h, y1 + pad)
+            px0 = max(0, x0 - pad)
+            px1 = min(w, x1 + pad)
+            sub_work = np.ascontiguousarray(before[py0:py1, px0:px1])
+            sub_after, sub_haze = _simulate_plate_core(
+                sub_work, p, px_per_mm, negative,
+                kx, ky, kx_hi, ky_hi, gx, gy, k,
+                sigma_x, sigma_y, kx_odd, ky_odd, rx, ry, t_thresh,
+                compute_haze=compute_haze,
+            )
+            oy = y0 - py0
+            ox = x0 - px0
+            after_u8[y0:y1, x0:x1] = sub_after[oy : oy + (y1 - y0), ox : ox + (x1 - x0)]
+            if compute_haze:
+                haze_u8[y0:y1, x0:x1] = sub_haze[oy : oy + (y1 - y0), ox : ox + (x1 - x0)]
+        roi_applied = True
+    elif (not negative and min_v == 0) or (negative and max_v == 255):
         nz_rows = np.any(before != bg_val, axis=1)
         row_idx = np.flatnonzero(nz_rows)
         if row_idx.size > 0:
             nz_cols = np.any(before[row_idx[0] : row_idx[-1] + 1, :] != bg_val, axis=0)
             col_idx = np.flatnonzero(nz_cols)
             if col_idx.size > 0:
-                pad = max(kx_hi, ky_hi) + max(kx_odd // 2, ky_odd // 2, rx, ry) + 4
                 ry0 = max(0, int(row_idx[0]) - pad)
                 ry1 = min(h, int(row_idx[-1]) + 1 + pad)
                 rx0 = max(0, int(col_idx[0]) - pad)
@@ -536,13 +648,29 @@ def compute_plate_haze(
         return np.zeros_like(before, dtype=np.uint8)
 
     h, w = before.shape
+    bg_val = 0 if not negative else 255
+    pad = max(kx_hi, ky_hi) + 4
+    sparse_rects = _find_sparse_active_rects(before, pad, bg_val, block=128)
+    if sparse_rects is not None:
+        haze_u8 = np.zeros((h, w), dtype=np.uint8)
+        for y0, y1, x0, x1 in sparse_rects:
+            py0 = max(0, y0 - pad)
+            py1 = min(h, y1 + pad)
+            px0 = max(0, x0 - pad)
+            px1 = min(w, x1 + pad)
+            sub_haze = _compute_haze_core(
+                np.ascontiguousarray(before[py0:py1, px0:px1]), negative, kx, ky, kx_hi, ky_hi
+            )
+            oy = y0 - py0
+            ox = x0 - px0
+            haze_u8[y0:y1, x0:x1] = sub_haze[oy : oy + (y1 - y0), ox : ox + (x1 - x0)]
+        return haze_u8
+
     if (not negative and min_v == 0) or (negative and max_v == 255):
-        bg_val = 0 if not negative else 255
         row_idx = np.flatnonzero(np.any(before != bg_val, axis=1))
         if row_idx.size > 0:
             col_idx = np.flatnonzero(np.any(before[row_idx[0] : row_idx[-1] + 1, :] != bg_val, axis=0))
             if col_idx.size > 0:
-                pad = max(kx_hi, ky_hi) + 4
                 ry0 = max(0, int(row_idx[0]) - pad)
                 ry1 = min(h, int(row_idx[-1]) + 1 + pad)
                 rx0 = max(0, int(col_idx[0]) - pad)

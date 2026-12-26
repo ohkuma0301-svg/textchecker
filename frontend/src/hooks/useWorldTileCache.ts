@@ -5,6 +5,7 @@ import {
   prepareWorldTiles,
 } from "../api";
 import type { JobSummary, PreviewMode, SimParams } from "../types";
+import { createPlatePairFromPngBytes, isWhiteLikeInk } from "../utils/platePng";
 
 export const BASE_PX_PER_MM = 4;
 export const WORLD_TILE_MM = 24.0;
@@ -25,7 +26,7 @@ export interface CachedWorldTile {
   afterColor: Record<string, string>;
   afterMono: Record<string, string>;
   diffKey: string;
-  diffUrl?: string;
+  diffMarks: Record<string, string>;
   lastUsed: number;
 }
 
@@ -47,13 +48,15 @@ function revokeWorldTileUrls(tile: CachedWorldTile): void {
   const seen = new Set<string>();
   const add = (m?: Record<string, string>) => {
     if (!m) return;
-    for (const u of Object.values(m)) seen.add(u);
+    for (const u of Object.values(m)) {
+      if (u) seen.add(u);
+    }
   };
   add(tile.beforeColor);
   add(tile.beforeMono);
   add(tile.afterColor);
   add(tile.afterMono);
-  if (tile.diffUrl) seen.add(tile.diffUrl);
+  add(tile.diffMarks);
   for (const u of seen) URL.revokeObjectURL(u);
 }
 
@@ -65,11 +68,9 @@ interface UseWorldTileCacheArgs {
   isPanning: boolean;
   previewMode: PreviewMode;
   splitRightMode: "after" | "diff";
-  plateMono: boolean;
   simParams: SimParams;
   simPlateList: string[];
   simPlateKey: string;
-  activePlateList: string[] | null;
   pageNegBoxes: [number, number, number, number][];
 }
 
@@ -81,14 +82,22 @@ export function useWorldTileCache({
   isPanning,
   previewMode,
   splitRightMode,
-  plateMono,
   simParams,
   simPlateList,
   simPlateKey,
-  activePlateList,
   pageNegBoxes,
 }: UseWorldTileCacheArgs) {
   const currentPage = job?.pages[pageIdx] ?? null;
+
+  const whiteInkSet = useMemo(() => {
+    const s = new Set<string>();
+    if (job) {
+      for (const ink of job.inks) {
+        if (isWhiteLikeInk(ink)) s.add(ink.name);
+      }
+    }
+    return s;
+  }, [job]);
 
   const worldTilesRef = useRef<Map<string, CachedWorldTile>>(new Map());
   const [worldTilesVer, setWorldTilesVer] = useState(0);
@@ -123,12 +132,10 @@ export function useWorldTileCache({
     };
   }, []);
 
-  // ページ切替時はワールドタイルキャッシュを初期化
   useEffect(() => {
     clearWorldTiles();
   }, [pageIdx, clearWorldTiles]);
 
-  // 現在の表示領域が重なる離散 24mm ワールドタイル範囲
   const tileGridView = useMemo<TileGridView | null>(() => {
     const stage = stageRef.current;
     if (!job || !currentPage || !stage) return null;
@@ -153,7 +160,6 @@ export function useWorldTileCache({
     const exactLimit = hasSpotInks ? 16 : 49;
     let isOverview = numTiles > exactLimit;
 
-    // 元データモードで事前分版ベース画像（最大4200px）が画面実ピクセル以上の密度なら広域ベースをそのまま使う
     if (!isOverview && previewMode === "before") {
       const baseSize = job.base_plate_sizes?.[String(pageIdx)];
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
@@ -190,36 +196,20 @@ export function useWorldTileCache({
     ].join("#");
   }, [simParams, simPlateKey, pageNegBoxes]);
 
-  const activePlateKey = useMemo(
-    () => (activePlateList === null ? "__ALL__" : activePlateList.join("\u0001")),
-    [activePlateList]
-  );
-
-  const diffConfigKey = useMemo(
-    () => `${simConfigKey}@${activePlateKey}@${plateMono ? "M" : "C"}`,
-    [simConfigKey, activePlateKey, plateMono]
-  );
-
   const effectiveSimKey = previewMode === "before" ? "" : simConfigKey;
-  const effectiveDiffKey =
-    previewMode === "diff" || (previewMode === "split" && splitRightMode === "diff")
-      ? diffConfigKey
-      : "";
 
   const simParamsRef = useRef(simParams);
   simParamsRef.current = simParams;
   const simPlateListRef = useRef(simPlateList);
   simPlateListRef.current = simPlateList;
-  const activePlateListRef = useRef(activePlateList);
-  activePlateListRef.current = activePlateList;
   const pageNegBoxesRef = useRef(pageNegBoxes);
   pageNegBoxesRef.current = pageNegBoxes;
   const tileGridViewRef = useRef(tileGridView);
   tileGridViewRef.current = tileGridView;
   const simConfigKeyRef = useRef(simConfigKey);
   simConfigKeyRef.current = simConfigKey;
-  const diffConfigKeyRef = useRef(diffConfigKey);
-  diffConfigKeyRef.current = diffConfigKey;
+  const whiteInkSetRef = useRef(whiteInkSet);
+  whiteInkSetRef.current = whiteInkSet;
 
   const gridKey = tileGridView?.gridKey ?? "";
 
@@ -227,7 +217,9 @@ export function useWorldTileCache({
     setIsOverviewSim(tileGridView?.isOverview ?? true);
   }, [tileGridView?.isOverview]);
 
-  // 固定 24mm ワールドタイルキャッシュ取得（未キャッシュの新規タイルだけを取得）
+  // 固定 24mm ワールドタイルキャッシュ取得
+  // - 1 回の単版 PNG 取得から PLTE 差し替えでカラー＆モノクロ両方を 0.01ms 生成（M キー切替 0ms）
+  // - 差分モードは既存 before 層 + 版別透過 diff_marks PNG を重ねる（版 ON/OFF・カラー/モノクロ切替 0ms）
   useEffect(() => {
     const gv = tileGridViewRef.current;
     if (!job || !currentPage || !gv || gv.isOverview || isPanning) {
@@ -239,22 +231,24 @@ export function useWorldTileCache({
       return;
     }
 
-    const needBefore = previewMode === "before" || previewMode === "split";
-    const needAfter =
-      previewMode === "after" || (previewMode === "split" && splitRightMode === "after");
     const needDiff =
       previewMode === "diff" || (previewMode === "split" && splitRightMode === "diff");
+    const needBefore = previewMode === "before" || previewMode === "split" || needDiff;
+    const needAfter =
+      previewMode === "after" || (previewMode === "split" && splitRightMode === "after");
     const curSimPlates = simPlateListRef.current;
     const simSet = new Set(curSimPlates);
-    const monoFlag = plateMono;
+    const curSimKey = simConfigKeyRef.current;
 
     const visibleKeys: string[] = [];
     const missingKeys: string[] = [];
     const now = Date.now();
     const cache = worldTilesRef.current;
 
-    const curSimKey = simConfigKeyRef.current;
-    const curDiffKey = diffConfigKeyRef.current;
+    const hasBeforePlate = (tile: CachedWorldTile, pname: string) =>
+      Boolean(tile.beforeMono[pname] || tile.beforeColor[pname]);
+    const hasAfterPlate = (tile: CachedWorldTile, pname: string) =>
+      tile.afterKey === curSimKey && Boolean(tile.afterMono[pname] || tile.afterColor[pname]);
 
     for (let ty = gv.ty0; ty <= gv.ty1; ty++) {
       for (let tx = gv.tx0; tx <= gv.tx1; tx++) {
@@ -266,35 +260,36 @@ export function useWorldTileCache({
           continue;
         }
         existing.lastUsed = now;
-        const bMap = monoFlag ? existing.beforeMono : existing.beforeColor;
-        const aMap = monoFlag ? existing.afterMono : existing.afterColor;
         let tileMissing = false;
 
         if (needBefore) {
           for (const pname of existing.activePlates) {
-            if (!bMap[pname]) {
+            if (!hasBeforePlate(existing, pname)) {
               tileMissing = true;
               break;
             }
           }
         }
         if (!tileMissing && needAfter) {
-          const afterKeyMatch = existing.afterKey === curSimKey;
           for (const pname of existing.activePlates) {
             if (simSet.has(pname)) {
-              if (!afterKeyMatch || !aMap[pname]) {
+              if (!hasAfterPlate(existing, pname)) {
                 tileMissing = true;
                 break;
               }
-            } else if (!bMap[pname]) {
+            } else if (!hasBeforePlate(existing, pname)) {
               tileMissing = true;
               break;
             }
           }
         }
         if (!tileMissing && needDiff) {
-          if (existing.diffKey !== curDiffKey || !existing.diffUrl) {
-            tileMissing = true;
+          const diffKeyMatch = existing.diffKey === curSimKey;
+          for (const pname of existing.activePlates) {
+            if (simSet.has(pname) && (!diffKeyMatch || !existing.diffMarks[pname])) {
+              tileMissing = true;
+              break;
+            }
           }
         }
         if (tileMissing) {
@@ -319,8 +314,12 @@ export function useWorldTileCache({
       if (cancelled) return;
       const curParams = simParamsRef.current;
       const curNegBoxes = pageNegBoxesRef.current;
-      const curActivePlates = activePlateListRef.current;
-      const prepMode: "before" | "after" | "diff" = needDiff ? "diff" : needAfter ? "after" : "before";
+      const whites = whiteInkSetRef.current;
+      const prepMode: "before" | "after" | "diff_marks" = needDiff
+        ? "diff_marks"
+        : needAfter
+          ? "after"
+          : "before";
 
       setTileLoading(true);
       setTileProgress({ percent: 10, stage: "prepare" });
@@ -345,6 +344,19 @@ export function useWorldTileCache({
       }, 180);
 
       const createdUrls: string[] = [];
+
+      const fetchPlatePair = async (
+        url: string,
+        isWhite: boolean
+      ): Promise<{ colorUrl: string; monoUrl: string }> => {
+        const resp = await fetch(url, { signal: ac.signal });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = await resp.arrayBuffer();
+        const pair = createPlatePairFromPngBytes(buf, isWhite);
+        createdUrls.push(...pair.createdUrls);
+        return { colorUrl: pair.colorUrl, monoUrl: pair.monoUrl };
+      };
+
       const fetchBlobUrl = async (url: string): Promise<string> => {
         const resp = await fetch(url, { signal: ac.signal });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -378,41 +390,37 @@ export function useWorldTileCache({
         const tileUpdates: {
           key: string;
           meta: { tx: number; ty: number; x0: number; y0: number; x1: number; y1: number; active_plates: string[] };
-          newBefore: Record<string, string>;
-          newAfter: Record<string, string>;
-          newDiff?: string;
+          newBeforeColor: Record<string, string>;
+          newBeforeMono: Record<string, string>;
+          newAfterColor: Record<string, string>;
+          newAfterMono: Record<string, string>;
+          newDiffMarks: Record<string, string>;
         }[] = [];
 
         for (const k of missingKeys) {
           const meta = prep.tiles[k];
           if (!meta) continue;
           const existing = cache.get(k);
-          const bExisting = existing ? (monoFlag ? existing.beforeMono : existing.beforeColor) : {};
-          const aExisting =
-            existing && existing.afterKey === curSimKey
-              ? monoFlag
-                ? existing.afterMono
-                : existing.afterColor
-              : {};
-
           const upd = {
             key: k,
             meta,
-            newBefore: {} as Record<string, string>,
-            newAfter: {} as Record<string, string>,
-            newDiff: undefined as string | undefined,
+            newBeforeColor: {} as Record<string, string>,
+            newBeforeMono: {} as Record<string, string>,
+            newAfterColor: {} as Record<string, string>,
+            newAfterMono: {} as Record<string, string>,
+            newDiffMarks: {} as Record<string, string>,
           };
           tileUpdates.push(upd);
 
           for (const pname of meta.active_plates) {
             const isSim = simSet.has(pname);
-            const wantBefore = (needBefore || (needAfter && !isSim)) && !bExisting[pname];
-            const wantAfter = needAfter && isSim && !aExisting[pname];
-            if (wantBefore) totalTasks += 1;
-            if (wantAfter) totalTasks += 1;
-          }
-          if (needDiff && (!existing || existing.diffKey !== curDiffKey || !existing.diffUrl)) {
-            totalTasks += 1;
+            const hasB = existing ? hasBeforePlate(existing, pname) : false;
+            const hasA = existing ? hasAfterPlate(existing, pname) : false;
+            const hasD = Boolean(existing && existing.diffKey === curSimKey && existing.diffMarks[pname]);
+
+            if ((needBefore || (needAfter && !isSim)) && !hasB) totalTasks += 1;
+            if (needAfter && isSim && !hasA) totalTasks += 1;
+            if (needDiff && isSim && !hasD) totalTasks += 1;
           }
         }
 
@@ -426,62 +434,61 @@ export function useWorldTileCache({
         for (const upd of tileUpdates) {
           const { tx, ty, active_plates } = upd.meta;
           const existing = cache.get(upd.key);
-          const bExisting = existing ? (monoFlag ? existing.beforeMono : existing.beforeColor) : {};
-          const aExisting =
-            existing && existing.afterKey === curSimKey
-              ? monoFlag
-                ? existing.afterMono
-                : existing.afterColor
-              : {};
 
           for (const pname of active_plates) {
             const isSim = simSet.has(pname);
-            const wantBefore = (needBefore || (needAfter && !isSim)) && !bExisting[pname];
-            const wantAfter = needAfter && isSim && !aExisting[pname];
+            const isWhite = whites.has(pname);
+            const hasB = existing ? hasBeforePlate(existing, pname) : false;
+            const hasA = existing ? hasAfterPlate(existing, pname) : false;
+            const hasD = Boolean(existing && existing.diffKey === curSimKey && existing.diffMarks[pname]);
 
-            if (wantBefore) {
+            if ((needBefore || (needAfter && !isSim)) && !hasB) {
+              // 白版は mono=true を 1 回取得、それ以外はカラー(8bit PLTE)を 1 回取得して 0.01ms でモノクロ派生
               const uB = buildWorldTileLayerUrl(job.job_id, pageIdx, tx, ty, "before", curParams, curNegBoxes, {
                 plates: [pname],
                 simPlates: curSimPlates,
-                mono: monoFlag,
+                mono: isWhite,
                 maxPx: 1536,
               });
               tasks.push(
-                fetchBlobUrl(uB).then((blobUrl) => {
-                  upd.newBefore[pname] = blobUrl;
+                fetchPlatePair(uB, isWhite).then(({ colorUrl, monoUrl }) => {
+                  if (colorUrl) upd.newBeforeColor[pname] = colorUrl;
+                  upd.newBeforeMono[pname] = monoUrl;
                   markDone();
                 })
               );
             }
-            if (wantAfter) {
+
+            if (needAfter && isSim && !hasA) {
               const uA = buildWorldTileLayerUrl(job.job_id, pageIdx, tx, ty, "after", curParams, curNegBoxes, {
                 plates: [pname],
                 simPlates: curSimPlates,
-                mono: monoFlag,
+                mono: isWhite,
                 maxPx: 1536,
               });
               tasks.push(
-                fetchBlobUrl(uA).then((blobUrl) => {
-                  upd.newAfter[pname] = blobUrl;
+                fetchPlatePair(uA, isWhite).then(({ colorUrl, monoUrl }) => {
+                  if (colorUrl) upd.newAfterColor[pname] = colorUrl;
+                  upd.newAfterMono[pname] = monoUrl;
                   markDone();
                 })
               );
             }
-          }
 
-          if (needDiff && (!existing || existing.diffKey !== curDiffKey || !existing.diffUrl)) {
-            const uD = buildWorldTileLayerUrl(job.job_id, pageIdx, tx, ty, "diff", curParams, curNegBoxes, {
-              plates: curActivePlates,
-              simPlates: curSimPlates,
-              mono: monoFlag,
-              maxPx: 1536,
-            });
-            tasks.push(
-              fetchBlobUrl(uD).then((blobUrl) => {
-                upd.newDiff = blobUrl;
-                markDone();
-              })
-            );
+            if (needDiff && isSim && !hasD) {
+              const uD = buildWorldTileLayerUrl(job.job_id, pageIdx, tx, ty, "diff_marks", curParams, curNegBoxes, {
+                plates: [pname],
+                simPlates: curSimPlates,
+                mono: false,
+                maxPx: 1536,
+              });
+              tasks.push(
+                fetchBlobUrl(uD).then((blobUrl) => {
+                  upd.newDiffMarks[pname] = blobUrl;
+                  markDone();
+                })
+              );
+            }
           }
         }
 
@@ -494,14 +501,20 @@ export function useWorldTileCache({
         const commitTs = Date.now();
         for (const upd of tileUpdates) {
           const prev = cache.get(upd.key);
+          const keepAfter = Boolean(prev && prev.afterKey === curSimKey);
+          const keepDiff = Boolean(prev && prev.diffKey === curSimKey);
+
           const tile: CachedWorldTile = prev
             ? {
                 ...prev,
                 activePlates: upd.meta.active_plates,
                 beforeColor: { ...prev.beforeColor },
                 beforeMono: { ...prev.beforeMono },
-                afterColor: prev.afterKey === curSimKey ? { ...prev.afterColor } : {},
-                afterMono: prev.afterKey === curSimKey ? { ...prev.afterMono } : {},
+                afterKey: keepAfter ? prev.afterKey : "",
+                afterColor: keepAfter ? { ...prev.afterColor } : {},
+                afterMono: keepAfter ? { ...prev.afterMono } : {},
+                diffKey: keepDiff ? prev.diffKey : "",
+                diffMarks: keepDiff ? { ...prev.diffMarks } : {},
                 lastUsed: commitTs,
               }
             : {
@@ -519,40 +532,40 @@ export function useWorldTileCache({
                 afterColor: {},
                 afterMono: {},
                 diffKey: "",
+                diffMarks: {},
                 lastUsed: commitTs,
               };
 
-          if (prev && prev.afterKey && prev.afterKey !== curSimKey && needAfter) {
+          if (prev && !keepAfter && (needAfter || needDiff)) {
             const oldAfter = [
               ...Object.values(prev.afterColor),
               ...Object.values(prev.afterMono),
-            ];
-            window.setTimeout(() => {
-              for (const u of oldAfter) URL.revokeObjectURL(u);
-            }, 500);
-          }
-
-          if (monoFlag) {
-            Object.assign(tile.beforeMono, upd.newBefore);
-            if (needAfter) {
-              Object.assign(tile.afterMono, upd.newAfter);
-              tile.afterKey = curSimKey;
+            ].filter(Boolean);
+            if (oldAfter.length > 0) {
+              window.setTimeout(() => {
+                for (const u of new Set(oldAfter)) URL.revokeObjectURL(u);
+              }, 500);
             }
-          } else {
-            Object.assign(tile.beforeColor, upd.newBefore);
-            if (needAfter) {
-              Object.assign(tile.afterColor, upd.newAfter);
-              tile.afterKey = curSimKey;
+          }
+          if (prev && !keepDiff && needDiff) {
+            const oldDiffs = Object.values(prev.diffMarks).filter(Boolean);
+            if (oldDiffs.length > 0) {
+              window.setTimeout(() => {
+                for (const u of new Set(oldDiffs)) URL.revokeObjectURL(u);
+              }, 500);
             }
           }
 
-          if (upd.newDiff) {
-            const oldDiff = prev?.diffUrl;
-            tile.diffUrl = upd.newDiff;
-            tile.diffKey = curDiffKey;
-            if (oldDiff && oldDiff !== upd.newDiff) {
-              window.setTimeout(() => URL.revokeObjectURL(oldDiff), 500);
-            }
+          Object.assign(tile.beforeColor, upd.newBeforeColor);
+          Object.assign(tile.beforeMono, upd.newBeforeMono);
+          if (needAfter) {
+            Object.assign(tile.afterColor, upd.newAfterColor);
+            Object.assign(tile.afterMono, upd.newAfterMono);
+            tile.afterKey = curSimKey;
+          }
+          if (needDiff) {
+            Object.assign(tile.diffMarks, upd.newDiffMarks);
+            tile.diffKey = curSimKey;
           }
 
           cache.set(upd.key, tile);
@@ -593,7 +606,7 @@ export function useWorldTileCache({
           toastTimer = null;
         }
       }
-    }, 120);
+    }, 100);
 
     return () => {
       cancelled = true;
@@ -610,9 +623,7 @@ export function useWorldTileCache({
     isPanning,
     previewMode,
     splitRightMode,
-    plateMono,
     effectiveSimKey,
-    effectiveDiffKey,
   ]);
 
   const renderedWorldTiles = useMemo(() => {
@@ -635,7 +646,6 @@ export function useWorldTileCache({
   return {
     renderedWorldTiles,
     simConfigKey,
-    diffConfigKey,
     isOverviewSim,
     tileLoading,
     showTileToast,

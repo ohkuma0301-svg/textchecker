@@ -31,7 +31,9 @@ interface LeftPanelProps {
   onUpdateParam: (key: keyof SimParams, value: number) => void;
   pageNegRegions: NegativeRegion[];
   drawNegMode: boolean;
+  detectingNeg: boolean;
   onToggleDrawNegMode: () => void;
+  onAutoDetectNeg: () => void;
   onFocusBox: (bbox: [number, number, number, number]) => void;
   onRemoveNegRegion: (id: string) => void;
   simTargetCount: number;
@@ -64,7 +66,9 @@ export const LeftPanel = React.memo(function LeftPanel({
   onUpdateParam,
   pageNegRegions,
   drawNegMode,
+  detectingNeg,
   onToggleDrawNegMode,
+  onAutoDetectNeg,
   onFocusBox,
   onRemoveNegRegion,
   simTargetCount,
@@ -324,13 +328,22 @@ export const LeftPanel = React.memo(function LeftPanel({
       <section className="section">
         <div className="section-header">
           <h2>{t.negSection(pageNegRegions.length)}</h2>
-          <button
-            className={`btn btn-sm ${drawNegMode ? "btn-primary" : ""}`}
-            disabled={!job}
-            onClick={onToggleDrawNegMode}
-          >
-            {drawNegMode ? t.negEndMode : t.negAddBox}
-          </button>
+          <div className="neg-btn-group">
+            <button
+              className="btn btn-sm"
+              disabled={!job || detectingNeg || busy}
+              onClick={onAutoDetectNeg}
+            >
+              {detectingNeg ? "..." : t.negAutoDetect}
+            </button>
+            <button
+              className={`btn btn-sm ${drawNegMode ? "btn-primary" : ""}`}
+              disabled={!job}
+              onClick={onToggleDrawNegMode}
+            >
+              {drawNegMode ? t.negEndMode : t.negAddBox}
+            </button>
+          </div>
         </div>
         {drawNegMode && <div className="neg-hint">{t.negHint}</div>}
         {pageNegRegions.length === 0 ? (

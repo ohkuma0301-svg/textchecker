@@ -148,13 +148,33 @@ export function buildPlateLayerUrl(
   return `/api/jobs/${jobId}/pages/${pageIdx}/plate-layer?${q.toString()}`;
 }
 
+export async function detectNegativeRegions(
+  jobId: string,
+  pageIdx: number,
+  plates?: string[] | null
+): Promise<{
+  page: number;
+  regions: { bbox: [number, number, number, number]; plates: string[]; glyph_count: number }[];
+}> {
+  const q = new URLSearchParams();
+  if (plates && plates.length > 0) {
+    q.set("plates", plates.join(","));
+  }
+  const qs = q.toString();
+  return handleJson(
+    await fetch(`/api/jobs/${jobId}/pages/${pageIdx}/detect-negative-regions${qs ? `?${qs}` : ""}`, {
+      method: "POST",
+    })
+  );
+}
+
 export function buildBaseSimLayerUrl(
   jobId: string,
   pageIdx: number,
   simParams: SimParams,
   negBoxes: [number, number, number, number][],
   opts: {
-    mode: "after" | "diff";
+    mode: "after" | "diff" | "diff_marks";
     plate?: string;
     plates?: string[] | null;
     simPlates?: string[] | null;
@@ -204,7 +224,7 @@ export async function prepareWorldTiles(
   simParams: SimParams,
   negBoxes: [number, number, number, number][],
   opts: {
-    mode?: "before" | "after" | "diff";
+    mode?: "before" | "after" | "diff" | "diff_marks";
     simPlates?: string[] | null;
   } = {},
   signal?: AbortSignal
@@ -236,7 +256,7 @@ export function buildWorldTileLayerUrl(
   pageIdx: number,
   tx: number,
   ty: number,
-  mode: "before" | "after" | "diff",
+  mode: "before" | "after" | "diff" | "diff_marks",
   simParams: SimParams,
   negBoxes: [number, number, number, number][],
   opts: { plates?: string[] | null; simPlates?: string[] | null; mono?: boolean; maxPx?: number } = {}

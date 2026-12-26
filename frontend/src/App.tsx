@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   buildBaseSimLayerUrl,
   buildPlateLayerUrl,
   cancelChecks,
   deletePreset,
+  detectNegativeRegions,
   fetchJobProgress,
   fetchPresets,
   loadSampleJob,
@@ -13,9 +14,11 @@ import {
   uploadFile,
 } from "./api";
 import { LeftPanel } from "./components/LeftPanel";
+import { PreviewCanvas } from "./components/PreviewCanvas";
 import { PreviewToolbar } from "./components/PreviewToolbar";
 import { RightPanel } from "./components/RightPanel";
-import { BASE_PX_PER_MM, useWorldTileCache } from "./hooks/useWorldTileCache";
+import { useViewport } from "./hooks/useViewport";
+import { useWorldTileCache } from "./hooks/useWorldTileCache";
 import {
   getMessages,
   loadInitialLang,
@@ -31,6 +34,7 @@ import type {
   PrintPreset,
   SimParams,
 } from "./types";
+import { isWhiteLikeInk } from "./utils/platePng";
 
 const DEFAULT_PARAMS: SimParams = {
   min_line_v_mm: 0.05,
@@ -42,24 +46,8 @@ const DEFAULT_PARAMS: SimParams = {
   bleed_strength: 0.35,
 };
 
-// 論理座標: 1mm = 4px（scale = 15.0 で 1500%、最大 4000% まで無段階拡大）
-const MIN_SCALE = 0.05;
-const MAX_SCALE = 40.0;
-
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
-}
-
 function formatMm(v: number): string {
   return v < 1.0 ? v.toFixed(3) : v.toFixed(2);
-}
-
-function isWhiteLikeInk(ink: { name: string; display_rgb: [number, number, number] }): boolean {
-  const low = ink.name.trim().toLowerCase();
-  if (["w", "w1", "w2", "opw", "op-w"].includes(low)) return true;
-  if (["white", "白", "シロ", "しろ", "ホワイト", "opaq"].some((tok) => low.includes(tok))) return true;
-  const [r, g, b] = ink.display_rgb;
-  return r >= 250 && g >= 250 && b >= 250;
 }
 
 export function App() {
@@ -94,50 +82,17 @@ export function App() {
     WARN: true,
   });
 
-  // プレビュー表示モード＆比較スライダー
   const [previewMode, setPreviewMode] = useState<PreviewMode>("before");
   const [splitRightMode, setSplitRightMode] = useState<"after" | "diff">("after");
-  const [splitPct, setSplitPct] = useState(50);
-  const splitDraggingRef = useRef(false);
 
-  // 版別確認（CMYK + 特色 ON/OFF & カラー/モノクロ切替）＆シミュレーション対象版指定
   const [enabledPlates, setEnabledPlates] = useState<Record<string, boolean>>({});
   const [simPlates, setSimPlates] = useState<Record<string, boolean>>({});
   const [plateMono, setPlateMono] = useState(false);
 
-  // 白抜き（ネガ）領域指定
   const [negativeRegions, setNegativeRegions] = useState<NegativeRegion[]>([]);
   const [drawNegMode, setDrawNegMode] = useState(false);
-  const [draftNegBox, setDraftNegBox] = useState<[number, number, number, number] | null>(null);
-  const negDragStartRef = useRef<{ xMm: number; yMm: number } | null>(null);
-
-  // 定規ツール（実寸 mm 計測）
+  const [detectingNeg, setDetectingNeg] = useState(false);
   const [rulerMode, setRulerMode] = useState(false);
-  const [rulerLine, setRulerLine] = useState<{
-    page: number;
-    x1: number;
-    y1: number;
-    x2: number;
-    y2: number;
-  } | null>(null);
-  const rulerDragRef = useRef<{ active: boolean; x1: number; y1: number }>({
-    active: false,
-    x1: 0,
-    y1: 0,
-  });
-
-  // ビューポート変換状態（panX, panY は stage 左上基準 px）
-  const [view, setView] = useState({ scale: 1.0, panX: 24, panY: 24 });
-  const [animateView, setAnimateView] = useState(false);
-  const [isPanning, setIsPanning] = useState(false);
-  const dragRef = useRef<{
-    active: boolean;
-    startX: number;
-    startY: number;
-    origPanX: number;
-    origPanY: number;
-    moved: boolean;
-  }>({ active: false, startX: 0, startY: 0, origPanX: 0, origPanY: 0, moved: false });
 
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -151,10 +106,8 @@ export function App() {
     completed: boolean;
   }>({ percent: 0, done: 0, total: 0, stage: "idle", completed: false });
 
-  const stageRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // 初期プリセット取得
   useEffect(() => {
     fetchPresets()
       .then((list) => {
@@ -177,7 +130,6 @@ export function App() {
     () => negativeRegions.filter((r) => r.page === pageIdx),
     [negativeRegions, pageIdx]
   );
-
   const pageNegBoxes = useMemo(() => pageNegRegions.map((r) => r.bbox), [pageNegRegions]);
 
   const simPlateList = useMemo(() => {
@@ -196,11 +148,43 @@ export function App() {
     return selected;
   }, [job, enabledPlates]);
 
-  // 固定 24mm 2400 dpi ワールドタイルキャッシュフック
+  const {
+    stageRef,
+    view,
+    animateView,
+    isPanning,
+    splitPct,
+    draftNegBox,
+    setDraftNegBox,
+    rulerLine,
+    setRulerLine,
+    rulerStats,
+    clearRuler,
+    fitToStage,
+    handleFitView,
+    handleZoomIn,
+    handleZoomOut,
+    focusFinding,
+    focusBox,
+    handleStageMouseDown,
+    handleStageMouseMove,
+    endInteraction,
+    startSplitDrag,
+    wasDragged,
+  } = useViewport({
+    job,
+    pageIdx,
+    setPageIdx,
+    drawNegMode,
+    setDrawNegMode,
+    rulerMode,
+    setNegativeRegions,
+    setSelectedFindingId,
+  });
+
   const {
     renderedWorldTiles,
     simConfigKey,
-    diffConfigKey,
     isOverviewSim,
     tileLoading,
     showTileToast,
@@ -215,33 +199,11 @@ export function App() {
     isPanning,
     previewMode,
     splitRightMode,
-    plateMono,
     simParams,
     simPlateList,
     simPlateKey,
-    activePlateList,
     pageNegBoxes,
   });
-
-  const fitToStage = useCallback(
-    (pageOverride?: { width_mm: number; height_mm: number } | null, smooth = true) => {
-      const pg = pageOverride ?? currentPage;
-      const stage = stageRef.current;
-      if (!pg || !stage) return;
-      const sw = stage.clientWidth;
-      const sh = stage.clientHeight;
-      if (sw <= 0 || sh <= 0) return;
-      const docW = pg.width_mm * BASE_PX_PER_MM;
-      const docH = pg.height_mm * BASE_PX_PER_MM;
-      const pad = 32;
-      const s = clamp(Math.min((sw - pad * 2) / docW, (sh - pad * 2) / docH), MIN_SCALE, MAX_SCALE);
-      setAnimateView(smooth);
-      setView({ scale: s, panX: (sw - docW * s) / 2, panY: (sh - docH * s) / 2 });
-    },
-    [currentPage]
-  );
-
-  const handleFitView = useCallback(() => fitToStage(null, true), [fitToStage]);
 
   const initJob = useCallback(
     (summary: JobSummary) => {
@@ -281,7 +243,7 @@ export function App() {
         window.requestAnimationFrame(() => fitToStage(summary.pages[0], false));
       }
     },
-    [fitToStage, clearWorldTiles, resetTileStatus]
+    [fitToStage, clearWorldTiles, resetTileStatus, setDraftNegBox, setRulerLine]
   );
 
   const handleFile = useCallback(
@@ -389,6 +351,54 @@ export function App() {
     });
   }, []);
 
+  const handleAutoDetectNeg = useCallback(async () => {
+    if (!job) return;
+    setDetectingNeg(true);
+    setUploadError(null);
+    try {
+      const res = await detectNegativeRegions(
+        job.job_id,
+        pageIdx,
+        simPlateList.length > 0 ? simPlateList : null
+      );
+      if (res.regions.length === 0) {
+        setStatusNote(t.negAutoDetectNone);
+        return;
+      }
+      setNegativeRegions((prev) => {
+        const existingHere = prev.filter((r) => r.page === pageIdx);
+        const added: NegativeRegion[] = [];
+        for (const cand of res.regions) {
+          const [cx0, cy0, cx1, cy1] = cand.bbox;
+          const dup = existingHere.some((e) => {
+            const [ex0, ey0, ex1, ey1] = e.bbox;
+            const ix0 = Math.max(cx0, ex0);
+            const iy0 = Math.max(cy0, ey0);
+            const ix1 = Math.min(cx1, ex1);
+            const iy1 = Math.min(cy1, ey1);
+            if (ix1 <= ix0 || iy1 <= iy0) return false;
+            const ov = (ix1 - ix0) * (iy1 - iy0);
+            const area = Math.min((cx1 - cx0) * (cy1 - cy0), (ex1 - ex0) * (ey1 - ey0));
+            return ov / Math.max(area, 1e-6) >= 0.5;
+          });
+          if (!dup) {
+            added.push({
+              id: `neg-auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              page: pageIdx,
+              bbox: cand.bbox,
+            });
+          }
+        }
+        return added.length > 0 ? [...prev, ...added] : prev;
+      });
+      setStatusNote(t.negAutoDetectFound(res.regions.length));
+    } catch (e) {
+      setUploadError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDetectingNeg(false);
+    }
+  }, [job, pageIdx, simPlateList, t]);
+
   const toggleRulerMode = useCallback(() => {
     setRulerMode((v) => {
       const next = !v;
@@ -396,8 +406,6 @@ export function App() {
       return next;
     });
   }, []);
-
-  const clearRuler = useCallback(() => setRulerLine(null), []);
 
   const removeNegRegion = useCallback((id: string) => {
     setNegativeRegions((prev) => prev.filter((item) => item.id !== id));
@@ -532,7 +540,6 @@ export function App() {
     setEnabledPlates(next);
   }, [job]);
 
-  // 広域ベースレイヤー URL 群
   const basePlateLayers = useMemo(() => {
     if (!job) return [];
     return job.inks.map((ink) => ({
@@ -569,16 +576,18 @@ export function App() {
     });
   }, [job, pageIdx, previewMode, simParams, pageNegBoxes, simPlateList]);
 
-  const baseDiffUrl = useMemo(() => {
+  // 広域差分マーク（版別の透過 PNG。版 ON/OFF やカラー/モノクロ切替で再取得ゼロ）
+  const baseDiffMarkLayers = useMemo(() => {
     const needDiff = previewMode === "diff" || (previewMode === "split" && splitRightMode === "diff");
-    if (!job || !needDiff) return null;
-    return buildBaseSimLayerUrl(job.job_id, pageIdx, simParams, pageNegBoxes, {
-      mode: "diff",
-      plates: activePlateList,
-      simPlates: simPlateList,
-      mono: plateMono,
-    });
-  }, [job, pageIdx, previewMode, splitRightMode, simParams, pageNegBoxes, activePlateList, simPlateList, plateMono]);
+    if (!job || !needDiff) return [];
+    return simPlateList.map((pname) => ({
+      name: pname,
+      url: buildBaseSimLayerUrl(job.job_id, pageIdx, simParams, pageNegBoxes, {
+        mode: "diff_marks",
+        plate: pname,
+      }),
+    }));
+  }, [job, pageIdx, previewMode, splitRightMode, simParams, pageNegBoxes, simPlateList]);
 
   const visibleFindings = useMemo(
     () =>
@@ -591,59 +600,6 @@ export function App() {
 
   const ngCount = useMemo(() => findings.filter((f) => f.severity === "NG").length, [findings]);
   const warnCount = useMemo(() => findings.filter((f) => f.severity !== "NG").length, [findings]);
-
-  const focusFinding = useCallback(
-    (f: Finding) => {
-      setSelectedFindingId(f.id);
-      if (f.page !== pageIdx) setPageIdx(f.page);
-      const stage = stageRef.current;
-      const pg = job?.pages[f.page];
-      if (!stage || !pg) return;
-      const sw = stage.clientWidth;
-      const sh = stage.clientHeight;
-      if (sw <= 0 || sh <= 0) return;
-      const [x0, y0, x1, y1] = f.bbox;
-      const cx = (x0 + x1) * 0.5;
-      const cy = (y0 + y1) * 0.5;
-      const boxW = Math.max(x1 - x0, 6.0) * 3.5;
-      const boxH = Math.max(y1 - y0, 6.0) * 3.5;
-      const targetScale = clamp(
-        Math.min(sw / (boxW * BASE_PX_PER_MM), sh / (boxH * BASE_PX_PER_MM)),
-        MIN_SCALE,
-        Math.min(12.0, MAX_SCALE)
-      );
-      setAnimateView(true);
-      setView({
-        scale: targetScale,
-        panX: sw * 0.5 - cx * BASE_PX_PER_MM * targetScale,
-        panY: sh * 0.5 - cy * BASE_PX_PER_MM * targetScale,
-      });
-    },
-    [job, pageIdx]
-  );
-
-  const focusBox = useCallback((bbox: [number, number, number, number]) => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    const sw = stage.clientWidth;
-    const sh = stage.clientHeight;
-    const [x0, y0, x1, y1] = bbox;
-    const cx = (x0 + x1) * 0.5;
-    const cy = (y0 + y1) * 0.5;
-    const boxW = Math.max(x1 - x0, 5.0) * 2.2;
-    const boxH = Math.max(y1 - y0, 5.0) * 2.2;
-    const targetScale = clamp(
-      Math.min(sw / (boxW * BASE_PX_PER_MM), sh / (boxH * BASE_PX_PER_MM)),
-      MIN_SCALE,
-      MAX_SCALE
-    );
-    setAnimateView(true);
-    setView({
-      scale: targetScale,
-      panX: sw * 0.5 - cx * BASE_PX_PER_MM * targetScale,
-      panY: sh * 0.5 - cy * BASE_PX_PER_MM * targetScale,
-    });
-  }, []);
 
   const stepFinding = useCallback(
     (delta: number) => {
@@ -660,160 +616,6 @@ export function App() {
     [findings, selectedFindingId, focusFinding]
   );
 
-  const zoomByFactor = useCallback((factor: number) => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    const cx = stage.clientWidth / 2;
-    const cy = stage.clientHeight / 2;
-    setAnimateView(true);
-    setView((prev) => {
-      const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
-      const docX = (cx - prev.panX) / prev.scale;
-      const docY = (cy - prev.panY) / prev.scale;
-      return { scale: nextScale, panX: cx - docX * nextScale, panY: cy - docY * nextScale };
-    });
-  }, []);
-
-  const handleZoomOut = useCallback(() => zoomByFactor(1 / 1.35), [zoomByFactor]);
-  const handleZoomIn = useCallback(() => zoomByFactor(1.35), [zoomByFactor]);
-
-  // マウスホイール: カーソル位置中心ズーム
-  useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      if (!job) return;
-      e.preventDefault();
-      const rect = el.getBoundingClientRect();
-      const mx = e.clientX - rect.left;
-      const my = e.clientY - rect.top;
-      const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
-      setAnimateView(false);
-      setView((prev) => {
-        const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
-        const docX = (mx - prev.panX) / prev.scale;
-        const docY = (my - prev.panY) / prev.scale;
-        return { scale: nextScale, panX: mx - docX * nextScale, panY: my - docY * nextScale };
-      });
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  }, [job]);
-
-  const clientToMm = (clientX: number, clientY: number): { xMm: number; yMm: number } | null => {
-    const stage = stageRef.current;
-    if (!stage || !currentPage) return null;
-    const rect = stage.getBoundingClientRect();
-    return {
-      xMm: clamp((clientX - rect.left - view.panX) / (BASE_PX_PER_MM * view.scale), 0, currentPage.width_mm),
-      yMm: clamp((clientY - rect.top - view.panY) / (BASE_PX_PER_MM * view.scale), 0, currentPage.height_mm),
-    };
-  };
-
-  const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!job || (e.button !== 0 && e.button !== 1) || splitDraggingRef.current) return;
-    if (rulerMode && e.button === 0) {
-      e.preventDefault();
-      const pt = clientToMm(e.clientX, e.clientY);
-      if (!pt) return;
-      rulerDragRef.current = { active: true, x1: pt.xMm, y1: pt.yMm };
-      setRulerLine({ page: pageIdx, x1: pt.xMm, y1: pt.yMm, x2: pt.xMm, y2: pt.yMm });
-      return;
-    }
-    if (drawNegMode && e.button === 0) {
-      e.preventDefault();
-      const pt = clientToMm(e.clientX, e.clientY);
-      if (!pt) return;
-      negDragStartRef.current = pt;
-      setDraftNegBox([pt.xMm, pt.yMm, pt.xMm, pt.yMm]);
-      return;
-    }
-    e.preventDefault();
-    setAnimateView(false);
-    setIsPanning(true);
-    dragRef.current = {
-      active: true,
-      startX: e.clientX,
-      startY: e.clientY,
-      origPanX: view.panX,
-      origPanY: view.panY,
-      moved: false,
-    };
-  };
-
-  const handleStageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (splitDraggingRef.current && stageRef.current) {
-      const rect = stageRef.current.getBoundingClientRect();
-      setSplitPct(clamp(((e.clientX - rect.left) / Math.max(rect.width, 1)) * 100, 2, 98));
-      return;
-    }
-    if (rulerDragRef.current.active) {
-      const pt = clientToMm(e.clientX, e.clientY);
-      if (!pt) return;
-      const { x1, y1 } = rulerDragRef.current;
-      let { xMm: x2, yMm: y2 } = pt;
-      if (e.shiftKey) {
-        if (Math.abs(x2 - x1) >= Math.abs(y2 - y1)) y2 = y1;
-        else x2 = x1;
-      }
-      setRulerLine({ page: pageIdx, x1, y1, x2, y2 });
-      return;
-    }
-    if (negDragStartRef.current) {
-      const pt = clientToMm(e.clientX, e.clientY);
-      if (!pt) return;
-      const s = negDragStartRef.current;
-      setDraftNegBox([
-        Math.min(s.xMm, pt.xMm),
-        Math.min(s.yMm, pt.yMm),
-        Math.max(s.xMm, pt.xMm),
-        Math.max(s.yMm, pt.yMm),
-      ]);
-      return;
-    }
-    if (dragRef.current.active) {
-      const dx = e.clientX - dragRef.current.startX;
-      const dy = e.clientY - dragRef.current.startY;
-      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragRef.current.moved = true;
-      setView((prev) => ({
-        ...prev,
-        panX: dragRef.current.origPanX + dx,
-        panY: dragRef.current.origPanY + dy,
-      }));
-    }
-  };
-
-  const endInteraction = () => {
-    splitDraggingRef.current = false;
-    rulerDragRef.current.active = false;
-    if (negDragStartRef.current && draftNegBox) {
-      const [x0, y0, x1, y1] = draftNegBox;
-      if (x1 - x0 >= 0.5 && y1 - y0 >= 0.5) {
-        setNegativeRegions((prev) => [
-          ...prev,
-          {
-            id: `neg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            page: pageIdx,
-            bbox: [
-              Number(x0.toFixed(2)),
-              Number(y0.toFixed(2)),
-              Number(x1.toFixed(2)),
-              Number(y1.toFixed(2)),
-            ],
-          },
-        ]);
-      }
-      negDragStartRef.current = null;
-      setDraftNegBox(null);
-      setDrawNegMode(false);
-    }
-    if (dragRef.current.active) {
-      dragRef.current.active = false;
-      setIsPanning(false);
-    }
-  };
-
-  // Esc / Photoshop 互換チャンネルショートカット (2=合成, 3-9=各版単版, M=カラー⇔モノクロ)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -836,18 +638,6 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [rulerMode, drawNegMode, job, enableAllPlates, soloPlate]);
-
-  const docW = currentPage ? currentPage.width_mm * BASE_PX_PER_MM : 0;
-  const docH = currentPage ? currentPage.height_mm * BASE_PX_PER_MM : 0;
-
-  const rulerStats = useMemo(() => {
-    if (!rulerLine || rulerLine.page !== pageIdx) return null;
-    const dx = Math.abs(rulerLine.x2 - rulerLine.x1);
-    const dy = Math.abs(rulerLine.y2 - rulerLine.y1);
-    return { dist: Math.hypot(dx, dy), dx, dy };
-  }, [rulerLine, pageIdx]);
-
-  const canvasTransform = `translate(${view.panX}px, ${view.panY}px) scale(${view.scale})`;
 
   return (
     <div className="app-shell">
@@ -872,7 +662,9 @@ export function App() {
         onUpdateParam={updateParam}
         pageNegRegions={pageNegRegions}
         drawNegMode={drawNegMode}
+        detectingNeg={detectingNeg}
         onToggleDrawNegMode={toggleDrawNegMode}
+        onAutoDetectNeg={handleAutoDetectNeg}
         onFocusBox={focusBox}
         onRemoveNegRegion={removeNegRegion}
         simTargetCount={simPlateList.length}
@@ -907,390 +699,44 @@ export function App() {
           onChangePage={setPageIdx}
         />
 
-        <div
-          ref={stageRef}
-          className={`stage ${job && !drawNegMode && !rulerMode ? "pannable" : ""} ${isPanning ? "panning" : ""} ${drawNegMode || rulerMode ? "drawing-neg" : ""}`}
+        <PreviewCanvas
+          t={t}
+          stageRef={stageRef}
+          job={job}
+          pageIdx={pageIdx}
+          view={view}
+          animateView={animateView}
+          isPanning={isPanning}
+          drawNegMode={drawNegMode}
+          rulerMode={rulerMode}
+          previewMode={previewMode}
+          splitRightMode={splitRightMode}
+          splitPct={splitPct}
+          plateMono={plateMono}
+          enabledPlates={enabledPlates}
+          simPlateSet={simPlateSet}
+          simConfigKey={simConfigKey}
+          isOverviewSim={isOverviewSim}
+          tileLoading={tileLoading}
+          showTileToast={showTileToast}
+          tileProgress={tileProgress}
+          basePlateLayers={basePlateLayers}
+          baseSimPlateLayers={baseSimPlateLayers}
+          baseDiffMarkLayers={baseDiffMarkLayers}
+          renderedWorldTiles={renderedWorldTiles}
+          pageNegRegions={pageNegRegions}
+          draftNegBox={draftNegBox}
+          rulerLine={rulerLine}
+          rulerStats={rulerStats}
+          visibleFindings={visibleFindings}
+          selectedFindingId={selectedFindingId}
           onMouseDown={handleStageMouseDown}
           onMouseMove={handleStageMouseMove}
-          onMouseUp={endInteraction}
-          onMouseLeave={endInteraction}
-        >
-          {job && tileLoading && showTileToast && (
-            <div className="stage-progress-toast">
-              <div className="stage-progress-head">
-                <span>
-                  {tileProgress.stage === "separate"
-                    ? t.tileStageSeparate
-                    : tileProgress.stage === "simulate"
-                      ? t.tileStageSimulate
-                      : tileProgress.stage === "render"
-                        ? t.tileStageRender
-                        : t.tileStagePrepare}
-                </span>
-                <span>{tileProgress.percent}%</span>
-              </div>
-              <div className="progress-bar-track">
-                <div
-                  className="progress-bar-fill amber"
-                  style={{ width: `${Math.max(4, tileProgress.percent)}%` }}
-                />
-              </div>
-            </div>
-          )}
-          {!job && (
-            <div className="empty-stage">
-              <p>{t.emptyStage}</p>
-            </div>
-          )}
-
-          {job && currentPage && basePlateLayers.length > 0 && (
-            <>
-              {/* 1) 元データ（Before）レイヤー */}
-              {(previewMode === "before" || previewMode === "split") && (
-                <div
-                  className={`canvas-wrap ${animateView ? "smooth-transform" : ""}`}
-                  style={{ width: docW, height: docH, transform: canvasTransform }}
-                >
-                  <div className="plate-stack-layer">
-                    {basePlateLayers.map((layer) => {
-                      const isOn = enabledPlates[layer.name] !== false;
-                      return (
-                        <React.Fragment key={layer.name}>
-                          <img
-                            src={layer.colorUrl}
-                            alt=""
-                            className="plate-layer-img"
-                            draggable={false}
-                            style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
-                          />
-                          <img
-                            src={layer.monoUrl}
-                            alt=""
-                            className="plate-layer-img"
-                            draggable={false}
-                            style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
-                          />
-                        </React.Fragment>
-                      );
-                    })}
-                  </div>
-
-                  {!isOverviewSim &&
-                    renderedWorldTiles.map((tile) => {
-                      const hasAll = tile.activePlates.every((p) =>
-                        plateMono ? Boolean(tile.beforeMono[p]) : Boolean(tile.beforeColor[p])
-                      );
-                      if (!hasAll) return null;
-                      return (
-                        <div
-                          key={tile.key}
-                          className="world-tile-stack"
-                          style={{
-                            left: tile.x0 * BASE_PX_PER_MM,
-                            top: tile.y0 * BASE_PX_PER_MM,
-                            width: (tile.x1 - tile.x0) * BASE_PX_PER_MM,
-                            height: (tile.y1 - tile.y0) * BASE_PX_PER_MM,
-                          }}
-                        >
-                          {tile.activePlates.map((pname) => {
-                            const isOn = enabledPlates[pname] !== false;
-                            const url = plateMono ? tile.beforeMono[pname] : tile.beforeColor[pname];
-                            if (!url) return null;
-                            return (
-                              <img
-                                key={pname}
-                                src={url}
-                                alt=""
-                                className="plate-layer-img"
-                                draggable={false}
-                                style={{ visibility: isOn ? "visible" : "hidden" }}
-                              />
-                            );
-                          })}
-                        </div>
-                      );
-                    })}
-                </div>
-              )}
-
-              {/* 2) 印刷シミュレーション（After）レイヤー */}
-              {(previewMode === "after" || (previewMode === "split" && splitRightMode === "after")) && (
-                <div
-                  className={previewMode === "split" ? "split-clip-pane" : undefined}
-                  style={
-                    previewMode === "split"
-                      ? { clipPath: `inset(0 0 0 ${splitPct}%)` }
-                      : { position: "absolute", inset: 0, pointerEvents: "none" }
-                  }
-                >
-                  <div
-                    className={`canvas-wrap ${previewMode === "split" ? "canvas-wrap-overlay" : ""} ${animateView ? "smooth-transform" : ""}`}
-                    style={{ width: docW, height: docH, transform: canvasTransform }}
-                  >
-                    <div className="plate-stack-layer">
-                      {baseSimPlateLayers.map((layer) => {
-                        const isOn = enabledPlates[layer.name] !== false;
-                        return (
-                          <React.Fragment key={layer.name}>
-                            <img
-                              src={layer.colorUrl}
-                              alt=""
-                              className="plate-layer-img"
-                              draggable={false}
-                              style={{ visibility: isOn && !plateMono ? "visible" : "hidden" }}
-                            />
-                            <img
-                              src={layer.monoUrl}
-                              alt=""
-                              className="plate-layer-img"
-                              draggable={false}
-                              style={{ visibility: isOn && plateMono ? "visible" : "hidden" }}
-                            />
-                          </React.Fragment>
-                        );
-                      })}
-                    </div>
-
-                    {!isOverviewSim &&
-                      renderedWorldTiles.map((tile) => {
-                        if (tile.afterKey !== simConfigKey) return null;
-                        const hasAll = tile.activePlates.every((p) => {
-                          const isSim = simPlateSet.has(p);
-                          if (isSim) return plateMono ? Boolean(tile.afterMono[p]) : Boolean(tile.afterColor[p]);
-                          return plateMono ? Boolean(tile.beforeMono[p]) : Boolean(tile.beforeColor[p]);
-                        });
-                        if (!hasAll) return null;
-                        return (
-                          <div
-                            key={tile.key}
-                            className="world-tile-stack"
-                            style={{
-                              left: tile.x0 * BASE_PX_PER_MM,
-                              top: tile.y0 * BASE_PX_PER_MM,
-                              width: (tile.x1 - tile.x0) * BASE_PX_PER_MM,
-                              height: (tile.y1 - tile.y0) * BASE_PX_PER_MM,
-                            }}
-                          >
-                            {tile.activePlates.map((pname) => {
-                              const isOn = enabledPlates[pname] !== false;
-                              const isSim = simPlateSet.has(pname);
-                              const url = isSim
-                                ? plateMono
-                                  ? tile.afterMono[pname]
-                                  : tile.afterColor[pname]
-                                : plateMono
-                                  ? tile.beforeMono[pname]
-                                  : tile.beforeColor[pname];
-                              if (!url) return null;
-                              return (
-                                <img
-                                  key={pname}
-                                  src={url}
-                                  alt=""
-                                  className="plate-layer-img"
-                                  draggable={false}
-                                  style={{ visibility: isOn ? "visible" : "hidden" }}
-                                />
-                              );
-                            })}
-                          </div>
-                        );
-                      })}
-                  </div>
-                </div>
-              )}
-
-              {/* 3) 差分（青=欠落/赤=潰れ）レイヤー */}
-              {(previewMode === "diff" || (previewMode === "split" && splitRightMode === "diff")) && (
-                <div
-                  className={previewMode === "split" ? "split-clip-pane" : undefined}
-                  style={
-                    previewMode === "split"
-                      ? { clipPath: `inset(0 0 0 ${splitPct}%)` }
-                      : { position: "absolute", inset: 0, pointerEvents: "none" }
-                  }
-                >
-                  <div
-                    className={`canvas-wrap ${previewMode === "split" ? "canvas-wrap-overlay" : ""} ${animateView ? "smooth-transform" : ""}`}
-                    style={{ width: docW, height: docH, transform: canvasTransform }}
-                  >
-                    {baseDiffUrl && (
-                      <img src={baseDiffUrl} alt="" className="page-img" draggable={false} />
-                    )}
-                    {!isOverviewSim &&
-                      renderedWorldTiles.map((tile) => {
-                        if (!tile.diffUrl || tile.diffKey !== diffConfigKey) return null;
-                        return (
-                          <img
-                            key={tile.key}
-                            src={tile.diffUrl}
-                            alt=""
-                            className="world-tile-img"
-                            draggable={false}
-                            style={{
-                              left: tile.x0 * BASE_PX_PER_MM,
-                              top: tile.y0 * BASE_PX_PER_MM,
-                              width: (tile.x1 - tile.x0) * BASE_PX_PER_MM,
-                              height: (tile.y1 - tile.y0) * BASE_PX_PER_MM,
-                            }}
-                          />
-                        );
-                      })}
-                  </div>
-                </div>
-              )}
-
-              {/* 指摘枠・白抜き領域・定規オーバーレイ */}
-              <div
-                className={`overlay-wrap ${animateView ? "smooth-transform" : ""}`}
-                style={{ width: docW, height: docH, transform: canvasTransform }}
-              >
-                <svg
-                  className="overlay-svg"
-                  viewBox={`0 0 ${currentPage.width_mm} ${currentPage.height_mm}`}
-                  preserveAspectRatio="none"
-                >
-                  {pageNegRegions.map((r, i) => {
-                    const [x0, y0, x1, y1] = r.bbox;
-                    const sw = Math.max(0.12, 0.5 / Math.sqrt(view.scale));
-                    return (
-                      <g key={r.id}>
-                        <rect
-                          x={x0}
-                          y={y0}
-                          width={x1 - x0}
-                          height={y1 - y0}
-                          fill="rgba(6, 182, 212, 0.12)"
-                          stroke="#06b6d4"
-                          strokeDasharray={`${sw * 3} ${sw * 2}`}
-                          strokeWidth={sw}
-                        />
-                        <text
-                          x={x0 + sw * 2}
-                          y={y0 + Math.max(1.2, 3.2 / Math.sqrt(view.scale))}
-                          fill="#06b6d4"
-                          fontSize={Math.max(1.0, 2.8 / Math.sqrt(view.scale))}
-                          fontWeight="bold"
-                        >
-                          {t.negLabel(i + 1)}
-                        </text>
-                      </g>
-                    );
-                  })}
-
-                  {draftNegBox && (
-                    <rect
-                      x={draftNegBox[0]}
-                      y={draftNegBox[1]}
-                      width={Math.max(0.1, draftNegBox[2] - draftNegBox[0])}
-                      height={Math.max(0.1, draftNegBox[3] - draftNegBox[1])}
-                      fill="rgba(6, 182, 212, 0.2)"
-                      stroke="#22d3ee"
-                      strokeWidth={Math.max(0.15, 0.6 / Math.sqrt(view.scale))}
-                    />
-                  )}
-
-                  {rulerLine && rulerLine.page === pageIdx && rulerStats && (() => {
-                    const { x1, y1, x2, y2 } = rulerLine;
-                    const inv = 1 / (BASE_PX_PER_MM * view.scale);
-                    const sw = inv * 1.8;
-                    const outlineSw = inv * 3.6;
-                    const tickLen = inv * 7;
-                    const mx = (x1 + x2) * 0.5;
-                    const my = (y1 + y2) * 0.5;
-                    const len = Math.hypot(x2 - x1, y2 - y1);
-                    const nx = len > 1e-6 ? -(y2 - y1) / len : 0;
-                    const ny = len > 1e-6 ? (x2 - x1) / len : 1;
-                    const fontSize = inv * 12;
-                    const padX = inv * 6;
-                    const padY = inv * 3.5;
-                    const labelText = `${formatMm(rulerStats.dist)} mm`;
-                    const boxW = labelText.length * fontSize * 0.62 + padX * 2;
-                    const boxH = fontSize + padY * 2;
-                    const labelY = my - inv * 12;
-                    return (
-                      <g className="ruler-overlay">
-                        <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#0f172a" strokeWidth={outlineSw} />
-                        <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#facc15" strokeWidth={sw} />
-                        <line x1={x1 - nx * tickLen} y1={y1 - ny * tickLen} x2={x1 + nx * tickLen} y2={y1 + ny * tickLen} stroke="#0f172a" strokeWidth={outlineSw} />
-                        <line x1={x1 - nx * tickLen} y1={y1 - ny * tickLen} x2={x1 + nx * tickLen} y2={y1 + ny * tickLen} stroke="#facc15" strokeWidth={sw} />
-                        <line x1={x2 - nx * tickLen} y1={y2 - ny * tickLen} x2={x2 + nx * tickLen} y2={y2 + ny * tickLen} stroke="#0f172a" strokeWidth={outlineSw} />
-                        <line x1={x2 - nx * tickLen} y1={y2 - ny * tickLen} x2={x2 + nx * tickLen} y2={y2 + ny * tickLen} stroke="#facc15" strokeWidth={sw} />
-                        <rect
-                          x={mx - boxW * 0.5}
-                          y={labelY - boxH * 0.5}
-                          width={boxW}
-                          height={boxH}
-                          rx={inv * 3}
-                          fill="rgba(15, 23, 42, 0.9)"
-                          stroke="#facc15"
-                          strokeWidth={inv * 1.2}
-                        />
-                        <text x={mx} y={labelY + fontSize * 0.35} textAnchor="middle" fontSize={fontSize} fill="#fef08a" fontWeight="bold">
-                          {labelText}
-                        </text>
-                      </g>
-                    );
-                  })()}
-
-                  {visibleFindings.map((f, idx) => {
-                    const [x0, y0, x1, y1] = f.bbox;
-                    const color = f.severity === "NG" ? "#ef4444" : "#f59e0b";
-                    const selected = f.id === selectedFindingId;
-                    const sw = Math.max(0.12, (selected ? 0.9 : 0.45) / Math.sqrt(view.scale));
-                    const badgeR = Math.max(0.9, 2.4 / Math.sqrt(view.scale));
-                    return (
-                      <g
-                        key={f.id}
-                        className="finding-box"
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          if (dragRef.current.moved) return;
-                          focusFinding(f);
-                        }}
-                      >
-                        <rect
-                          x={x0}
-                          y={y0}
-                          width={Math.max(x1 - x0, 0.4)}
-                          height={Math.max(y1 - y0, 0.4)}
-                          fill={color}
-                          fillOpacity={selected ? 0.2 : 0.08}
-                          stroke={color}
-                          strokeWidth={sw}
-                        />
-                        <circle cx={x0} cy={y0} r={badgeR} fill={color} />
-                        <text x={x0} y={y0 + badgeR * 0.36} textAnchor="middle" fontSize={badgeR * 1.1} fill="#fff" fontWeight="bold">
-                          {idx + 1}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </svg>
-              </div>
-
-              {previewMode === "split" && (
-                <>
-                  <div className="split-badge split-badge-left">{t.splitBadgeLeft}</div>
-                  <div className="split-badge split-badge-right">
-                    {splitRightMode === "after" ? t.splitBadgeRightAfter : t.splitBadgeRightDiff}
-                  </div>
-                  <div
-                    className="split-divider"
-                    style={{ left: `${splitPct}%` }}
-                    onMouseDown={(e) => {
-                      e.stopPropagation();
-                      e.preventDefault();
-                      splitDraggingRef.current = true;
-                    }}
-                  >
-                    <div className="split-handle">◀ ▶</div>
-                  </div>
-                </>
-              )}
-            </>
-          )}
-        </div>
+          onEndInteraction={endInteraction}
+          onStartSplitDrag={startSplitDrag}
+          wasDragged={wasDragged}
+          onFocusFinding={focusFinding}
+        />
 
         <footer className="statusbar">
           <div className="status-left">
