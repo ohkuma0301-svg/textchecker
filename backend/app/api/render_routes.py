@@ -10,6 +10,7 @@ import numpy as np
 import pymupdf
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
+from pydantic import BaseModel, Field
 
 from ..checks.print_sim import detect_negative_text_regions
 from ..render import (
@@ -26,6 +27,11 @@ from ..sim import (
     render_viewport_sim,
     render_world_tile_layer_png,
 )
+from ..sim.registration import (
+    analyze_registration_white_gaps,
+    encode_reg_gap_overlay_png,
+    get_reg_tile_overlay_png,
+)
 from .job_store import (
     JobStore,
     build_sim_params,
@@ -38,6 +44,12 @@ from .job_store import (
 )
 
 
+class RegistrationAnalyzeRequest(BaseModel):
+    shifts: dict[str, tuple[float, float]] = Field(default_factory=dict)
+    enabled_plates: list[str] | None = None
+    min_gap_mm: float = Field(default=0.03, ge=0.01, le=2.0)
+
+
 def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
     router = APIRouter()
 
@@ -48,6 +60,75 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         if page_idx < 0 or page_idx >= len(job.doc.pages):
             raise HTTPException(status_code=404, detail="ページが存在しません。")
         return job, job.doc.pages[page_idx]
+
+    @router.post("/api/jobs/{job_id}/pages/{page_idx}/registration/analyze")
+    def analyze_registration(
+        job_id: str,
+        page_idx: int,
+        req: RegistrationAnalyzeRequest,
+    ) -> dict[str, Any]:
+        """見当ズレ（版ズレ）設定に対する白フチ（隙間・トラッピング不足）を 1200 dpi で自動検出しハイライトを生成する。"""
+        job, pg = _require_job_page(job_id, page_idx)
+        covs = ensure_base_plates(job, page_idx)
+        clamped_shifts = {
+            str(k): (
+                max(-10.0, min(10.0, float(v[0]))),
+                max(-10.0, min(10.0, float(v[1]))),
+            )
+            for k, v in req.shifts.items()
+            if len(v) == 2
+        }
+        return analyze_registration_white_gaps(
+            pdf_path=job.pdf_path,
+            page_idx=page_idx,
+            page_w_mm=pg.width_mm,
+            page_h_mm=pg.height_mm,
+            inks=job.doc.inks,
+            base_covs=covs,
+            shifts_mm=clamped_shifts,
+            enabled_plates=req.enabled_plates,
+            min_gap_mm=req.min_gap_mm,
+            reg_cache=job.reg_cache,
+        )
+
+    @router.get("/api/jobs/{job_id}/pages/{page_idx}/registration/overlay")
+    def get_registration_overlay(
+        job_id: str,
+        page_idx: int,
+        key: str = Query(...),
+    ) -> Response:
+        """フルページ用の白フチ強調透過 PNG を返す。"""
+        job, _ = _require_job_page(job_id, page_idx)
+        entry = job.reg_cache.get_overlay(key)
+        if entry is None or entry.page_idx != page_idx:
+            return Response(
+                content=encode_reg_gap_overlay_png(np.zeros((16, 16), dtype=np.uint8)),
+                media_type="image/png",
+            )
+        return Response(
+            content=entry.overview_png,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @router.get("/api/jobs/{job_id}/pages/{page_idx}/registration/tile-overlay/{tx}/{ty}")
+    def get_registration_tile_overlay(
+        job_id: str,
+        page_idx: int,
+        tx: int,
+        ty: int,
+        key: str = Query(...),
+    ) -> Response:
+        """1200 dpi 24mm タイル単位の白フチ強調透過 PNG を返す。"""
+        job, _ = _require_job_page(job_id, page_idx)
+        png = get_reg_tile_overlay_png(job.reg_cache, key, tx, ty)
+        if png is None:
+            png = encode_reg_gap_overlay_png(np.zeros((16, 16), dtype=np.uint8))
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
 
     @router.post("/api/jobs/{job_id}/pages/{page_idx}/detect-negative-regions")
     def auto_detect_negative_regions(

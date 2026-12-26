@@ -384,6 +384,7 @@ body {
   transform-origin: 0 0;
   background: #fff;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
   will-change: transform;
 }
 
@@ -1454,4 +1455,326 @@ body {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+/* === アプリモード切替タブ（印刷シミュ ／ 見当ズレ） === */
+.app-mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: #14171c;
+  border: 1px solid #383e4d;
+  border-radius: 7px;
+  padding: 3px;
+  gap: 3px;
+}
+
+.app-mode-tab {
+  background: transparent;
+  color: #9aa3b2;
+  border: none;
+  border-radius: 5px;
+  padding: 7px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+
+.app-mode-tab:hover {
+  color: #fff;
+  background: #252a34;
+}
+
+.app-mode-tab.active {
+  background: #1976d2;
+  color: #fff;
+}
+
+.app-mode-tab.reg-tab.active {
+  background: linear-gradient(135deg, #db2777, #9333ea);
+  color: #fff;
+}
+
+.mode-tab.reg-mode-tab.active {
+  background: #be185d;
+  color: #fff;
+}
+
+/* === 見当ズレ（版ズレ）左パネル専用スタイル === */
+.btn-reg {
+  background: linear-gradient(135deg, #db2777, #9333ea);
+  border-color: #db2777;
+  color: #fff;
+}
+
+.btn-reg:hover:not(:disabled) {
+  background: linear-gradient(135deg, #ec4899, #a855f7);
+}
+
+.reg-max-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.reg-max-row input {
+  width: 84px;
+  background: #111318;
+  color: #e6e8ec;
+  border: 1px solid #3f4654;
+  border-radius: 4px;
+  padding: 4px 6px;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.reg-max-row em {
+  font-style: normal;
+  color: #9aa3b2;
+  font-size: 11px;
+}
+
+.reg-chip-row {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.reg-chip {
+  flex: 1;
+  min-width: 42px;
+  background: #12151b;
+  color: #cbd5e1;
+  border: 1px solid #343946;
+  border-radius: 4px;
+  padding: 3px 4px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.reg-chip:hover {
+  background: #262b36;
+  color: #fff;
+}
+
+.reg-chip.active {
+  background: #831843;
+  border-color: #f472b6;
+  color: #fdf2f8;
+  font-weight: 700;
+}
+
+.reg-hint-text {
+  line-height: 1.4;
+}
+
+.reg-action-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.reg-plate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 230px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.reg-plate-row {
+  background: #181b21;
+  border: 1px solid #2e323c;
+  border-radius: 5px;
+  padding: 5px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.reg-plate-row.shifted {
+  border-color: #6b21a8;
+}
+
+.reg-plate-row.locked {
+  background: #161b24;
+  border-color: #3b82f6;
+}
+
+.reg-plate-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.reg-pin-btn {
+  background: transparent;
+  border: 1px solid #343946;
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-size: 10px;
+  cursor: pointer;
+  opacity: 0.45;
+  line-height: 1.2;
+}
+
+.reg-pin-btn:hover {
+  opacity: 0.9;
+}
+
+.reg-pin-btn.active {
+  background: #1d4ed8;
+  border-color: #60a5fa;
+  opacity: 1;
+}
+
+.reg-plate-name {
+  flex: 1;
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reg-plate-mag {
+  font-size: 10px;
+  color: #f472b6;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.reg-xy-inputs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.reg-xy-inputs label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: #9aa3b2;
+}
+
+.reg-xy-inputs input {
+  width: 100%;
+  min-width: 0;
+  background: #111318;
+  color: #e6e8ec;
+  border: 1px solid #383e4d;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 11px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.reg-highlight-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  margin-bottom: 6px;
+  cursor: pointer;
+}
+
+.reg-mingap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #b0b8c5;
+}
+
+.reg-mingap-input {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.reg-mingap-input input {
+  width: 60px;
+  background: #111318;
+  color: #e6e8ec;
+  border: 1px solid #383e4d;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 11px;
+  text-align: right;
+}
+
+.reg-mingap-input em {
+  font-style: normal;
+  font-size: 10px;
+  color: #8b94a5;
+}
+
+.reg-stale-note {
+  margin-top: 6px;
+  color: #fbbf24;
+  line-height: 1.35;
+}
+
+.ps-reg-val {
+  font-size: 10px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}
+
+.ps-reg-val.shifted {
+  color: #f472b6;
+  font-weight: 700;
+}
+
+/* === 見当ズレ 24mm タイルシームレス合成＆白フチネオン強調オーバーレイ === */
+.reg-world-tiles-host {
+  position: absolute;
+  background: #ffffff;
+  isolation: isolate;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  z-index: 2;
+}
+
+.reg-plate-tile-group {
+  position: absolute;
+  inset: 0;
+  mix-blend-mode: multiply;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.reg-gap-overlay-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  user-select: none;
+  z-index: 4;
+}
+
+.reg-gap-tile-img {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+  user-select: none;
+  z-index: 4;
+  image-rendering: pixelated;
+}
+
+.progress-bar-fill.reg-indeterminate {
+  background: linear-gradient(90deg, #db2777, #f472b6, #a855f7);
 }

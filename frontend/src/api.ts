@@ -1,4 +1,12 @@
-import type { Finding, JobSummary, NegativeRegion, PrintPreset, SimParams } from "./types";
+import type {
+  Finding,
+  JobSummary,
+  NegativeRegion,
+  PlateShifts,
+  PrintPreset,
+  RegistrationAnalyzeResponse,
+  SimParams,
+} from "./types";
 
 export class ApiError extends Error {
   code?: string;
@@ -166,6 +174,46 @@ export async function detectNegativeRegions(
       method: "POST",
     })
   );
+}
+
+export async function analyzeRegistration(
+  jobId: string,
+  pageIdx: number,
+  shifts: PlateShifts,
+  opts: {
+    enabledPlates?: string[] | null;
+    minGapMm?: number;
+    signal?: AbortSignal;
+  } = {}
+): Promise<RegistrationAnalyzeResponse> {
+  return handleJson<RegistrationAnalyzeResponse>(
+    await fetch(`/api/jobs/${jobId}/pages/${pageIdx}/registration/analyze`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: opts.signal,
+      body: JSON.stringify({
+        shifts,
+        enabled_plates: opts.enabledPlates ?? null,
+        min_gap_mm: opts.minGapMm ?? 0.03,
+      }),
+    })
+  );
+}
+
+export function buildRegOverlayUrl(jobId: string, pageIdx: number, key: string): string {
+  const q = new URLSearchParams({ key });
+  return `/api/jobs/${jobId}/pages/${pageIdx}/registration/overlay?${q.toString()}`;
+}
+
+export function buildRegTileOverlayUrl(
+  jobId: string,
+  pageIdx: number,
+  tx: number,
+  ty: number,
+  key: string
+): string {
+  const q = new URLSearchParams({ key });
+  return `/api/jobs/${jobId}/pages/${pageIdx}/registration/tile-overlay/${tx}/${ty}?${q.toString()}`;
 }
 
 export function buildBaseSimLayerUrl(

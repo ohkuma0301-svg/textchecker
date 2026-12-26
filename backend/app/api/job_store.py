@@ -30,6 +30,7 @@ from ..render import (
     render_separations,
 )
 from ..sim import SimParams, SimTileCache
+from ..sim.registration import RegistrationCache
 
 
 @dataclass
@@ -57,6 +58,7 @@ class JobState:
         default_factory=lambda: {"running": False, "percent": 100, "stage": "done"}
     )
     sim_tile_cache: SimTileCache = field(default_factory=SimTileCache)
+    reg_cache: RegistrationCache = field(default_factory=RegistrationCache)
     base_sim_png_cache: OrderedDict[tuple, bytes] = field(default_factory=OrderedDict)
     base_sim_slice_cache: OrderedDict[tuple, Any] = field(default_factory=OrderedDict)
     base_sim_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -69,6 +71,7 @@ class JobState:
         except Exception:  # noqa: BLE001
             pass
         self.sim_tile_cache.clear()
+        self.reg_cache.clear()
         with self.sep_lock:
             self.base_plate_covs.clear()
             self.separations.clear()

@@ -162,7 +162,9 @@ def _get_cached_page(pdf_path: Path, page_idx: int) -> _CachedPage:
                 spot_names.append(decode_mupdf_plate_name(raw_name))
                 m.fz_set_separation_behavior(seps, i, m.FZ_SEPARATION_SPOT)
         else:
-            seps = None
+            # 特色なし純 CMYK PDF でも空 FzSeparations を渡すことで
+            # MuPDF のオーバープリント（ノセ /OP /op /OPM）シミュレーションを完全に有効化する
+            seps = m.fz_new_separations(0)
 
         dlist = page.get_displaylist()
         rect = page.rect

@@ -133,6 +133,38 @@ export interface Messages {
   checkDoneBadge: (ng: number, warn: number) => string;
   spotBadge: string;
   separatingBanner: string;
+  // 見当ズレ（版ズレ）シミュレーター専用
+  appTabPrintSim: string;
+  appTabRegistration: string;
+  regSectionTitle: string;
+  regMaxShiftLabel: string;
+  regToleranceHint: string;
+  regRandomizeBtn: string;
+  regResetBtn: string;
+  regPlatesTitle: string;
+  regPlatesHint: string;
+  regPinTip: string;
+  regPinnedTip: string;
+  regWhiteGapSection: string;
+  regHighlightToggle: string;
+  regMinGapLabel: string;
+  regAnalyzeBtn: string;
+  regAnalyzingBanner: string;
+  regNoGapsNote: string;
+  regSummaryNote: (ng: number, warn: number) => string;
+  regZeroShiftNote: string;
+  regModeShifted: string;
+  regModeHighlight: string;
+  regModeSplit: string;
+  regSplitLeft: string;
+  regSplitRight: string;
+  regStatusSummary: (maxMm: string, activeCount: number) => string;
+  regColShift: string;
+  regChannelsHint: string;
+  regFilterNg: (c: number) => string;
+  regFilterWarn: (c: number) => string;
+  regEmptyFindingsLoaded: string;
+  regStaleHint: string;
 }
 
 const MESSAGES: Record<Lang, Messages> = {
@@ -248,6 +280,37 @@ const MESSAGES: Record<Lang, Messages> = {
     checkDoneBadge: (ng, warn) => `✓ 判定完了 100%（NG ${ng} / 注意 ${warn}）`,
     spotBadge: "特色",
     separatingBanner: "全チャンネル（CMYK・特色）を一括分版して読み込んでいます...",
+    appTabPrintSim: "印刷シミュ",
+    appTabRegistration: "見当ズレ",
+    regSectionTitle: "見当ズレ（版ズレ）設定",
+    regMaxShiftLabel: "最大ズレ量（ランダム上限）",
+    regToleranceHint: "目安: オフセット 0.10mm / グラビア・フレキソ 0.20〜0.30mm / 段ボール 0.50〜1.00mm",
+    regRandomizeBtn: "🎲 ランダムズレを生成",
+    regResetBtn: "0mm リセット",
+    regPlatesTitle: "版ごとのズレ量（mm）",
+    regPlatesHint: "📌 で基準版を固定（ランダム時に動かさない）",
+    regPinTip: "この版を固定する（ランダム生成時に動かさない）",
+    regPinnedTip: "固定中（クリックで解除）",
+    regWhiteGapSection: "白フチ（隙間・トラッピング不足）",
+    regHighlightToggle: "白フチをネオン色（ピンク/橙）で強調表示",
+    regMinGapLabel: "検出最小幅",
+    regAnalyzeBtn: "白フチ（隙間）を自動検出",
+    regAnalyzingBanner: "800 dpi で白フチ（版ズレ隙間）を検出中...",
+    regNoGapsNote: "白フチ（版ズレによる隙間）は検出されませんでした。",
+    regSummaryNote: (ng, warn) => `白フチ検出完了: 重大(NG) ${ng}件 / 注意 ${warn}件`,
+    regZeroShiftNote: "各版のズレ量が 0mm です。「ランダムズレを生成」または数値を入力してください。",
+    regModeShifted: "版ズレ表示",
+    regModeHighlight: "版ズレ＋白フチ強調",
+    regModeSplit: "ズレ前/後 比較",
+    regSplitLeft: "ズレなし (0mm)",
+    regSplitRight: "見当ズレ適用後",
+    regStatusSummary: (maxMm, activeCount) => `見当ズレ最大: ${maxMm}mm ・ ズレ適用版: ${activeCount}版`,
+    regColShift: "ズレ量",
+    regChannelsHint: "行クリック: 単版 ／ 👁: 表示切替 ／ 右列: 各版のズレ量（mm）",
+    regFilterNg: (c) => `NG：白フチ発生 ≥0.10mm (${c})`,
+    regFilterWarn: (c) => `品質注意：微小白フチ <0.10mm (${c})`,
+    regEmptyFindingsLoaded: "左の「ランダムズレを生成」または「白フチを自動検出」を押すと、版ズレによる隙間を一覧表示します。",
+    regStaleHint: "ズレ量が変更されました。最新の白フチを確認するには再検出してください。",
   },
   en: {
     appTitle: "Print Result Simulator",
@@ -361,6 +424,37 @@ const MESSAGES: Record<Lang, Messages> = {
     checkDoneBadge: (ng, warn) => `✓ Done 100% (NG ${ng} / Warn ${warn})`,
     spotBadge: "Spot",
     separatingBanner: "Separating all CMYK & Spot channels upfront...",
+    appTabPrintSim: "Print Sim",
+    appTabRegistration: "Registration",
+    regSectionTitle: "Registration Misalignment",
+    regMaxShiftLabel: "Max Shift Amount (Random Limit)",
+    regToleranceHint: "Guide: Offset 0.10mm / Gravure & Flexo 0.20–0.30mm / Corrugated 0.50–1.00mm",
+    regRandomizeBtn: "🎲 Randomize Shifts",
+    regResetBtn: "Reset 0mm",
+    regPlatesTitle: "Per-Plate Shift (mm)",
+    regPlatesHint: "Click 📌 to lock a reference plate during randomize",
+    regPinTip: "Lock this plate (keep fixed on randomize)",
+    regPinnedTip: "Locked (click to unlock)",
+    regWhiteGapSection: "White Gap (Trapping Shortage)",
+    regHighlightToggle: "Highlight white gaps in neon magenta/orange",
+    regMinGapLabel: "Min gap width",
+    regAnalyzeBtn: "Detect White Gaps",
+    regAnalyzingBanner: "Analyzing white gaps at 800 dpi...",
+    regNoGapsNote: "No white gaps (trapping shortage) detected.",
+    regSummaryNote: (ng, warn) => `White gaps detected: ${ng} NG / ${warn} Warn`,
+    regZeroShiftNote: "All plate shifts are 0mm. Click 'Randomize Shifts' or enter values.",
+    regModeShifted: "Shifted",
+    regModeHighlight: "Shifted + Gap Highlight",
+    regModeSplit: "Before / After Split",
+    regSplitLeft: "Aligned (0mm)",
+    regSplitRight: "Misregistered",
+    regStatusSummary: (maxMm, activeCount) => `Max Shift: ${maxMm}mm · Shifted Plates: ${activeCount}`,
+    regColShift: "Shift",
+    regChannelsHint: "Click row: Solo | 👁: View | Right col: Current shift (mm)",
+    regFilterNg: (c) => `NG: White Gap ≥0.10mm (${c})`,
+    regFilterWarn: (c) => `Quality Warn: Minor Gap <0.10mm (${c})`,
+    regEmptyFindingsLoaded: "Click 'Randomize Shifts' or 'Detect White Gaps' on the left to inspect registration gaps.",
+    regStaleHint: "Shifts changed. Re-run detection to refresh white-gap highlights.",
   },
   vi: {
     appTitle: "Mô phỏng Kết quả In",
@@ -474,6 +568,37 @@ const MESSAGES: Record<Lang, Messages> = {
     checkDoneBadge: (ng, warn) => `✓ Hoàn tất 100% (NG ${ng} / Cảnh báo ${warn})`,
     spotBadge: "Pha",
     separatingBanner: "Đang tách sẵn toàn bộ các kênh màu CMYK & màu pha...",
+    appTabPrintSim: "Mô phỏng in",
+    appTabRegistration: "Lệch bản in",
+    regSectionTitle: "Mô phỏng Lệch bản (Registration)",
+    regMaxShiftLabel: "Độ lệch tối đa (giới hạn ngẫu nhiên)",
+    regToleranceHint: "Tham khảo: Offset 0.10mm / Ống đồng & Flexo 0.20–0.30mm / Carton 0.50–1.00mm",
+    regRandomizeBtn: "🎲 Tạo độ lệch ngẫu nhiên",
+    regResetBtn: "Đặt lại 0mm",
+    regPlatesTitle: "Độ lệch từng bản màu (mm)",
+    regPlatesHint: "Bấm 📌 để cố định bản chuẩn (không dịch chuyển khi random)",
+    regPinTip: "Khóa bản màu này khi tạo ngẫu nhiên",
+    regPinnedTip: "Đang khóa (bấm để mở)",
+    regWhiteGapSection: "Hở viền trắng (Thiếu Trapping)",
+    regHighlightToggle: "Tô sáng viền trắng bằng màu nổi (hồng/cam)",
+    regMinGapLabel: "Độ rộng hở tối thiểu",
+    regAnalyzeBtn: "Tự động tìm viền trắng",
+    regAnalyzingBanner: "Đang phân tích viền trắng ở 800 dpi...",
+    regNoGapsNote: "Không phát hiện viền trắng (hở màu do lệch bản).",
+    regSummaryNote: (ng, warn) => `Phát hiện viền trắng: ${ng} NG / ${warn} Cảnh báo`,
+    regZeroShiftNote: "Tất cả bản đang ở 0mm. Hãy bấm 'Tạo độ lệch ngẫu nhiên' hoặc nhập số.",
+    regModeShifted: "Xem lệch bản",
+    regModeHighlight: "Lệch bản + Tô viền trắng",
+    regModeSplit: "So sánh Trước/Sau",
+    regSplitLeft: "Chưa lệch (0mm)",
+    regSplitRight: "Sau khi lệch bản",
+    regStatusSummary: (maxMm, activeCount) => `Lệch tối đa: ${maxMm}mm · Số bản lệch: ${activeCount}`,
+    regColShift: "Độ lệch",
+    regChannelsHint: "Bấm dòng: Xem đơn | 👁: Ẩn/Hiện | Cột phải: Độ lệch hiện tại (mm)",
+    regFilterNg: (c) => `NG: Hở viền trắng ≥0.10mm (${c})`,
+    regFilterWarn: (c) => `Cảnh báo CL: Hở nhẹ <0.10mm (${c})`,
+    regEmptyFindingsLoaded: "Bấm 'Tạo độ lệch ngẫu nhiên' hoặc 'Tự động tìm viền trắng' bên trái để kiểm tra khe hở.",
+    regStaleHint: "Độ lệch đã thay đổi. Hãy chạy phát hiện lại để cập nhật vùng viền trắng.",
   },
 };
 
@@ -526,6 +651,23 @@ export function localizeFinding(f: Finding, lang: Lang): { title: string; reason
   const lostPct = typeof ex.lost_area_pct === "number" ? ex.lost_area_pct : 0;
   const bridged = typeof ex.bridged_merges === "number" ? ex.bridged_merges : 0;
   const isNeg = Boolean(ex.negative);
+
+  if (sub === "reg_white_gap") {
+    const platesArr = Array.isArray(ex.plates) ? ex.plates.map(String) : [];
+    const pairLabel = platesArr.length >= 2 ? `[${platesArr[0]} ↔ ${platesArr[1]}] ` : "";
+    const gw = typeof ex.gap_width_mm === "number" ? ex.gap_width_mm.toFixed(2) : (f.measured ?? 0).toFixed(2);
+    const gl = typeof ex.gap_length_mm === "number" ? ex.gap_length_mm.toFixed(1) : "0.0";
+    if (lang === "en") {
+      return {
+        title: f.severity === "NG" ? "White Gap (Misregistration / Insufficient Trap)" : "Minor White Gap Warning",
+        reason: `${pairLabel}Plate misregistration exposes up to ${gw} mm white gap (length ~${gl} mm).`,
+      };
+    }
+    return {
+      title: f.severity === "NG" ? "Hở viền trắng (Lệch bản / Thiếu Trapping)" : "Cảnh báo hở viền trắng nhẹ",
+      reason: `${pairLabel}Lệch bản làm lộ khe trắng rộng tối đa ${gw} mm (dài khoảng ${gl} mm).`,
+    };
+  }
 
   if (sub === "severe_crush") {
     if (lang === "en") {

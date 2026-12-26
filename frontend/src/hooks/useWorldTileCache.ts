@@ -4,7 +4,7 @@ import {
   fetchJobProgress,
   prepareWorldTiles,
 } from "../api";
-import type { JobSummary, PreviewMode, SimParams } from "../types";
+import type { AppMode, JobSummary, PreviewMode, SimParams } from "../types";
 import { createPlatePairFromPngBytes, isWhiteLikeInk } from "../utils/platePng";
 
 export const BASE_PX_PER_MM = 4;
@@ -61,6 +61,8 @@ function revokeWorldTileUrls(tile: CachedWorldTile): void {
 }
 
 interface UseWorldTileCacheArgs {
+  appMode: AppMode;
+  regPadMm: number;
   job: JobSummary | null;
   pageIdx: number;
   stageRef: React.RefObject<HTMLDivElement | null>;
@@ -75,6 +77,8 @@ interface UseWorldTileCacheArgs {
 }
 
 export function useWorldTileCache({
+  appMode,
+  regPadMm,
   job,
   pageIdx,
   stageRef,
@@ -142,10 +146,11 @@ export function useWorldTileCache({
     const sw = stage.clientWidth;
     const sh = stage.clientHeight;
     if (sw <= 0 || sh <= 0) return null;
-    const visX0 = Math.max(0, -view.panX / (BASE_PX_PER_MM * view.scale));
-    const visY0 = Math.max(0, -view.panY / (BASE_PX_PER_MM * view.scale));
-    const visX1 = Math.min(currentPage.width_mm, (sw - view.panX) / (BASE_PX_PER_MM * view.scale));
-    const visY1 = Math.min(currentPage.height_mm, (sh - view.panY) / (BASE_PX_PER_MM * view.scale));
+    const padMm = appMode === "registration" ? Math.min(6.0, Math.max(0, regPadMm)) : 0;
+    const visX0 = Math.max(0, -view.panX / (BASE_PX_PER_MM * view.scale) - padMm);
+    const visY0 = Math.max(0, -view.panY / (BASE_PX_PER_MM * view.scale) - padMm);
+    const visX1 = Math.min(currentPage.width_mm, (sw - view.panX) / (BASE_PX_PER_MM * view.scale) + padMm);
+    const visY1 = Math.min(currentPage.height_mm, (sh - view.panY) / (BASE_PX_PER_MM * view.scale) + padMm);
     if (visX1 - visX0 <= 0.2 || visY1 - visY0 <= 0.2) return null;
 
     const maxTx = Math.max(0, Math.floor((currentPage.width_mm - 1e-6) / WORLD_TILE_MM));
@@ -160,7 +165,7 @@ export function useWorldTileCache({
     const exactLimit = hasSpotInks ? 16 : 49;
     let isOverview = numTiles > exactLimit;
 
-    if (!isOverview && previewMode === "before") {
+    if (!isOverview && (previewMode === "before" || appMode === "registration")) {
       const baseSize = job.base_plate_sizes?.[String(pageIdx)];
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
       const dispW = currentPage.width_mm * BASE_PX_PER_MM * view.scale * dpr;
@@ -179,7 +184,7 @@ export function useWorldTileCache({
       isOverview,
       gridKey: isOverview ? "overview" : `${tx0}_${ty0}_${tx1}_${ty1}`,
     };
-  }, [job, currentPage, pageIdx, stageRef, view, previewMode]);
+  }, [appMode, regPadMm, job, currentPage, pageIdx, stageRef, view, previewMode]);
 
   const simConfigKey = useMemo(() => {
     const negStr = pageNegBoxes.map((b) => b.map((n) => n.toFixed(2)).join(":")).join("|");
@@ -196,7 +201,8 @@ export function useWorldTileCache({
     ].join("#");
   }, [simParams, simPlateKey, pageNegBoxes]);
 
-  const effectiveSimKey = previewMode === "before" ? "" : simConfigKey;
+  const effectiveMode: PreviewMode = appMode === "registration" ? "before" : previewMode;
+  const effectiveSimKey = effectiveMode === "before" ? "" : simConfigKey;
 
   const simParamsRef = useRef(simParams);
   simParamsRef.current = simParams;
@@ -232,10 +238,10 @@ export function useWorldTileCache({
     }
 
     const needDiff =
-      previewMode === "diff" || (previewMode === "split" && splitRightMode === "diff");
-    const needBefore = previewMode === "before" || previewMode === "split" || needDiff;
+      effectiveMode === "diff" || (effectiveMode === "split" && splitRightMode === "diff");
+    const needBefore = effectiveMode === "before" || effectiveMode === "split" || needDiff;
     const needAfter =
-      previewMode === "after" || (previewMode === "split" && splitRightMode === "after");
+      effectiveMode === "after" || (effectiveMode === "split" && splitRightMode === "after");
     const curSimPlates = simPlateListRef.current;
     const simSet = new Set(curSimPlates);
     const curSimKey = simConfigKeyRef.current;
@@ -621,7 +627,7 @@ export function useWorldTileCache({
     pageIdx,
     gridKey,
     isPanning,
-    previewMode,
+    effectiveMode,
     splitRightMode,
     effectiveSimKey,
   ]);
@@ -644,6 +650,7 @@ export function useWorldTileCache({
   }, [tileGridView, worldTilesVer]);
 
   return {
+    tileGridView,
     renderedWorldTiles,
     simConfigKey,
     isOverviewSim,

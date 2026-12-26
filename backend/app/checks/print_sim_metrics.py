@@ -564,8 +564,8 @@ def _segment_glyph_boxes_from_raster(
         # ヘアライン十字トンボ・細い枠断片を除外
         if long_mm >= 4.0 and fill < 0.06:
             continue
-        # 表の極細水平・垂直罫線（長さ >= 6mm かつ太さ <= 0.35mm かつ純直線）を除外
-        if long_mm >= 6.0 and short_mm <= 0.35 and (long_mm / max(short_mm, 1e-4)) >= 14.0 and fill >= 0.85:
+        # 表の極細水平・垂直罫線（長さ >= 8mm かつ太さ <= 0.35mm かつ純直線）を除外
+        if long_mm >= 8.0 and short_mm <= 0.35 and (long_mm / max(short_mm, 1e-4)) >= 14.0 and fill >= 0.85:
             continue
         # 大きなベタ塗り矩形（スウォッチチップや背景片）を除外
         if w_mm > 8.0 and h_mm > 8.0 and fill > 0.88:

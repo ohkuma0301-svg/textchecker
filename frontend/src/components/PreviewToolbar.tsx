@@ -1,8 +1,9 @@
 import React from "react";
 import type { Messages } from "../i18n";
-import type { JobSummary, PreviewMode } from "../types";
+import type { AppMode, JobSummary, PreviewMode, RegViewMode } from "../types";
 
 interface PreviewToolbarProps {
+  appMode: AppMode;
   t: Messages;
   job: JobSummary | null;
   pageIdx: number;
@@ -11,6 +12,8 @@ interface PreviewToolbarProps {
   hasRulerStats: boolean;
   previewMode: PreviewMode;
   splitRightMode: "after" | "diff";
+  regViewMode: RegViewMode;
+  regAnalyzing: boolean;
   isOverviewSim: boolean;
   tileLoading: boolean;
   tileProgress: { percent: number; stage: string };
@@ -21,10 +24,12 @@ interface PreviewToolbarProps {
   onClearRuler: () => void;
   onChangeMode: (mode: PreviewMode) => void;
   onChangeSplitRight: (mode: "after" | "diff") => void;
+  onChangeRegViewMode: (mode: RegViewMode) => void;
   onChangePage: (idx: number) => void;
 }
 
 export const PreviewToolbar = React.memo(function PreviewToolbar({
+  appMode,
   t,
   job,
   pageIdx,
@@ -33,6 +38,8 @@ export const PreviewToolbar = React.memo(function PreviewToolbar({
   hasRulerStats,
   previewMode,
   splitRightMode,
+  regViewMode,
+  regAnalyzing,
   isOverviewSim,
   tileLoading,
   tileProgress,
@@ -43,6 +50,7 @@ export const PreviewToolbar = React.memo(function PreviewToolbar({
   onClearRuler,
   onChangeMode,
   onChangeSplitRight,
+  onChangeRegViewMode,
   onChangePage,
 }: PreviewToolbarProps) {
   return (
@@ -73,55 +81,85 @@ export const PreviewToolbar = React.memo(function PreviewToolbar({
         )}
       </div>
 
-      <div className="mode-tabs">
-        {(
-          [
-            ["before", t.modeBefore],
-            ["after", t.modeAfter],
-            ["diff", t.modeDiff],
-            ["split", t.modeSplit],
-          ] as [PreviewMode, string][]
-        ).map(([m, label]) => (
-          <button
-            key={m}
-            className={`mode-tab ${previewMode === m ? "active" : ""}`}
-            disabled={!job}
-            onClick={() => onChangeMode(m)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+      {appMode === "print_sim" ? (
+        <>
+          <div className="mode-tabs">
+            {(
+              [
+                ["before", t.modeBefore],
+                ["after", t.modeAfter],
+                ["diff", t.modeDiff],
+                ["split", t.modeSplit],
+              ] as [PreviewMode, string][]
+            ).map(([m, label]) => (
+              <button
+                key={m}
+                className={`mode-tab ${previewMode === m ? "active" : ""}`}
+                disabled={!job}
+                onClick={() => onChangeMode(m)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
-      {previewMode === "split" && (
-        <div className="tool-group">
-          <span className="muted-sm">{t.rightSide}</span>
-          <button
-            className={`btn btn-sm ${splitRightMode === "after" ? "btn-primary" : ""}`}
-            onClick={() => onChangeSplitRight("after")}
-          >
-            {t.splitAfterShort}
-          </button>
-          <button
-            className={`btn btn-sm ${splitRightMode === "diff" ? "btn-primary" : ""}`}
-            onClick={() => onChangeSplitRight("diff")}
-          >
-            {t.splitDiffShort}
-          </button>
-        </div>
-      )}
+          {previewMode === "split" && (
+            <div className="tool-group">
+              <span className="muted-sm">{t.rightSide}</span>
+              <button
+                className={`btn btn-sm ${splitRightMode === "after" ? "btn-primary" : ""}`}
+                onClick={() => onChangeSplitRight("after")}
+              >
+                {t.splitAfterShort}
+              </button>
+              <button
+                className={`btn btn-sm ${splitRightMode === "diff" ? "btn-primary" : ""}`}
+                onClick={() => onChangeSplitRight("diff")}
+              >
+                {t.splitDiffShort}
+              </button>
+            </div>
+          )}
 
-      {previewMode !== "before" && job && (
-        <span
-          className="badge-phase"
-          style={
-            isOverviewSim
-              ? { background: "#3b2810", color: "#fbbf24" }
-              : { background: "#12312a", color: "#34d399" }
-          }
-        >
-          {isOverviewSim ? t.badgeOverview : t.badgeExact}
-        </span>
+          {previewMode !== "before" && job && (
+            <span
+              className="badge-phase"
+              style={
+                isOverviewSim
+                  ? { background: "#3b2810", color: "#fbbf24" }
+                  : { background: "#12312a", color: "#34d399" }
+              }
+            >
+              {isOverviewSim ? t.badgeOverview : t.badgeExact}
+            </span>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="mode-tabs">
+            {(
+              [
+                ["shifted", t.regModeShifted],
+                ["highlight", t.regModeHighlight],
+                ["split", t.regModeSplit],
+              ] as [RegViewMode, string][]
+            ).map(([m, label]) => (
+              <button
+                key={m}
+                className={`mode-tab reg-mode-tab ${regViewMode === m ? "active" : ""}`}
+                disabled={!job}
+                onClick={() => onChangeRegViewMode(m)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {job && regAnalyzing && (
+            <span className="progress-pill busy">
+              <span>{t.computing}</span>
+            </span>
+          )}
+        </>
       )}
 
       {job &&

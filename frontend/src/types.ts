@@ -22,7 +22,23 @@ export interface NegativeRegion {
   bbox: [number, number, number, number];
 }
 
+export type AppMode = "print_sim" | "registration";
+
 export type PreviewMode = "before" | "after" | "diff" | "split";
+
+export type RegViewMode = "shifted" | "highlight" | "split";
+
+export type PlateShifts = Record<string, [number, number]>;
+
+export interface RegistrationAnalyzeResponse {
+  page: number;
+  dpi: number;
+  findings: Finding[];
+  overlay_key: string;
+  gap_tiles: string[];
+  gap_pixel_count: number;
+  checked_tiles: number;
+}
 
 export interface PageInfo {
   index: number;

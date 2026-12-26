@@ -1,8 +1,22 @@
-import React from "react";
+import React, { useMemo } from "react";
+import { buildRegOverlayUrl, buildRegTileOverlayUrl } from "../api";
 import type { Messages } from "../i18n";
-import type { Finding, JobSummary, NegativeRegion, PreviewMode } from "../types";
+import type {
+  AppMode,
+  Finding,
+  JobSummary,
+  NegativeRegion,
+  PlateShifts,
+  PreviewMode,
+  RegViewMode,
+} from "../types";
 import type { RulerLineState } from "../hooks/useViewport";
-import { BASE_PX_PER_MM, type CachedWorldTile } from "../hooks/useWorldTileCache";
+import {
+  BASE_PX_PER_MM,
+  WORLD_TILE_MM,
+  type CachedWorldTile,
+  type TileGridView,
+} from "../hooks/useWorldTileCache";
 
 export interface PlateLayerPair {
   name: string;
@@ -16,6 +30,7 @@ export interface DiffMarkLayer {
 }
 
 interface PreviewCanvasProps {
+  appMode: AppMode;
   t: Messages;
   stageRef: React.RefObject<HTMLDivElement | null>;
   job: JobSummary | null;
@@ -28,11 +43,17 @@ interface PreviewCanvasProps {
   previewMode: PreviewMode;
   splitRightMode: "after" | "diff";
   splitPct: number;
+  regViewMode: RegViewMode;
+  regShifts: PlateShifts;
+  regHighlightGaps: boolean;
+  regOverlayKey: string | null;
+  regGapTiles: string[];
   plateMono: boolean;
   enabledPlates: Record<string, boolean>;
   simPlateSet: Set<string>;
   simConfigKey: string;
   isOverviewSim: boolean;
+  tileGridView: TileGridView | null;
   tileLoading: boolean;
   showTileToast: boolean;
   tileProgress: { percent: number; stage: string };
@@ -59,6 +80,7 @@ function formatMm(v: number): string {
 }
 
 export const PreviewCanvas = React.memo(function PreviewCanvas({
+  appMode,
   t,
   stageRef,
   job,
@@ -71,11 +93,17 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
   previewMode,
   splitRightMode,
   splitPct,
+  regViewMode,
+  regShifts,
+  regHighlightGaps,
+  regOverlayKey,
+  regGapTiles,
   plateMono,
   enabledPlates,
   simPlateSet,
   simConfigKey,
   isOverviewSim,
+  tileGridView,
   tileLoading,
   showTileToast,
   tileProgress,
@@ -100,6 +128,66 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
   const docW = currentPage ? currentPage.width_mm * BASE_PX_PER_MM : 0;
   const docH = currentPage ? currentPage.height_mm * BASE_PX_PER_MM : 0;
   const canvasTransform = `translate(${view.panX}px, ${view.panY}px) scale(${view.scale})`;
+  const isReg = appMode === "registration";
+  const showRegHighlight =
+    isReg &&
+    Boolean(regOverlayKey) &&
+    (regViewMode === "highlight" || (regViewMode === "split" && regHighlightGaps));
+
+  // 見当ズレモード用: 表示中の全 24mm タイルが揃ったときのみシームレスに一括合成（境界クリップ欠けゼロ）
+  const regTileHost = useMemo(() => {
+    if (!isReg || isOverviewSim || !tileGridView || !currentPage) return null;
+    const readyByKey = new Map<string, CachedWorldTile>();
+    for (const tile of renderedWorldTiles) {
+      const hasAll = tile.activePlates.every((p) =>
+        Boolean(tile.beforeMono[p] || tile.beforeColor[p])
+      );
+      if (hasAll) readyByKey.set(tile.key, tile);
+    }
+    for (let ty = tileGridView.ty0; ty <= tileGridView.ty1; ty++) {
+      for (let tx = tileGridView.tx0; tx <= tileGridView.tx1; tx++) {
+        if (!readyByKey.has(`${tx}_${ty}`)) return null;
+      }
+    }
+    const gx0 = tileGridView.tx0 * WORLD_TILE_MM * BASE_PX_PER_MM;
+    const gy0 = tileGridView.ty0 * WORLD_TILE_MM * BASE_PX_PER_MM;
+    const gx1 =
+      Math.min(currentPage.width_mm, (tileGridView.tx1 + 1) * WORLD_TILE_MM) * BASE_PX_PER_MM;
+    const gy1 =
+      Math.min(currentPage.height_mm, (tileGridView.ty1 + 1) * WORLD_TILE_MM) * BASE_PX_PER_MM;
+    return { gx0, gy0, gx1, gy1, tiles: Array.from(readyByKey.values()) };
+  }, [isReg, isOverviewSim, tileGridView, currentPage, renderedWorldTiles]);
+
+  // 高倍率時の 1200 dpi 白フチ強調タイル一覧
+  const visibleRegGapTileRects = useMemo(() => {
+    if (!showRegHighlight || !regOverlayKey || isOverviewSim || !tileGridView || !currentPage) {
+      return [];
+    }
+    const list: { key: string; tx: number; ty: number; x0: number; y0: number; x1: number; y1: number }[] = [];
+    for (const k of regGapTiles) {
+      const [txS, tyS] = k.split("_");
+      const tx = Number(txS);
+      const ty = Number(tyS);
+      if (!Number.isInteger(tx) || !Number.isInteger(ty)) continue;
+      if (
+        tx >= tileGridView.tx0 - 1 &&
+        tx <= tileGridView.tx1 + 1 &&
+        ty >= tileGridView.ty0 - 1 &&
+        ty <= tileGridView.ty1 + 1
+      ) {
+        list.push({
+          key: k,
+          tx,
+          ty,
+          x0: tx * WORLD_TILE_MM,
+          y0: ty * WORLD_TILE_MM,
+          x1: Math.min(currentPage.width_mm, (tx + 1) * WORLD_TILE_MM),
+          y1: Math.min(currentPage.height_mm, (ty + 1) * WORLD_TILE_MM),
+        });
+      }
+    }
+    return list;
+  }, [showRegHighlight, regOverlayKey, isOverviewSim, tileGridView, currentPage, regGapTiles]);
 
   return (
     <div
@@ -141,8 +229,9 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
 
       {job && currentPage && basePlateLayers.length > 0 && (
         <>
-          {/* 1) 元データ（Before）レイヤー */}
-          {(previewMode === "before" || previewMode === "split") && (
+          {/* 1) 元データ（Before）レイヤー（印刷シミュ before/split または 見当ズレ split 左側） */}
+          {((!isReg && (previewMode === "before" || previewMode === "split")) ||
+            (isReg && regViewMode === "split")) && (
             <div
               className={`canvas-wrap ${animateView ? "smooth-transform" : ""}`}
               style={{ width: docW, height: docH, transform: canvasTransform }}
@@ -210,7 +299,7 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
           )}
 
           {/* 2) 印刷シミュレーション（After）レイヤー */}
-          {(previewMode === "after" || (previewMode === "split" && splitRightMode === "after")) && (
+          {!isReg && (previewMode === "after" || (previewMode === "split" && splitRightMode === "after")) && (
             <div
               className={previewMode === "split" ? "split-clip-pane" : undefined}
               style={
@@ -297,7 +386,7 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
           )}
 
           {/* 3) 差分（青=欠落/赤=潰れ）レイヤー: 既存 Before 淡色背景 + 版別透過 diff_marks で版切替・モノクロ切替 0ms */}
-          {(previewMode === "diff" || (previewMode === "split" && splitRightMode === "diff")) && (
+          {!isReg && (previewMode === "diff" || (previewMode === "split" && splitRightMode === "diff")) && (
             <div
               className={previewMode === "split" ? "split-clip-pane" : undefined}
               style={
@@ -408,6 +497,142 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
             </div>
           )}
 
+          {/* 4) 見当ズレ（版ズレ）0ms GPU シフト＋白フチ強調レイヤー */}
+          {isReg && (
+            <div
+              className={regViewMode === "split" ? "split-clip-pane" : undefined}
+              style={
+                regViewMode === "split"
+                  ? { clipPath: `inset(0 0 0 ${splitPct}%)` }
+                  : { position: "absolute", inset: 0, pointerEvents: "none" }
+              }
+            >
+              <div
+                className={`canvas-wrap reg-canvas-wrap ${regViewMode === "split" ? "canvas-wrap-overlay" : ""} ${animateView ? "smooth-transform" : ""}`}
+                style={{ width: docW, height: docH, transform: canvasTransform }}
+              >
+                {/* 広域シフト済み全版レイヤー（GPU translate 0ms） */}
+                <div className="plate-stack-layer">
+                  {basePlateLayers.map((layer) => {
+                    const isOn = enabledPlates[layer.name] !== false;
+                    const [dxMm, dyMm] = regShifts[layer.name] ?? [0, 0];
+                    const shiftStyle: React.CSSProperties = {
+                      transform:
+                        dxMm !== 0 || dyMm !== 0
+                          ? `translate(${dxMm * BASE_PX_PER_MM}px, ${dyMm * BASE_PX_PER_MM}px)`
+                          : undefined,
+                    };
+                    return (
+                      <React.Fragment key={layer.name}>
+                        <img
+                          src={layer.colorUrl}
+                          alt=""
+                          className="plate-layer-img"
+                          draggable={false}
+                          style={{
+                            ...shiftStyle,
+                            visibility: isOn && !plateMono ? "visible" : "hidden",
+                          }}
+                        />
+                        <img
+                          src={layer.monoUrl}
+                          alt=""
+                          className="plate-layer-img"
+                          draggable={false}
+                          style={{
+                            ...shiftStyle,
+                            visibility: isOn && plateMono ? "visible" : "hidden",
+                          }}
+                        />
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+
+                {/* 24mm 2400 dpi 高精細シームレス版ズレ合成（版ごとにグループ並列移動＋乗算合成 = 境界クリップ欠けゼロ） */}
+                {regTileHost && (
+                  <div
+                    className="reg-world-tiles-host"
+                    style={{
+                      left: regTileHost.gx0,
+                      top: regTileHost.gy0,
+                      width: regTileHost.gx1 - regTileHost.gx0,
+                      height: regTileHost.gy1 - regTileHost.gy0,
+                    }}
+                  >
+                    {job.inks.map((ink) => {
+                      const isOn = enabledPlates[ink.name] !== false;
+                      if (!isOn) return null;
+                      const [dxMm, dyMm] = regShifts[ink.name] ?? [0, 0];
+                      return (
+                        <div
+                          key={ink.name}
+                          className="reg-plate-tile-group"
+                          style={{
+                            transform:
+                              dxMm !== 0 || dyMm !== 0
+                                ? `translate(${dxMm * BASE_PX_PER_MM}px, ${dyMm * BASE_PX_PER_MM}px)`
+                                : undefined,
+                          }}
+                        >
+                          {regTileHost.tiles.map((tile) => {
+                            const url = plateMono
+                              ? tile.beforeMono[ink.name]
+                              : tile.beforeColor[ink.name];
+                            if (!url) return null;
+                            return (
+                              <img
+                                key={tile.key}
+                                src={url}
+                                alt=""
+                                className="world-tile-img"
+                                draggable={false}
+                                style={{
+                                  left: tile.x0 * BASE_PX_PER_MM - regTileHost.gx0,
+                                  top: tile.y0 * BASE_PX_PER_MM - regTileHost.gy0,
+                                  width: (tile.x1 - tile.x0) * BASE_PX_PER_MM,
+                                  height: (tile.y1 - tile.y0) * BASE_PX_PER_MM,
+                                }}
+                              />
+                            );
+                          })}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* 白フチ（隙間）ネオン強調オーバーレイ: 広域はフルページ PNG、拡大時は 1200 dpi 精密タイル PNG */}
+                {showRegHighlight && regOverlayKey && (
+                  isOverviewSim ? (
+                    <img
+                      src={buildRegOverlayUrl(job.job_id, pageIdx, regOverlayKey)}
+                      alt=""
+                      className="reg-gap-overlay-img"
+                      draggable={false}
+                    />
+                  ) : (
+                    visibleRegGapTileRects.map((tr) => (
+                      <img
+                        key={`reg-ov-${tr.key}-${regOverlayKey}`}
+                        src={buildRegTileOverlayUrl(job.job_id, pageIdx, tr.tx, tr.ty, regOverlayKey)}
+                        alt=""
+                        className="reg-gap-tile-img"
+                        draggable={false}
+                        style={{
+                          left: tr.x0 * BASE_PX_PER_MM,
+                          top: tr.y0 * BASE_PX_PER_MM,
+                          width: (tr.x1 - tr.x0) * BASE_PX_PER_MM,
+                          height: (tr.y1 - tr.y0) * BASE_PX_PER_MM,
+                        }}
+                      />
+                    ))
+                  )
+                )}
+              </div>
+            </div>
+          )}
+
           {/* 指摘枠・白抜き領域・定規オーバーレイ */}
           <div
             className={`overlay-wrap ${animateView ? "smooth-transform" : ""}`}
@@ -418,7 +643,7 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
               viewBox={`0 0 ${currentPage.width_mm} ${currentPage.height_mm}`}
               preserveAspectRatio="none"
             >
-              {pageNegRegions.map((r, i) => {
+              {!isReg && pageNegRegions.map((r, i) => {
                 const [x0, y0, x1, y1] = r.bbox;
                 const sw = Math.max(0.12, 0.5 / Math.sqrt(view.scale));
                 return (
@@ -446,7 +671,7 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
                 );
               })}
 
-              {draftNegBox && (
+              {!isReg && draftNegBox && (
                 <rect
                   x={draftNegBox[0]}
                   y={draftNegBox[1]}
@@ -503,7 +728,13 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
 
               {visibleFindings.map((f, idx) => {
                 const [x0, y0, x1, y1] = f.bbox;
-                const color = f.severity === "NG" ? "#ef4444" : "#f59e0b";
+                const color = isReg
+                  ? f.severity === "NG"
+                    ? "#ec4899"
+                    : "#f97316"
+                  : f.severity === "NG"
+                    ? "#ef4444"
+                    : "#f59e0b";
                 const selected = f.id === selectedFindingId;
                 const sw = Math.max(0.12, (selected ? 0.9 : 0.45) / Math.sqrt(view.scale));
                 const badgeR = Math.max(0.9, 2.4 / Math.sqrt(view.scale));
@@ -537,11 +768,17 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
             </svg>
           </div>
 
-          {previewMode === "split" && (
+          {((!isReg && previewMode === "split") || (isReg && regViewMode === "split")) && (
             <>
-              <div className="split-badge split-badge-left">{t.splitBadgeLeft}</div>
+              <div className="split-badge split-badge-left">
+                {isReg ? t.regSplitLeft : t.splitBadgeLeft}
+              </div>
               <div className="split-badge split-badge-right">
-                {splitRightMode === "after" ? t.splitBadgeRightAfter : t.splitBadgeRightDiff}
+                {isReg
+                  ? t.regSplitRight
+                  : splitRightMode === "after"
+                    ? t.splitBadgeRightAfter
+                    : t.splitBadgeRightDiff}
               </div>
               <div
                 className="split-divider"

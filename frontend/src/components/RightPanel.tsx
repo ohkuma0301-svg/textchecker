@@ -1,8 +1,9 @@
 import React from "react";
 import { localizeFinding, type Lang, type Messages } from "../i18n";
-import type { Finding, JobSummary, PageInfo } from "../types";
+import type { AppMode, Finding, JobSummary, PageInfo, PlateShifts } from "../types";
 
 interface RightPanelProps {
+  appMode: AppMode;
   lang: Lang;
   t: Messages;
   job: JobSummary | null;
@@ -11,6 +12,8 @@ interface RightPanelProps {
   onSetPlateMono: (mono: boolean) => void;
   enabledPlates: Record<string, boolean>;
   simPlates: Record<string, boolean>;
+  regShifts: PlateShifts;
+  regLockedPlates: Record<string, boolean>;
   activePlateList: string[] | null;
   simPlateListLength: number;
   onEnableAllPlates: () => void;
@@ -30,6 +33,7 @@ interface RightPanelProps {
 }
 
 export const RightPanel = React.memo(function RightPanel({
+  appMode,
   lang,
   t,
   job,
@@ -38,6 +42,8 @@ export const RightPanel = React.memo(function RightPanel({
   onSetPlateMono,
   enabledPlates,
   simPlates,
+  regShifts,
+  regLockedPlates,
   activePlateList,
   simPlateListLength,
   onEnableAllPlates,
@@ -55,6 +61,7 @@ export const RightPanel = React.memo(function RightPanel({
   onStepFinding,
   onFocusFinding,
 }: RightPanelProps) {
+  const isReg = appMode === "registration";
   return (
     <aside className="panel panel-right">
       {job && job.inks.length > 0 && (
@@ -81,7 +88,7 @@ export const RightPanel = React.memo(function RightPanel({
             <div className="ps-channel-head">
               <span className="ps-head-eye">{t.channelsColView}</span>
               <span className="ps-head-name">{t.channelsColName}</span>
-              <span className="ps-head-sim">{t.channelsColSim}</span>
+              <span className="ps-head-sim">{isReg ? t.regColShift : t.channelsColSim}</span>
             </div>
 
             {/* 合成（全版）行 */}
@@ -100,20 +107,27 @@ export const RightPanel = React.memo(function RightPanel({
                 <span className="ps-ch-name">{t.channelsComposite}</span>
                 <span className="ps-key-hint">2</span>
               </button>
-              <label className="ps-sim-cell" title={t.channelsSimAllTip}>
-                <input
-                  type="checkbox"
-                  checked={job.inks.length > 0 && simPlateListLength === job.inks.length}
-                  onChange={onToggleAllSimPlates}
-                  aria-label={t.channelsSimAllTip}
-                />
-              </label>
+              {isReg ? (
+                <span className="ps-sim-cell ps-reg-val">—</span>
+              ) : (
+                <label className="ps-sim-cell" title={t.channelsSimAllTip}>
+                  <input
+                    type="checkbox"
+                    checked={job.inks.length > 0 && simPlateListLength === job.inks.length}
+                    onChange={onToggleAllSimPlates}
+                    aria-label={t.channelsSimAllTip}
+                  />
+                </label>
+              )}
             </div>
 
             {/* 各版チャンネル行（CMYK + 特色） */}
             {job.inks.map((ink, idx) => {
               const isOn = enabledPlates[ink.name] !== false;
               const isSim = simPlates[ink.name] === true;
+              const [dx, dy] = regShifts[ink.name] ?? [0, 0];
+              const shiftMag = Math.hypot(dx, dy);
+              const isLocked = Boolean(regLockedPlates[ink.name]);
               const isSolo =
                 activePlateList !== null &&
                 activePlateList.length === 1 &&
@@ -123,7 +137,7 @@ export const RightPanel = React.memo(function RightPanel({
               return (
                 <div
                   key={ink.name}
-                  className={`ps-channel-row ${isSolo ? "selected" : ""} ${isOn ? "visible" : "hidden"} ${isSim ? "sim-target" : ""}`}
+                  className={`ps-channel-row ${isSolo ? "selected" : ""} ${isOn ? "visible" : "hidden"} ${!isReg && isSim ? "sim-target" : ""}`}
                 >
                   <button
                     className={`ps-eye-btn ${isOn ? "on" : ""}`}
@@ -149,19 +163,29 @@ export const RightPanel = React.memo(function RightPanel({
                     {ink.kind === "spot" && <span className="spot-tag">{t.spotBadge}</span>}
                     {keyNum && <span className="ps-key-hint">{keyNum}</span>}
                   </button>
-                  <label className="ps-sim-cell" title={t.channelsSimTip}>
-                    <input
-                      type="checkbox"
-                      checked={isSim}
-                      onChange={() => onToggleSimPlate(ink.name)}
-                      aria-label={`Simulate ${ink.name}`}
-                    />
-                  </label>
+                  {isReg ? (
+                    <span
+                      className={`ps-sim-cell ps-reg-val ${shiftMag > 0.004 ? "shifted" : ""}`}
+                      title={`X ${dx >= 0 ? "+" : ""}${dx.toFixed(2)} / Y ${dy >= 0 ? "+" : ""}${dy.toFixed(2)} mm`}
+                    >
+                      {isLocked ? "📌" : ""}
+                      {shiftMag > 0.004 ? `${shiftMag.toFixed(2)}` : "0"}
+                    </span>
+                  ) : (
+                    <label className="ps-sim-cell" title={t.channelsSimTip}>
+                      <input
+                        type="checkbox"
+                        checked={isSim}
+                        onChange={() => onToggleSimPlate(ink.name)}
+                        aria-label={`Simulate ${ink.name}`}
+                      />
+                    </label>
+                  )}
                 </div>
               );
             })}
           </div>
-          <div className="ps-channels-hint">{t.channelsHint}</div>
+          <div className="ps-channels-hint">{isReg ? t.regChannelsHint : t.channelsHint}</div>
         </section>
       )}
 
@@ -191,8 +215,8 @@ export const RightPanel = React.memo(function RightPanel({
             checked={visibleSeverities.NG}
             onChange={(e) => onToggleSeverity("NG", e.target.checked)}
           />
-          <span className="dot" style={{ background: "#ef4444" }} />
-          <span>{t.filterNg(ngCount)}</span>
+          <span className="dot" style={{ background: isReg ? "#ec4899" : "#ef4444" }} />
+          <span>{isReg ? t.regFilterNg(ngCount) : t.filterNg(ngCount)}</span>
         </label>
         <label className="overlay-toggle">
           <input
@@ -200,15 +224,15 @@ export const RightPanel = React.memo(function RightPanel({
             checked={visibleSeverities.WARN}
             onChange={(e) => onToggleSeverity("WARN", e.target.checked)}
           />
-          <span className="dot" style={{ background: "#f59e0b" }} />
-          <span>{t.filterWarn(warnCount)}</span>
+          <span className="dot" style={{ background: isReg ? "#f97316" : "#f59e0b" }} />
+          <span>{isReg ? t.regFilterWarn(warnCount) : t.filterWarn(warnCount)}</span>
         </label>
       </section>
 
       <section className="section findings-section">
         <div className="section-header">
           <h2>{t.findingsSection(findings.length)}</h2>
-          {job && (
+          {job && !isReg && (
             <a
               className="btn btn-primary btn-sm"
               href={`/api/jobs/${job.job_id}/report.pdf`}
@@ -231,12 +255,18 @@ export const RightPanel = React.memo(function RightPanel({
         )}
         {findings.length === 0 ? (
           <div className="empty-findings">
-            {job ? t.emptyFindingsLoaded : t.emptyFindingsIdle}
+            {job ? (isReg ? t.regEmptyFindingsLoaded : t.emptyFindingsLoaded) : t.emptyFindingsIdle}
           </div>
         ) : (
           <ul className="findings-list">
             {findings.map((f, idx) => {
-              const color = f.severity === "NG" ? "#ef4444" : "#f59e0b";
+              const color = isReg
+                ? f.severity === "NG"
+                  ? "#ec4899"
+                  : "#f97316"
+                : f.severity === "NG"
+                  ? "#ef4444"
+                  : "#f59e0b";
               const active = f.id === selectedFindingId;
               const loc = localizeFinding(f, lang);
               return (
