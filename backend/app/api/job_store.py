@@ -75,6 +75,15 @@ class JobState:
             clear_mupdf_sep_cache(self.pdf_path)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            from ..sim.worker_pool import get_worker_pool, is_worker_pool_enabled
+
+            if os.environ.get("TC_DESKTOP_MODE") == "1" and is_worker_pool_enabled():
+                pool = get_worker_pool()
+                if pool is not None:
+                    pool.evict_job(self.id)
+        except Exception:  # noqa: BLE001
+            pass
         self.sim_tile_cache.clear()
         self.reg_cache.clear()
         with self.sep_lock:
@@ -261,7 +270,13 @@ def ensure_sep(job: JobState, page_idx: int, dpi: int, overprint: bool, max_prev
         return job.separations[key]
 
 
-def ensure_base_plates(job: JobState, page_idx: int) -> dict[str, np.ndarray]:
+def ensure_base_plates(
+    job: JobState,
+    page_idx: int,
+    *,
+    prefetched_covs: dict[str, np.ndarray] | None = None,
+    prefetched_size: tuple[int, int] | None = None,
+) -> dict[str, np.ndarray]:
     """ページの全版（CMYK＋特色）を1回だけ分版してメモリに常駐させ、未知特色版も doc.inks へ登録する。"""
     if page_idx < 0 or page_idx >= len(job.doc.pages):
         raise HTTPException(status_code=404, detail="ページが存在しません。")
@@ -275,7 +290,35 @@ def ensure_base_plates(job: JobState, page_idx: int) -> dict[str, np.ndarray]:
         eff_dpi = max(28, min(280, int((base_cap_px * 25.4) / long_mm)))
 
         covs: dict[str, np.ndarray] = {}
-        if is_mupdf_spot_available():
+        if prefetched_covs is not None and prefetched_size is not None:
+            covs = prefetched_covs
+            bw, bh = prefetched_size
+            need_infer: list[str] = []
+            for pname in covs:
+                if pname not in job.doc.inks:
+                    kind = "process" if pname in PROCESS_INKS else "spot"
+                    if kind == "spot":
+                        if is_white_ink_name(pname):
+                            job.doc.inks[pname] = InkInfo(pname, "spot", (255, 255, 255))
+                        else:
+                            need_infer.append(pname)
+                            job.doc.inks[pname] = InkInfo(pname, "spot", (160, 160, 160))
+                    else:
+                        job.doc.inks[pname] = InkInfo(pname, kind, (160, 160, 160))
+                elif job.doc.inks[pname].kind == "spot":
+                    if is_white_ink_name(pname):
+                        job.doc.inks[pname] = InkInfo(pname, "spot", (255, 255, 255))
+                    elif job.doc.inks[pname].display_rgb == (128, 128, 128):
+                        need_infer.append(pname)
+            if need_infer and is_mupdf_spot_available():
+                try:
+                    inferred = infer_spot_rgbs_mupdf_batch(job.pdf_path, page_idx, need_infer, covs)
+                    for pname, rgb in inferred.items():
+                        job.doc.inks[pname] = InkInfo(pname, "spot", rgb)
+                except Exception:  # noqa: BLE001
+                    pass
+            job.base_plate_size[page_idx] = (bw, bh)
+        elif is_mupdf_spot_available():
             try:
                 covs, (bw, bh) = render_rect_plates_mupdf(job.pdf_path, page_idx, float(eff_dpi))
                 need_infer: list[str] = []
@@ -379,7 +422,8 @@ def ensure_base_plates(job: JobState, page_idx: int) -> dict[str, np.ndarray]:
                 return (page_idx, pn, is_mono), encode_single_plate_png(arr, rgb, mono=is_mono)
 
             if len(encode_tasks) > 1:
-                with ThreadPoolExecutor(max_workers=min(6, len(encode_tasks))) as pool:
+                # 1391x946 Z_RLE は GIL 解放で 7.9-14.5ms のため IPC なしの ThreadPoolExecutor が最速
+                with ThreadPoolExecutor(max_workers=min(4, len(encode_tasks))) as pool:
                     for key, png_bytes in pool.map(_enc_one, encode_tasks):
                         job.base_plate_png_cache[key] = png_bytes
             else:

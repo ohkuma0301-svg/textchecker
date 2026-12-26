@@ -127,22 +127,6 @@ export async function fetchJobProgress(
   return handleJson<JobProgressResponse>(await fetch(`/api/jobs/${jobId}/progress`, { signal }));
 }
 
-export function buildRenderUrl(
-  jobId: string,
-  pageIdx: number,
-  opts: { plates?: string[] | null; grayscale?: boolean; dpi?: number } = {}
-): string {
-  const q = new URLSearchParams({
-    overprint: "true",
-    grayscale: String(Boolean(opts.grayscale)),
-    dpi: String(opts.dpi ?? 150),
-  });
-  if (opts.plates !== undefined && opts.plates !== null) {
-    q.set("plates", opts.plates.join(","));
-  }
-  return `/api/jobs/${jobId}/pages/${pageIdx}/render?${q.toString()}`;
-}
-
 export function buildPlateLayerUrl(
   jobId: string,
   pageIdx: number,
@@ -253,17 +237,6 @@ export function buildBaseSimLayerUrl(
     q.set("neg_boxes", JSON.stringify(negBoxes));
   }
   return `/api/jobs/${jobId}/pages/${pageIdx}/base-sim-layer?${q.toString()}`;
-}
-
-export interface WorldTileMeta {
-  tx: number;
-  ty: number;
-  x0: number;
-  y0: number;
-  x1: number;
-  y1: number;
-  dpi?: number;
-  active_plates: string[];
 }
 
 export interface WorldTileBundleEntry {
@@ -395,146 +368,4 @@ export async function fetchWorldTilesBundle(
     };
   }
   return { dpi: parsed.dpi || 1200, tiles };
-}
-
-export async function prepareWorldTiles(
-  jobId: string,
-  pageIdx: number,
-  tileKeys: string[],
-  simParams: SimParams,
-  negBoxes: [number, number, number, number][],
-  opts: {
-    mode?: "before" | "after" | "diff" | "diff_marks";
-    simPlates?: string[] | null;
-  } = {},
-  signal?: AbortSignal
-): Promise<{ tiles: Record<string, WorldTileMeta>; dpi: number }> {
-  const q = new URLSearchParams({
-    tiles: tileKeys.join(","),
-    mode: opts.mode ?? "after",
-    min_line_v_mm: String(simParams.min_line_v_mm),
-    min_line_h_mm: String(simParams.min_line_h_mm),
-    min_knockout_v_mm: String(simParams.min_knockout_v_mm),
-    min_knockout_h_mm: String(simParams.min_knockout_h_mm),
-    gain_v_mm: String(simParams.gain_v_mm),
-    gain_h_mm: String(simParams.gain_h_mm),
-    bleed_strength: String(simParams.bleed_strength),
-  });
-  if (opts.simPlates !== undefined && opts.simPlates !== null) {
-    q.set("sim_plates", opts.simPlates.join(","));
-  }
-  if (negBoxes.length > 0) {
-    q.set("neg_boxes", JSON.stringify(negBoxes));
-  }
-  return handleJson(
-    await fetch(`/api/jobs/${jobId}/pages/${pageIdx}/world-tiles/prepare?${q.toString()}`, { signal })
-  );
-}
-
-export function buildWorldTileLayerUrl(
-  jobId: string,
-  pageIdx: number,
-  tx: number,
-  ty: number,
-  mode: "before" | "after" | "diff" | "diff_marks",
-  simParams: SimParams,
-  negBoxes: [number, number, number, number][],
-  opts: { plates?: string[] | null; simPlates?: string[] | null; mono?: boolean; maxPx?: number } = {}
-): string {
-  const q = new URLSearchParams({
-    mode,
-    mono: String(Boolean(opts.mono)),
-    max_px: String(opts.maxPx ?? 1536),
-    min_line_v_mm: String(simParams.min_line_v_mm),
-    min_line_h_mm: String(simParams.min_line_h_mm),
-    min_knockout_v_mm: String(simParams.min_knockout_v_mm),
-    min_knockout_h_mm: String(simParams.min_knockout_h_mm),
-    gain_v_mm: String(simParams.gain_v_mm),
-    gain_h_mm: String(simParams.gain_h_mm),
-    bleed_strength: String(simParams.bleed_strength),
-  });
-  if (opts.plates !== undefined && opts.plates !== null) {
-    q.set("plates", opts.plates.join(","));
-  }
-  if (opts.simPlates !== undefined && opts.simPlates !== null) {
-    q.set("sim_plates", opts.simPlates.join(","));
-  }
-  if (negBoxes.length > 0) {
-    q.set("neg_boxes", JSON.stringify(negBoxes));
-  }
-  return `/api/jobs/${jobId}/pages/${pageIdx}/world-tiles/${tx}/${ty}/layer?${q.toString()}`;
-}
-
-export async function prepareSimViewport(
-  jobId: string,
-  pageIdx: number,
-  box: { x0: number; y0: number; x1: number; y1: number },
-  simParams: SimParams,
-  negBoxes: [number, number, number, number][],
-  opts: {
-    mode?: "before" | "after" | "diff";
-    simPlates?: string[] | null;
-    maxPx?: number;
-  } = {},
-  signal?: AbortSignal
-): Promise<{ active_plates: string[]; simulated_plates: string[]; dpi: number; overview: boolean }> {
-  const q = new URLSearchParams({
-    x0: box.x0.toFixed(3),
-    y0: box.y0.toFixed(3),
-    x1: box.x1.toFixed(3),
-    y1: box.y1.toFixed(3),
-    mode: opts.mode ?? "after",
-    min_line_v_mm: String(simParams.min_line_v_mm),
-    min_line_h_mm: String(simParams.min_line_h_mm),
-    min_knockout_v_mm: String(simParams.min_knockout_v_mm),
-    min_knockout_h_mm: String(simParams.min_knockout_h_mm),
-    gain_v_mm: String(simParams.gain_v_mm),
-    gain_h_mm: String(simParams.gain_h_mm),
-    bleed_strength: String(simParams.bleed_strength),
-    max_px: String(opts.maxPx ?? 1600),
-  });
-  if (opts.simPlates !== undefined && opts.simPlates !== null) {
-    q.set("sim_plates", opts.simPlates.join(","));
-  }
-  if (negBoxes.length > 0) {
-    q.set("neg_boxes", JSON.stringify(negBoxes));
-  }
-  return handleJson(await fetch(`/api/jobs/${jobId}/pages/${pageIdx}/sim-prepare?${q.toString()}`, { signal }));
-}
-
-export function buildSimCropUrl(
-  jobId: string,
-  pageIdx: number,
-  box: { x0: number; y0: number; x1: number; y1: number },
-  mode: "before" | "after" | "diff",
-  simParams: SimParams,
-  negBoxes: [number, number, number, number][],
-  opts: { plates?: string[] | null; simPlates?: string[] | null; mono?: boolean; maxPx?: number } = {}
-): string {
-  const q = new URLSearchParams({
-    x0: box.x0.toFixed(3),
-    y0: box.y0.toFixed(3),
-    x1: box.x1.toFixed(3),
-    y1: box.y1.toFixed(3),
-    mode,
-    min_line_v_mm: String(simParams.min_line_v_mm),
-    min_line_h_mm: String(simParams.min_line_h_mm),
-    min_knockout_v_mm: String(simParams.min_knockout_v_mm),
-    min_knockout_h_mm: String(simParams.min_knockout_h_mm),
-    gain_v_mm: String(simParams.gain_v_mm),
-    gain_h_mm: String(simParams.gain_h_mm),
-    bleed_strength: String(simParams.bleed_strength),
-    mono: String(Boolean(opts.mono)),
-    max_px: String(opts.maxPx ?? 1600),
-  });
-  if (opts.plates !== undefined && opts.plates !== null) {
-    q.set("plates", opts.plates.join(","));
-  }
-  if (opts.simPlates !== undefined && opts.simPlates !== null) {
-    q.set("sim_plates", opts.simPlates.join(","));
-  }
-  if (negBoxes.length > 0) {
-    q.set("neg_boxes", JSON.stringify(negBoxes));
-  }
-  return `/api/jobs/${jobId}/pages/${pageIdx}/sim-crop?${q.toString()}`;
 }

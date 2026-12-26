@@ -7,7 +7,9 @@ from .mupdf_sep import (
     infer_spot_rgbs_mupdf_batch,
     is_mupdf_spot_available,
     render_rect_plates_mupdf,
+    render_strip_plates_mupdf,
     render_super_tile_crops_mupdf,
+    warm_cached_page,
 )
 from .separations import (
     SeparationSet,
@@ -52,8 +54,10 @@ __all__ = [
     "is_white_ink_name",
     "make_plate_lut",
     "render_rect_plates_mupdf",
+    "render_strip_plates_mupdf",
     "render_super_tile_crops_mupdf",
     "render_separations",
     "render_single_plate_layer",
     "sample_ink_values",
+    "warm_cached_page",
 ]

@@ -99,7 +99,11 @@ class PlateTileSlice:
     before: np.ndarray           # 0..255 元の網%
     after: np.ndarray            # 0..255 シミュレート後の網%
     haze: np.ndarray | None      # 0..255 カスレ強度（None = 未計算）
-    neg_haze: np.ndarray         # 0/1 白抜きカスレフラグ
+    neg_haze: np.ndarray         # 0/1 白抜きカスレフラグ（空 (0,0) = 全画素非ネガ）
+
+
+_EMPTY_U8 = np.empty((0, 0), dtype=np.uint8)
+_EMPTY_U8.setflags(write=False)
 
 
 @dataclass
@@ -113,6 +117,7 @@ class RawMultiPlateTile:
     crop_box: tuple[int, int, int, int]         # (tx0, ty0, tx1, ty1) inside padded_plates
     padded_plates: dict[str, np.ndarray | None]
     before_crops: dict[str, np.ndarray | None]
+    extracted_plates: frozenset[str] | None = None  # None = 全版抽出済み
 
 
 def _compute_single_plate_sim_slice_impl(
@@ -149,32 +154,37 @@ def _compute_single_plate_sim_slice_impl(
     res = simulate_plate_coverage(
         cov_u8, sim_params, dpi=raw_tile.dpi, negative=False, compute_diff=False, compute_haze=compute_haze
     )
-    neg_haze = np.zeros((h_px, w_px), dtype=np.uint8)
-
-    for ix0, iy0, ix1, iy1 in local_neg_rects:
-        sub_res = simulate_plate_coverage(
-            cov_u8[iy0:iy1, ix0:ix1],
-            sim_params,
-            dpi=raw_tile.dpi,
-            negative=True,
-            compute_diff=False,
-            compute_haze=compute_haze,
-        )
-        res.after[iy0:iy1, ix0:ix1] = sub_res.after
-        if compute_haze:
-            res.haze[iy0:iy1, ix0:ix1] = sub_res.haze
-        neg_haze[iy0:iy1, ix0:ix1] = 1
+    if local_neg_rects:
+        neg_haze_full = np.zeros((h_px, w_px), dtype=np.uint8)
+        for ix0, iy0, ix1, iy1 in local_neg_rects:
+            sub_res = simulate_plate_coverage(
+                cov_u8[iy0:iy1, ix0:ix1],
+                sim_params,
+                dpi=raw_tile.dpi,
+                negative=True,
+                compute_diff=False,
+                compute_haze=compute_haze,
+            )
+            res.after[iy0:iy1, ix0:ix1] = sub_res.after
+            if compute_haze:
+                res.haze[iy0:iy1, ix0:ix1] = sub_res.haze
+            neg_haze_full[iy0:iy1, ix0:ix1] = 1
+        neg_haze_crop = np.ascontiguousarray(neg_haze_full[ty0:ty1, tx0:tx1])
+    else:
+        neg_haze_crop = _EMPTY_U8
 
     b_crop = res.before[ty0:ty1, tx0:tx1]
     a_crop = res.after[ty0:ty1, tx0:tx1]
     if cv2.minMaxLoc(b_crop)[1] == 0 and cv2.minMaxLoc(a_crop)[1] == 0:
         return None
 
+    # b_crop は不変キャッシュ raw_tile.padded_plates のゼロコピー view として保持
+    # a_crop / haze_crop は余白込み配列への参照を保持して 2400dpi の巨大 memcpy を完全回避
     return PlateTileSlice(
-        before=b_crop.copy(),
-        after=a_crop.copy(),
-        haze=res.haze[ty0:ty1, tx0:tx1].copy() if compute_haze else None,
-        neg_haze=neg_haze[ty0:ty1, tx0:tx1].copy(),
+        before=b_crop,
+        after=a_crop,
+        haze=res.haze[ty0:ty1, tx0:tx1] if compute_haze else None,
+        neg_haze=neg_haze_crop,
     )
 
 
@@ -255,6 +265,16 @@ def _apply_haze_to_coverage_u8(
 
     hz_vals = haze_u8[ys, xs].astype(np.float32)
     aft_vals = after_u8[ys, xs].astype(np.float32)
+    if neg_haze_u8.size == 0:
+        mh = macro_hash
+        ch = coarse_hash
+        fh = fine_hash
+        keep_scale = np.zeros(ch.shape, dtype=np.float32)
+        keep_patch = mh < 112
+        keep_scale[keep_patch & (ch < 125) & (fh < 180)] = 0.28
+        keep_scale[keep_patch & (ch < 62) & (fh < 130)] = 0.64
+        out[ys, xs] = np.clip(aft_vals + hz_vals * keep_scale, 0.0, 255.0).astype(np.uint8)
+        return out
     is_neg = neg_haze_u8[ys, xs] > 0
 
     pos_idx = ~is_neg
@@ -305,6 +325,7 @@ class SimTileCache:
         self._max_layer_png = 400 if desktop else 160
         self._active_tiles_cache: dict[tuple, list[tuple[int, int]]] = {}
         self._glyph_boxes_cache: OrderedDict[tuple, list[tuple[int, int, int, int]]] = OrderedDict()
+        self._glyph_meta_cache: OrderedDict[tuple, dict] = OrderedDict()
         self._lock = threading.Lock()
 
     def clear(self) -> None:
@@ -315,6 +336,7 @@ class SimTileCache:
             self._layer_png_cache.clear()
             self._active_tiles_cache.clear()
             self._glyph_boxes_cache.clear()
+            self._glyph_meta_cache.clear()
 
     def invalidate_tiles(self, page_idx: int, coords: list[tuple[int, int]]) -> None:
         """手動再計算時に指定ページ・タイル座標群のキャッシュをピンポイント破棄する。"""
@@ -375,6 +397,20 @@ class SimTileCache:
             self._glyph_boxes_cache.move_to_end(key)
             while len(self._glyph_boxes_cache) > 256:
                 self._glyph_boxes_cache.popitem(last=False)
+
+    def get_glyph_meta(self, key: tuple) -> dict | None:
+        with self._lock:
+            val = self._glyph_meta_cache.get(key)
+            if val is not None:
+                self._glyph_meta_cache.move_to_end(key)
+            return val
+
+    def put_glyph_meta(self, key: tuple, meta: dict) -> None:
+        with self._lock:
+            self._glyph_meta_cache[key] = meta
+            self._glyph_meta_cache.move_to_end(key)
+            while len(self._glyph_meta_cache) > 2048:
+                self._glyph_meta_cache.popitem(last=False)
 
     def get_raw(self, key: tuple) -> RawMultiPlateTile | None:
         with self._lock:

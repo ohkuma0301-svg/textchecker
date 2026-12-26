@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import pikepdf
 
@@ -112,10 +112,8 @@ def _safe_docinfo_str(val) -> str:
         return s.encode("utf-8", "replace").decode("utf-8")
 
 
-def detect_header(path: Path, original_name: str) -> DetectResult | None:
-    """ヘッダのみで非PDF/旧形式を即判定する。PDF として開ける場合は None を返す。"""
-    with open(path, "rb") as f:
-        head = f.read(1024)
+def detect_header_bytes(head: bytes, original_name: str) -> DetectResult | None:
+    """メモリ上の先頭バイト列から非PDF/旧形式を即判定する（ディスク再オープン回避）。"""
     ext = Path(original_name).suffix.lower()
 
     if head.lstrip().startswith(b"%!PS-Adobe"):
@@ -132,14 +130,32 @@ def detect_header(path: Path, original_name: str) -> DetectResult | None:
     return None
 
 
-def detect_from_pdf(pdf: pikepdf.Pdf, path: Path, original_name: str) -> DetectResult:
+def detect_header(path: Path, original_name: str) -> DetectResult | None:
+    """ヘッダのみで非PDF/旧形式を即判定する。PDF として開ける場合は None を返す。"""
+    with open(path, "rb") as f:
+        head = f.read(1024)
+    return detect_header_bytes(head, original_name)
+
+
+def detect_from_pdf(
+    pdf: pikepdf.Pdf,
+    path: Path,
+    original_name: str,
+    *,
+    page_text_getter: Callable[[], str | None] | None = None,
+) -> DetectResult:
     """既に開いている `pikepdf.Pdf` を再利用して形式を判定する（二重オープン回避）。"""
     ext = Path(original_name).suffix.lower()
     producer = _safe_docinfo_str(pdf.docinfo.get("/Producer")) if pdf.docinfo else ""
     creator = _safe_docinfo_str(pdf.docinfo.get("/Creator")) if pdf.docinfo else ""
     is_ai = ext == ".ai" or _is_illustrator(pdf)
     if is_ai:
-        text = _page_text(path)
+        # AI プレースホルダ判定: 1ページ PDF かつ取得済みテキストがある場合は PyMuPDF 再オープンを回避
+        text: str | None = None
+        if page_text_getter is not None and len(pdf.pages) == 1:
+            text = page_text_getter()
+        if text is None:
+            text = _page_text(path)
         if any(m in text for m in AI_PLACEHOLDER_MARKERS) and _has_ai_private_data(pdf):
             return DetectResult(
                 "ai_no_pdf",

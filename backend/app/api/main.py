@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 from pathlib import Path
@@ -27,9 +28,10 @@ from pydantic import BaseModel, Field
 
 from ..checks import CheckCancelled, build_default_registry
 from ..ingest import IngestError, load
-from ..render import find_ghostscript
+from ..render import find_ghostscript, is_mupdf_spot_available
 from ..report import build_report_pdf
 from ..sim import PresetStore, SimParams, get_preset_store
+from ..sim.worker_pool import get_worker_pool, is_worker_pool_enabled
 from ..testdata import generate_package_sample
 from .job_store import (
     JobState,
@@ -123,21 +125,129 @@ def create_app(
 
     # テストや管理用途から参照できるようにアプリ状態へ公開
     app.state.job_store = jobs
+    # デスクトップモード時は 8 プロセス MuPDF/OpenCV ワーカープールを起動時に事前ウォームアップ
+    if os.environ.get("TC_DESKTOP_MODE") == "1" and os.environ.get("TC_DISABLE_WORKER_POOL") != "1":
+        get_worker_pool()
 
-    def _create_job_from_file(file_path: Path, original_name: str, work_dir: Path) -> JobState:
+    def _create_job_from_file(
+        file_path: Path,
+        original_name: str,
+        work_dir: Path,
+        *,
+        pdf_bytes: bytes | None = None,
+    ) -> JobState:
+        pool = (
+            get_worker_pool()
+            if (
+                os.environ.get("TC_DESKTOP_MODE") == "1"
+                and is_worker_pool_enabled()
+                and is_mupdf_spot_available()
+            )
+            else None
+        )
+        # 16MB 以下はメモリ上のバイト列をそのままワーカーと pikepdf へ渡して AV 初回読込待ちを回避
+        in_mem = pdf_bytes if (pdf_bytes is not None and len(pdf_bytes) <= 16 * 1024 * 1024) else None
+        prefetch_exec: ThreadPoolExecutor | None = None
+        prefetch_fut = None
+        prefetch_done = False
+        prefetched_covs = None
+        prefetched_size = None
+
+        def _start_workers(dpi: float | None = None, base_cap_px: int | None = 1400) -> None:
+            nonlocal prefetch_exec, prefetch_fut
+            if prefetch_fut is not None or pool is None or pool.num_workers < 2:
+                return
+            # 高速 P コア (0..3) のみで 4 ストリップ抽出（IPC 33% 削減＆残りワーカーとの競合ゼロ）
+            n_strips = min(4, pool.num_workers)
+            prefetch_exec = ThreadPoolExecutor(max_workers=1)
+            prefetch_fut = prefetch_exec.submit(
+                pool.render_base_plates_parallel,
+                file_path,
+                0,
+                dpi,
+                num_strips=n_strips,
+                base_cap_px=base_cap_px,
+                pdf_bytes=in_mem,
+            )
+
+        def _on_page0_size(w_mm: float, h_mm: float) -> None:
+            if prefetch_fut is not None:
+                return
+            base_cap_px = 1400
+            long_mm = max(w_mm, h_mm, 1.0)
+            eff_dpi = max(28, min(280, int((base_cap_px * 25.4) / long_mm)))
+            _start_workers(dpi=float(eff_dpi), base_cap_px=None)
+
+        warm_started = False
+
+        def _kick_warm_remaining() -> None:
+            nonlocal warm_started
+            if warm_started or pool is None:
+                return
+            n_strips = min(4, pool.num_workers)
+            if pool.num_workers > n_strips:
+                warm_started = True
+                pool.warm_pdf_async(
+                    file_path,
+                    0,
+                    worker_indices=list(range(n_strips, pool.num_workers)),
+                    pdf_bytes=in_mem,
+                )
+
+        def _collect_page0_meta():
+            nonlocal prefetch_done, prefetched_covs, prefetched_size
+            if prefetch_fut is None:
+                return None
+            if not prefetch_done:
+                prefetch_done = True
+                try:
+                    prefetched_covs, prefetched_size, meta = prefetch_fut.result()
+                    # 4 ストリップ完了直後（ensure_base_plates + 7× plate-layer の裏）に残ワーカーを並列ウォーム
+                    _kick_warm_remaining()
+                    if meta is not None:
+                        return meta["spot_names"], meta["raw_spans"]
+                except Exception:  # noqa: BLE001
+                    prefetched_covs = None
+                    prefetched_size = None
+            return None
+
+        # in_mem がある場合はヘッダ検査だけで即座に 6 ストリップ＋残りワーカーを先行起動
+        if pool is not None and in_mem is not None and b"%PDF-" in in_mem[:1024]:
+            _start_workers(dpi=None, base_cap_px=1400)
+
         try:
-            doc = load(file_path, original_name, parse_vectors=False)
-        except IngestError as e:
-            shutil.rmtree(work_dir, ignore_errors=True)
-            raise HTTPException(
-                status_code=422,
-                detail={"code": e.result.kind, "message": e.result.message},
-            ) from e
+            try:
+                doc = load(
+                    file_path,
+                    original_name,
+                    parse_vectors=False,
+                    pdf_bytes=in_mem,
+                    on_page0_size=_on_page0_size if pool is not None else None,
+                    page0_prefetch_getter=_collect_page0_meta if pool is not None else None,
+                )
+            except IngestError as e:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": e.result.kind, "message": e.result.message},
+                ) from e
+            if prefetch_fut is not None and not prefetch_done:
+                _collect_page0_meta()
+        finally:
+            if prefetch_exec is not None:
+                prefetch_exec.shutdown(wait=False)
+
         job_id = uuid.uuid4().hex[:12]
         job = JobState(id=job_id, pdf_path=file_path, work_dir=work_dir, doc=doc)
         jobs.put(job)
         if doc.pages:
-            ensure_base_plates(job, 0)
+            ensure_base_plates(
+                job,
+                0,
+                prefetched_covs=prefetched_covs,
+                prefetched_size=prefetched_size,
+            )
+        _kick_warm_remaining()
         return job
 
     @app.get("/api/health")
@@ -186,10 +296,10 @@ def create_app(
         ext = Path(orig_name).suffix.lower()
         safe_disk_name = f"source{ext if ext in ('.pdf', '.ai') else '.pdf'}"
         dest = work_dir / safe_disk_name
-        with open(dest, "wb") as out_f:
-            shutil.copyfileobj(file.file, out_f)
+        raw_bytes = await file.read()
+        dest.write_bytes(raw_bytes)
         try:
-            job = _create_job_from_file(dest, orig_name, work_dir)
+            job = _create_job_from_file(dest, orig_name, work_dir, pdf_bytes=raw_bytes)
         except HTTPException:
             raise
         except Exception as e:
@@ -279,6 +389,7 @@ def create_app(
                 cancel_event=job.cancel_event,
                 progress_cb=_on_check_progress,
                 initial_shared={
+                    "job_id": job.id,
                     "pdf_path": job.pdf_path,
                     "base_plate_covs": job.base_plate_covs,
                     "tile_cache": job.sim_tile_cache,

@@ -36,6 +36,16 @@ from .registration_cache import (
     RegistrationCache,
     RegistrationTileData,
 )
+from .registration_graph import (
+    REG_INK_THRESH,
+    REG_LOW_THRESH,
+    REG_PAPER_THRESH,
+    _OV_DILATE_KERNEL,
+    _RECT_KERNEL_CACHE,
+    _find_multiplate_boundary_tiles,
+    _get_or_build_pair_graph,
+    _get_rect_kernel,
+)
 from .tile_cache import WORLD_TILE_MM
 from .tile_extract import _extract_rect_plates_ghostscript, _extract_rect_plates_pymupdf_cmyk
 
@@ -43,14 +53,9 @@ REG_CHECK_DPI: float = 600.0
 REG_CHECK_DPI_FINE: float = 600.0
 REG_CHECK_DPI_LARGE: float = 254.0  # ちょうど 10.0 px/mm
 REG_LARGE_TILE_THRESHOLD: int = 16
-REG_INK_THRESH: int = 45
-REG_PAPER_THRESH: int = 20
-REG_LOW_THRESH: int = 120
 _MAX_OVERVIEW_SIDE: int = 1200
 
 _RING_KERNEL_3 = np.ones((3, 3), dtype=np.uint8)
-_OV_DILATE_KERNEL = np.ones((3, 3), dtype=np.uint8)
-_RECT_KERNEL_CACHE: dict[tuple[int, int], np.ndarray] = {}
 
 # 透過 3 色インデックス PNG パレット: 0=透過, 1=注意(オレンジ), 2=重大白フチ(ネオンマゼンタ)
 _REG_GAP_PLTE = bytes([
@@ -70,20 +75,12 @@ __all__ = [
 ]
 
 
-def _get_rect_kernel(kw: int, kh: int) -> np.ndarray:
-    key = (int(kw), int(kh))
-    k = _RECT_KERNEL_CACHE.get(key)
-    if k is None:
-        k = np.ones((key[1], key[0]), dtype=np.uint8)
-        _RECT_KERNEL_CACHE[key] = k
-    return k
-
-
 def encode_reg_gap_overlay_png(mask_u8: np.ndarray) -> bytes:
-    """白フチハイライト配列 (0=透過, 1=注意オレンジ, 2=重大ネオンマゼンタ) を透過インデックス PNG で返す。"""
+    """白フチハイライト配列 (0=透過, 1=注意オレンジ, 2=重大ネオンマゼンタ) を 2-bit 透過インデックス PNG で返す。"""
     return encode_fast_png(
         mask_u8,
         color_type=3,
+        bit_depth=2,
         plte_rgb=_REG_GAP_PLTE,
         trns=_REG_GAP_TRNS,
     )
@@ -99,244 +96,6 @@ def _quantize_pad_mm(max_shift_mm: float) -> float:
     if need <= 4.0:
         return 4.0
     return 6.0
-
-
-def _get_or_build_pair_graph(
-    page_idx: int,
-    base_covs: dict[str, np.ndarray],
-    page_w_mm: float,
-    page_h_mm: float,
-    pad_q: float,
-    reg_cache: RegistrationCache,
-) -> PairwiseTileGraph | None:
-    """AVX2 サブタイル事前フィルタ + フル解像度パッチ検査で版ペア隣接グラフを高速構築する。"""
-    any_cov = next((a for a in base_covs.values() if a is not None and a.size > 0), None)
-    if any_cov is None:
-        return None
-    base_shape = any_cov.shape
-    graph_key = (page_idx, base_shape, pad_q)
-    cached_graph = reg_cache.get_pair_graph(graph_key)
-    if cached_graph is not None:
-        return cached_graph
-
-    bh, bw = base_shape
-    nx = max(1, int(math.ceil(page_w_mm / WORLD_TILE_MM)))
-    ny = max(1, int(math.ceil(page_h_mm / WORLD_TILE_MM)))
-    base_px_per_mm = max(bw / max(page_w_mm, 1e-6), bh / max(page_h_mm, 1e-6))
-    r_px = max(2, min(32, int(math.ceil((pad_q + 0.35) * base_px_per_mm)) + 1))
-    k_dil = _get_rect_kernel(2 * r_px + 1, 2 * r_px + 1)
-    r_pad = max(1, min(32, int(math.ceil(pad_q * base_px_per_mm)) + 1))
-    margin = r_px + 1
-
-    # 正確な mm -> px タイル境界
-    x_edges = [
-        max(0, min(bw, int(round((min(page_w_mm, i * WORLD_TILE_MM) / max(page_w_mm, 1e-6)) * bw))))
-        for i in range(nx + 1)
-    ]
-    y_edges = [
-        max(0, min(bh, int(round((min(page_h_mm, i * WORLD_TILE_MM) / max(page_h_mm, 1e-6)) * bh))))
-        for i in range(ny + 1)
-    ]
-
-    # 整数ボックス縮小 (f=8 -> 64px/cell < 255: 1px 細線も絶対に 0 切捨されない) + 4隅 mm 厳密投影
-    f = 8 if min(bw, bh) >= 256 else (4 if min(bw, bh) >= 128 else 1)
-    gw, gh = max(1, bw // f), max(1, bh // f)
-    bw_c, bh_c = gw * f, gh * f
-    sx_g = page_w_mm / (WORLD_TILE_MM * float(gw))
-    sy_g = page_h_mm / (WORLD_TILE_MM * float(gh))
-
-    def _box_down_or(src_255: np.ndarray) -> np.ndarray:
-        if f == 1:
-            return src_255
-        out = cv2.threshold(
-            cv2.resize(src_255[:bh_c, :bw_c], (gw, gh), interpolation=cv2.INTER_AREA),
-            0,
-            255,
-            cv2.THRESH_BINARY,
-        )[1]
-        if bw > bw_c:
-            tail_r = cv2.threshold(
-                cv2.resize(src_255[:bh_c, bw_c:], (1, gh), interpolation=cv2.INTER_AREA),
-                0,
-                255,
-                cv2.THRESH_BINARY,
-            )[1]
-            cv2.bitwise_or(out[:, -1:], tail_r, dst=out[:, -1:])
-        if bh > bh_c:
-            tail_b = cv2.threshold(
-                cv2.resize(src_255[bh_c:, :bw_c], (gw, 1), interpolation=cv2.INTER_AREA),
-                0,
-                255,
-                cv2.THRESH_BINARY,
-            )[1]
-            cv2.bitwise_or(out[-1:, :], tail_b, dst=out[-1:, :])
-            if bw > bw_c and cv2.minMaxLoc(src_255[bh_c:, bw_c:])[1] > 0:
-                out[-1, -1] = 255
-        return out
-
-    covs: dict[str, np.ndarray] = {}
-    a255: dict[str, np.ndarray] = {}
-    l255: dict[str, np.ndarray] = {}
-    ha8: dict[str, np.ndarray] = {}
-    hl8: dict[str, np.ndarray] = {}
-    nonwhite_names: list[str] = []
-
-    with cv2_single_thread_pool_guard(1):
-        for pname in sorted(base_covs.keys()):
-            if is_white_ink_name(pname):
-                continue
-            cov = base_covs.get(pname)
-            if cov is None or cov.size == 0 or int(cv2.minMaxLoc(cov)[1]) < REG_INK_THRESH:
-                continue
-            c_use = cov if cov.shape == (bh, bw) else cv2.resize(cov, (bw, bh), interpolation=cv2.INTER_AREA)
-            am = cv2.threshold(c_use, REG_PAPER_THRESH, 255, cv2.THRESH_BINARY)[1]
-            lm = cv2.threshold(c_use, REG_LOW_THRESH, 255, cv2.THRESH_BINARY_INV)[1]
-            covs[pname] = c_use
-            a255[pname] = am
-            l255[pname] = lm
-            ha8[pname] = _box_down_or(am)
-            hl8[pname] = _box_down_or(lm)
-            nonwhite_names.append(pname)
-
-        pair_tiles: dict[tuple[str, str], list[tuple[int, int]]] = {}
-        all_hit_coords: set[tuple[int, int]] = set()
-        n_p = len(nonwhite_names)
-
-        for ia in range(n_p):
-            pa = nonwhite_names[ia]
-            am_a, lm_a = a255[pa], l255[pa]
-            ha_a, hl_a = ha8[pa], hl8[pa]
-            for ib in range(ia + 1, n_p):
-                pb = nonwhite_names[ib]
-                oa8 = cv2.bitwise_and(ha_a, hl8[pb])
-                if cv2.minMaxLoc(oa8)[1] == 0:
-                    continue
-                ob8 = cv2.bitwise_and(ha8[pb], hl_a)
-                if cv2.minMaxLoc(ob8)[1] == 0:
-                    continue
-                hit8 = cv2.bitwise_and(cv2.dilate(oa8, _OV_DILATE_KERNEL), ob8)
-                pts = cv2.findNonZero(hit8)
-                if pts is None:
-                    continue
-                pts2 = pts.reshape(-1, 2)
-                xs_f = pts2[:, 0].astype(np.float32)
-                ys_f = pts2[:, 1].astype(np.float32)
-                tx0s = np.clip(((xs_f - 0.15) * sx_g).astype(np.int32), 0, nx - 1)
-                tx1s = np.clip(((xs_f + 1.15) * sx_g).astype(np.int32), 0, nx - 1)
-                ty0s = np.clip(((ys_f - 0.15) * sy_g).astype(np.int32), 0, ny - 1)
-                ty1s = np.clip(((ys_f + 1.15) * sy_g).astype(np.int32), 0, ny - 1)
-                uniq = np.unique(
-                    np.concatenate([ty0s * nx + tx0s, ty0s * nx + tx1s, ty1s * nx + tx0s, ty1s * nx + tx1s])
-                )
-                am_b, lm_b = a255[pb], l255[pb]
-                hits: list[tuple[int, int]] = []
-                for u in uniq.tolist():
-                    tx_i = u % nx
-                    ty_i = u // nx
-                    tx0, tx1 = x_edges[tx_i], x_edges[tx_i + 1]
-                    ty0, ty1 = y_edges[ty_i], y_edges[ty_i + 1]
-                    if tx1 <= tx0 or ty1 <= ty0:
-                        continue
-                    px0 = max(0, tx0 - margin)
-                    py0 = max(0, ty0 - margin)
-                    px1 = min(bw, tx1 + margin)
-                    py1 = min(bh, ty1 + margin)
-
-                    oa = cv2.bitwise_and(am_a[py0:py1, px0:px1], lm_b[py0:py1, px0:px1])
-                    if cv2.minMaxLoc(oa)[1] == 0:
-                        continue
-                    ob = cv2.bitwise_and(am_b[py0:py1, px0:px1], lm_a[py0:py1, px0:px1])
-                    if cv2.minMaxLoc(ob)[1] == 0:
-                        continue
-                    hit = cv2.bitwise_and(cv2.dilate(oa, k_dil), ob)
-                    cy0 = max(0, (ty0 - 1) - py0)
-                    cy1 = min(hit.shape[0], (ty1 + 1) - py0)
-                    cx0 = max(0, (tx0 - 1) - px0)
-                    cx1 = min(hit.shape[1], (tx1 + 1) - px0)
-                    if cy1 > cy0 and cx1 > cx0 and cv2.minMaxLoc(hit[cy0:cy1, cx0:cx1])[1] > 0:
-                        coord = (tx_i, ty_i)
-                        hits.append(coord)
-                        all_hit_coords.add(coord)
-                if hits:
-                    pair_tiles[(pa, pb)] = hits
-
-        tile_present: dict[tuple[int, int], frozenset[str]] = {}
-        for tx_i, ty_i in all_hit_coords:
-            px0 = max(0, x_edges[tx_i] - r_pad)
-            py0 = max(0, y_edges[ty_i] - r_pad)
-            px1 = min(bw, x_edges[tx_i + 1] + r_pad)
-            py1 = min(bh, y_edges[ty_i + 1] + r_pad)
-            if px1 <= px0 or py1 <= py0:
-                continue
-            present = frozenset(
-                pname
-                for pname in nonwhite_names
-                if int(cv2.minMaxLoc(covs[pname][py0:py1, px0:px1])[1]) > REG_PAPER_THRESH
-            )
-            if len(present) >= 2:
-                tile_present[(tx_i, ty_i)] = present
-
-    graph = PairwiseTileGraph(pair_tiles=pair_tiles, tile_present=tile_present)
-    reg_cache.put_pair_graph(graph_key, graph)
-    return graph
-
-
-def _find_multiplate_boundary_tiles(
-    page_idx: int,
-    base_covs: dict[str, np.ndarray],
-    plate_names: list[str],
-    shifts_mm: dict[str, tuple[float, float]],
-    page_w_mm: float,
-    page_h_mm: float,
-    pad_q: float,
-    reg_cache: RegistrationCache,
-) -> tuple[list[tuple[int, int]], dict[tuple[int, int], set[str]]]:
-    """キャッシュ済みペア隣接グラフから、相対ズレ非ゼロ境界タイルを ~0.2ms で抽出する。"""
-    if len(plate_names) < 2:
-        return [], {}
-    ref_dx, ref_dy = shifts_mm.get(plate_names[0], (0.0, 0.0))
-    if all(
-        abs(shifts_mm.get(p, (0.0, 0.0))[0] - ref_dx) < 1e-4
-        and abs(shifts_mm.get(p, (0.0, 0.0))[1] - ref_dy) < 1e-4
-        for p in plate_names[1:]
-    ):
-        return [], {}
-
-    graph = _get_or_build_pair_graph(page_idx, base_covs, page_w_mm, page_h_mm, pad_q, reg_cache)
-    if graph is None:
-        return [], {}
-
-    active_sorted = sorted(set(plate_names))
-    target_set = set(active_sorted)
-    hit_coords: set[tuple[int, int]] = set()
-    n_p = len(active_sorted)
-    for ia in range(n_p):
-        pa = active_sorted[ia]
-        dxa, dya = shifts_mm.get(pa, (0.0, 0.0))
-        for ib in range(ia + 1, n_p):
-            pb = active_sorted[ib]
-            dxb, dyb = shifts_mm.get(pb, (0.0, 0.0))
-            if math.hypot(dxa - dxb, dya - dyb) < 0.015:
-                continue
-            tiles_for_pair = graph.pair_tiles.get((pa, pb))
-            if tiles_for_pair:
-                hit_coords.update(tiles_for_pair)
-
-    if not hit_coords:
-        return [], {}
-
-    coords: list[tuple[int, int]] = []
-    tile_present_plates: dict[tuple[int, int], set[str]] = {}
-    for coord in sorted(hit_coords):
-        full_present = graph.tile_present.get(coord)
-        if not full_present:
-            continue
-        present = set(full_present & target_set)
-        if len(present) >= 2:
-            coords.append(coord)
-            tile_present_plates[coord] = present
-
-    return coords, tile_present_plates
 
 
 def _build_tile_data(
@@ -1013,8 +772,8 @@ def _paint_sm_to_overview(
         sub_ov[hit & (sub_ov == 0)] = 1
 
 
-def _merge_nearby_gap_findings(raw_items: list[dict[str, Any]], max_findings: int = 120) -> list[Finding]:
-    """版ペア別 O(N log N) スイープライン集約（上位 max_findings 件のみ Pydantic Finding を生成）。"""
+def _build_merged_gap_dicts(raw_items: list[dict[str, Any]], max_findings: int = 120) -> list[dict[str, Any]]:
+    """版ペア別 O(N log N) スイープライン集約。"""
     if not raw_items:
         return []
 
@@ -1079,8 +838,46 @@ def _merge_nearby_gap_findings(raw_items: list[dict[str, Any]], max_findings: in
             )
 
     merged_dicts.sort(key=lambda d: (0 if d["is_ng"] else 1, -d["gap_w"], round(d["y0"], 1), round(d["x0"], 1)))
+    return merged_dicts[:max_findings]
+
+
+def _merge_nearby_gap_finding_dicts(raw_items: list[dict[str, Any]], max_findings: int = 120) -> list[dict[str, Any]]:
+    """Pydantic Finding 生成・model_dump を回避して辞書リストを直接返す。"""
+    out: list[dict[str, Any]] = []
+    for d in _build_merged_gap_dicts(raw_items, max_findings=max_findings):
+        is_ng = d["is_ng"]
+        gap_w = d["gap_w"]
+        gap_len = d["gap_len"]
+        p1, p2 = d["p1"], d["p2"]
+        out.append(
+            {
+                "check_id": "registration_sim",
+                "category": "reg_white_gap",
+                "severity": "NG" if is_ng else "WARN",
+                "page": d["page"],
+                "bbox": [round(d["x0"], 3), round(d["y0"], 3), round(d["x1"], 3), round(d["y1"], 3)],
+                "title": "白フチ発生（版ズレ隙間・トラッピング不足）" if is_ng else "白フチ注意（微小な版ズレ隙間）",
+                "reason": f"【{p1}版 ↔ {p2}版】版ズレにより最大 {gap_w:.2f} mm（長さ約 {gap_len:.1f} mm）の白抜き隙間が露出しています。",
+                "measured": round(gap_w, 3),
+                "threshold": 0.10,
+                "unit": "mm",
+                "focus_point": [round(d["fx"], 3), round(d["fy"], 3)],
+                "extra": {
+                    "sub_type": "reg_white_gap",
+                    "plates": [p1, p2],
+                    "gap_width_mm": round(gap_w, 3),
+                    "gap_length_mm": round(gap_len, 2),
+                    "segment_count": d["count"],
+                },
+            }
+        )
+    return out
+
+
+def _merge_nearby_gap_findings(raw_items: list[dict[str, Any]], max_findings: int = 120) -> list[Finding]:
+    """版ペア別 O(N log N) スイープライン集約（上位 max_findings 件のみ Pydantic Finding を生成）。"""
     findings: list[Finding] = []
-    for d in merged_dicts[:max_findings]:
+    for d in _build_merged_gap_dicts(raw_items, max_findings=max_findings):
         is_ng = d["is_ng"]
         gap_w = d["gap_w"]
         gap_len = d["gap_len"]
@@ -1122,6 +919,7 @@ def analyze_registration_white_gaps(
     enabled_plates: list[str] | None,
     min_gap_mm: float,
     reg_cache: RegistrationCache,
+    job_id: str | None = None,
 ) -> dict[str, Any]:
     """指定された各版シフト量 (dx_mm, dy_mm) による白フチ（隙間）を適応 DPI (254/600) で高速検出する。"""
     all_names = list(inks.keys()) if inks else list(base_covs.keys())
@@ -1172,6 +970,74 @@ def analyze_registration_white_gaps(
         for p in target_plates
     }
 
+    min_gap_clamped = max(0.02, float(min_gap_mm))
+    ov_key = uuid.uuid4().hex[:12]
+
+    # デスクトップモード時は 8 プロセス永続ワーカープールで全タイル並列抽出＆白フチ検出
+    import os as _os
+
+    if (
+        job_id is not None
+        and _os.environ.get("TC_DESKTOP_MODE") == "1"
+        and is_mupdf_spot_available()
+        and len(coords) >= 4
+    ):
+        from .worker_pool import get_worker_pool, is_worker_pool_enabled
+
+        if is_worker_pool_enabled():
+            pool = get_worker_pool()
+            if pool is not None:
+                try:
+                    all_raw_findings, gap_tile_coords, total_gap_px, ov_full, pre_pngs = pool.run_registration(
+                        job_id=job_id,
+                        pdf_path=pdf_path,
+                        page_idx=page_idx,
+                        page_w_mm=page_w_mm,
+                        page_h_mm=page_h_mm,
+                        coords=coords,
+                        tile_present_map=tile_present_map,
+                        pad_mm=pad_mm,
+                        check_dpi=check_dpi,
+                        target_plates=target_plates,
+                        known_spots=known_spots,
+                        shifts_mm=shifts_mm,
+                        min_gap_mm=min_gap_clamped,
+                        ov_h=ov_h,
+                        ov_w=ov_w,
+                        ov_key=ov_key,
+                    )
+                    if total_gap_px > 0:
+                        bx, by, bw_o, bh_o = cv2.boundingRect(ov_full)
+                        if bw_o > 0 and bh_o > 0:
+                            dy0 = max(0, by - 1)
+                            dy1 = min(ov_h, by + bh_o + 1)
+                            dx0 = max(0, bx - 1)
+                            dx1 = min(ov_w, bx + bw_o + 1)
+                            ov_full[dy0:dy1, dx0:dx1] = cv2.dilate(ov_full[dy0:dy1, dx0:dx1], _OV_DILATE_KERNEL)
+                    ov_png = encode_reg_gap_overlay_png(ov_full)
+                    reg_cache.put_overlay(
+                        ov_key,
+                        RegistrationAnalysisCacheEntry(
+                            page_idx=page_idx,
+                            overview_png=ov_png,
+                            tile_dims={},
+                            tile_crops={},
+                            tile_pngs=pre_pngs,
+                        ),
+                    )
+                    findings_dicts = _merge_nearby_gap_finding_dicts(all_raw_findings)
+                    return {
+                        "page": page_idx,
+                        "dpi": int(round(check_dpi)),
+                        "findings": findings_dicts,
+                        "overlay_key": ov_key,
+                        "gap_tiles": [f"{tx}_{ty}" for tx, ty in gap_tile_coords],
+                        "gap_pixel_count": total_gap_px,
+                        "checked_tiles": len(coords),
+                    }
+                except Exception:  # noqa: BLE001
+                    pass
+
     # 1) タイトなスーパータイル一括抽出 + MuPDF 直接クロップ + 接触シーム事前計算
     raw_by_coord = _extract_reg_tiles_batched(
         pdf_path,
@@ -1188,7 +1054,6 @@ def analyze_registration_white_gaps(
     )
 
     # 2) シームアンカー型・純 C++ 直列検出（Windows でのスレッド競合＆OpenCV スピンを完全回避）
-    min_gap_clamped = max(0.02, float(min_gap_mm))
     ov_full = np.zeros((ov_h, ov_w), dtype=np.uint8)
     tile_dims: dict[tuple[int, int], tuple[int, int]] = {}
     tile_crops: dict[tuple[int, int], list[tuple[int, int, np.ndarray, int]]] = {}
@@ -1229,7 +1094,6 @@ def analyze_registration_white_gaps(
                 ov_full[dy0:dy1, dx0:dx1] = cv2.dilate(ov_full[dy0:dy1, dx0:dx1], _OV_DILATE_KERNEL)
 
     ov_png = encode_reg_gap_overlay_png(ov_full)
-    ov_key = uuid.uuid4().hex[:12]
     reg_cache.put_overlay(
         ov_key,
         RegistrationAnalysisCacheEntry(
@@ -1258,6 +1122,8 @@ def get_reg_tile_overlay_png(
     overlay_key: str,
     tx: int,
     ty: int,
+    *,
+    job_id: str | None = None,
 ) -> bytes | None:
     """遅延クロップ合成でタイル単位の白フチハイライト透過 PNG を返す（該当タイルに白フチなしなら None）。"""
     entry = reg_cache.get_overlay(overlay_key)
@@ -1268,6 +1134,19 @@ def get_reg_tile_overlay_png(
         return cached
     crops = entry.tile_crops.get((tx, ty))
     dims = entry.tile_dims.get((tx, ty))
+    if (not crops or dims is None) and job_id is not None:
+        import os as _os
+
+        if _os.environ.get("TC_DESKTOP_MODE") == "1":
+            from .worker_pool import get_worker_pool, is_worker_pool_enabled
+
+            if is_worker_pool_enabled():
+                pool = get_worker_pool()
+                if pool is not None:
+                    png_w = pool.get_reg_tile_overlay(job_id, overlay_key, tx, ty)
+                    if png_w is not None:
+                        entry.tile_pngs[(tx, ty)] = png_w
+                    return png_w
     if not crops or dims is None:
         return None
     th, tw = dims

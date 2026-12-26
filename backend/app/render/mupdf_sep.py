@@ -37,7 +37,7 @@ _MAX_CACHED_PAGES = 6
 # Avoids Windows soft page faults on repeated super-tile allocations (~7.8x faster alloc+memset).
 _SCRATCH_BUF: object | None = None
 _SCRATCH_CAP: int = 0
-_MAX_SCRATCH_BYTES: int = 32 * 1024 * 1024
+_MAX_SCRATCH_BYTES: int = 64 * 1024 * 1024
 
 
 def _free_scratch_buf() -> None:
@@ -175,7 +175,7 @@ def clear_mupdf_sep_cache(pdf_path: Path | None = None) -> None:
             _evict_entry(entry)
 
 
-def _get_cached_page(pdf_path: Path, page_idx: int) -> _CachedPage:
+def _get_cached_page(pdf_path: Path, page_idx: int, *, pdf_bytes: bytes | None = None) -> _CachedPage:
     """指定ページの Document / DisplayList / Separations をロック下で取得・キャッシュする。"""
     key = _file_cache_key(pdf_path, page_idx)
     cached = _PAGE_CACHE.get(key)
@@ -183,12 +183,15 @@ def _get_cached_page(pdf_path: Path, page_idx: int) -> _CachedPage:
         _PAGE_CACHE.move_to_end(key)
         return cached
 
-    st = pdf_path.resolve().stat()
-    if st.st_size <= 64 * 1024 * 1024:
-        # Windows でのファイルロック残留を防ぐため、通常サイズの PDF はメモリから開く
-        doc = pymupdf.open(stream=pdf_path.read_bytes(), filetype="pdf")
+    if pdf_bytes is not None:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     else:
-        doc = pymupdf.open(pdf_path)
+        st = pdf_path.resolve().stat()
+        if st.st_size <= 64 * 1024 * 1024:
+            # Windows でのファイルロック残留を防ぐため、通常サイズの PDF はメモリから開く
+            doc = pymupdf.open(stream=pdf_path.read_bytes(), filetype="pdf")
+        else:
+            doc = pymupdf.open(pdf_path)
     try:
         if page_idx < 0 or page_idx >= len(doc):
             raise IndexError(f"ページインデックス範囲外: {page_idx} / {len(doc)}")
@@ -232,6 +235,137 @@ def _get_cached_page(pdf_path: Path, page_idx: int) -> _CachedPage:
         _, old = _PAGE_CACHE.popitem(last=False)
         _evict_entry(old)
     return entry
+
+
+def warm_cached_page(pdf_path: Path, page_idx: int, *, pdf_bytes: bytes | None = None) -> None:
+    """ワーカー起動後・空きワーカーに PDF の DisplayList / Separations を事前ロードする。"""
+    if not is_mupdf_spot_available():
+        return
+    with _MUPDF_LOCK:
+        _get_cached_page(pdf_path, page_idx, pdf_bytes=pdf_bytes)
+
+
+def render_strip_plates_mupdf(
+    pdf_path: Path,
+    page_idx: int,
+    dpi: float | None,
+    strip_idx: int,
+    num_strips: int,
+    *,
+    return_meta: bool = False,
+    pdf_bytes: bytes | None = None,
+    base_cap_px: int | None = None,
+) -> dict[str, Any]:
+    """ページ全体を整数ピクセル行 `num_strips` 分割で 100% シームレス並列描画する。"""
+    if not is_mupdf_spot_available():
+        raise RuntimeError("PyMuPDF の特色セパレーション描画が利用できません。")
+
+    with _MUPDF_LOCK:
+        entry = _get_cached_page(pdf_path, page_idx, pdf_bytes=pdf_bytes)
+        if dpi is None:
+            cap = int(base_cap_px or 1400)
+            long_mm = max(entry.page_w_pt, entry.page_h_pt, 1.0) * (25.4 / 72.0)
+            eff_dpi = float(max(28, min(280, int((cap * 25.4) / long_mm))))
+        else:
+            eff_dpi = float(dpi)
+        scale = eff_dpi / 72.0
+        full_w = max(1, int(round(entry.page_w_pt * scale)))
+        full_h = max(1, int(round(entry.page_h_pt * scale)))
+        by0 = (full_h * strip_idx) // num_strips
+        by1 = (full_h * (strip_idx + 1)) // num_strips
+        bx0, bx1 = 0, full_w
+
+        meta: dict[str, Any] | None = None
+        if return_meta:
+            page = entry.page
+            inv = ~page.transformation_matrix
+            d = page.get_text("dict")
+            raw_spans: list[tuple[tuple[float, float, float, float], str, str]] = []
+            for block in d.get("blocks", []):
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        text = span.get("text", "").strip()
+                        if not text:
+                            continue
+                        r = pymupdf.Rect(span["bbox"]) * inv
+                        raw_spans.append(((float(r.x0), float(r.y0), float(r.x1), float(r.y1)), text, str(span.get("font", ""))))
+            meta = {
+                "spot_names": list(entry.spot_names),
+                "raw_spans": raw_spans,
+                "full_w": full_w,
+                "full_h": full_h,
+            }
+
+        plates: dict[str, np.ndarray] = {}
+        if by1 > by0 and entry.seps is not None:
+            bbox = m.FzIrect(bx0, by0, bx1, by1)
+            mat = m.FzMatrix(scale, 0, 0, scale, 0, 0)
+            scissor = m.fz_rect_from_irect(bbox)
+            use_disable_aa = eff_dpi >= 1800.0
+            pix = None
+            dev = None
+            raw_buf = None
+            interleaved = None
+            try:
+                enabled_spot_names = list(entry.spot_names)
+                est_bytes = (bx1 - bx0) * (by1 - by0) * (4 + len(enabled_spot_names)) + (by1 - by0) * 16 + 64
+                scratch = _get_scratch_buf(est_bytes)
+                if scratch is not None:
+                    pix = m.fz_new_pixmap_with_bbox_and_data(m.fz_device_cmyk(), bbox, entry.seps, 0, scratch)
+                    clear_bytes = int(pix.h()) * int(pix.stride())
+                    if clear_bytes > _SCRATCH_CAP:
+                        del pix
+                        pix = m.fz_new_pixmap_with_bbox(m.fz_device_cmyk(), bbox, entry.seps, 0)
+                        clear_bytes = int(pix.h()) * int(pix.stride())
+                else:
+                    pix = m.fz_new_pixmap_with_bbox(m.fz_device_cmyk(), bbox, entry.seps, 0)
+                    clear_bytes = int(pix.h()) * int(pix.stride())
+                ctypes.memset(int(pix.samples()), 0, clear_bytes)
+                if use_disable_aa:
+                    prev_gaa = int(m.fz_graphics_aa_level())
+                    prev_taa = int(m.fz_text_aa_level())
+                    m.fz_set_aa_level(0)
+                dev = m.fz_new_draw_device(m.FzMatrix(1, 0, 0, 1, 0, 0), pix)
+                try:
+                    m.fz_run_display_list(entry.dlist.this, dev, mat, scissor, m.FzCookie())
+                finally:
+                    m.fz_close_device(dev)
+                    if use_disable_aa:
+                        m.fz_set_graphics_aa_level(prev_gaa)
+                        m.fz_set_text_aa_level(prev_taa)
+                w = int(pix.w())
+                h = int(pix.h())
+                n = int(pix.n())
+                stride = int(pix.stride())
+                raw_buf = (ctypes.c_ubyte * (h * stride)).from_address(int(pix.samples()))
+                interleaved = np.frombuffer(raw_buf, dtype=np.uint8).reshape(h, stride)[:, : w * n].reshape(h, w, n)
+                for idx_c, pname in enumerate(PROCESS_INKS):
+                    plates[pname] = cv2.extractChannel(interleaved, idx_c)
+                for idx_s, sname in enumerate(enabled_spot_names):
+                    ch = 4 + idx_s
+                    if ch >= n:
+                        break
+                    if not sname or sname in ("All", "None"):
+                        continue
+                    extracted = cv2.extractChannel(interleaved, ch)
+                    if sname in plates:
+                        cv2.max(plates[sname], extracted, dst=plates[sname])
+                    else:
+                        plates[sname] = extracted
+            finally:
+                del interleaved
+                del raw_buf
+                del dev
+                del pix
+
+    return {
+        "by0": by0,
+        "by1": by1,
+        "full_w": full_w,
+        "full_h": full_h,
+        "plates": plates,
+        "meta": meta,
+    }
 
 
 def extract_page_spot_names(pdf_path: Path, page_idx: int) -> list[str]:
@@ -369,7 +503,7 @@ def render_rect_plates_mupdf(
                 for idx_c, pname in enumerate(PROCESS_INKS):
                     if active_plates_hint is not None and pname not in active_plates_hint:
                         continue
-                    plates[pname] = np.ascontiguousarray(interleaved[:, :, idx_c])
+                    plates[pname] = cv2.extractChannel(interleaved, idx_c)
 
                 for idx_s, sname in enumerate(enabled_spot_names):
                     ch = 4 + idx_s
@@ -379,10 +513,11 @@ def render_rect_plates_mupdf(
                         continue
                     if active_plates_hint is not None and sname not in active_plates_hint:
                         continue
+                    ch_arr = cv2.extractChannel(interleaved, ch)
                     if sname in plates:
-                        plates[sname] = np.maximum(plates[sname], interleaved[:, :, ch])
+                        cv2.max(plates[sname], ch_arr, dst=plates[sname])
                     else:
-                        plates[sname] = np.ascontiguousarray(interleaved[:, :, ch])
+                        plates[sname] = ch_arr
             finally:
                 del interleaved
                 del raw_buf
@@ -526,12 +661,13 @@ def render_super_tile_crops_mupdf(
 
                     want_hint = tile_plate_hints.get(coord, super_active_plates_hint) if tile_plate_hints else super_active_plates_hint
                     tile_plates: dict[str, np.ndarray] = {}
+                    sub_inter = interleaved[tby0:tby1, tbx0:tbx1]
                     for pname, ch_list in ch_by_name.items():
                         if pname not in want_hint:
                             continue
-                        arr = np.ascontiguousarray(interleaved[tby0:tby1, tbx0:tbx1, ch_list[0]])
+                        arr = cv2.extractChannel(sub_inter, ch_list[0])
                         for extra_ch in ch_list[1:]:
-                            arr = np.maximum(arr, interleaved[tby0:tby1, tbx0:tbx1, extra_ch])
+                            cv2.max(arr, cv2.extractChannel(sub_inter, extra_ch), dst=arr)
                         tile_plates[pname] = arr
                     crops_by_coord[coord] = tile_plates
             finally:
@@ -576,7 +712,7 @@ def infer_spot_rgbs_mupdf_batch(
     plate_names: list[str],
     plates_cov_u8: dict[str, np.ndarray],
     *,
-    max_side: int = 320,
+    max_side: int = 128,
 ) -> dict[str, tuple[int, int, int]]:
     """複数の未知特色版の表示 RGB を、縮小合成 RGB 1 回のみの描画で一括推定する。"""
     result: dict[str, tuple[int, int, int]] = {}

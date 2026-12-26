@@ -51,6 +51,18 @@ const MONO_PLTE_CRC = (() => {
   return crc32(chunk, 0, chunk.length);
 })();
 
+// 1-bit 2値版向けモノクロ 6byte パレット ([255,255,255, 20,20,20]) + CRC32
+const MONO_1BIT_PLTE_DATA = new Uint8Array([255, 255, 255, 20, 20, 20]);
+const MONO_1BIT_PLTE_CRC = (() => {
+  const chunk = new Uint8Array(4 + 6);
+  chunk[0] = 0x50;
+  chunk[1] = 0x4c;
+  chunk[2] = 0x54;
+  chunk[3] = 0x45;
+  chunk.set(MONO_1BIT_PLTE_DATA, 4);
+  return crc32(chunk, 0, chunk.length);
+})();
+
 function readUint32BE(buf: Uint8Array, off: number): number {
   return (
     ((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0
@@ -66,7 +78,7 @@ function writeUint32BE(buf: Uint8Array, off: number, val: number): void {
 
 /**
  * サーバーから取得した単版 PNG バイト列から `(colorUrl, monoUrl)` ペアを即座に生成する。
- * - `color_type=3` (768byte PLTE) なら PLTE 差し替えでモノクロ版を 0.01ms 生成。
+ * - `color_type=3, bit_depth=8` (768byte PLTE) または `bit_depth=1` (6byte PLTE) なら PLTE 差し替えでモノクロ版を 0.01ms 生成。
  * - `color_type=0` (白紙/無地) なら同一 Blob URL を共有（メモリ節約）。
  */
 export function createPlatePairFromPngBytes(
@@ -82,7 +94,8 @@ export function createPlatePairFromPngBytes(
   }
 
   // PNG シグネチャ(8) + IHDR(25) = 33 バイト目から PLTE チャンクを確認
-  if (src.length >= 33 + 12 + 768 && src[25] === 3) {
+  if (src.length >= 33 + 12 + 6 && src[25] === 3) {
+    const bitDepth = src[24];
     let off = 8;
     while (off + 12 <= src.length) {
       const len = readUint32BE(src, off);
@@ -91,6 +104,13 @@ export function createPlatePairFromPngBytes(
         src[off + 5] === 0x4c &&
         src[off + 6] === 0x54 &&
         src[off + 7] === 0x45;
+      if (isPlte && bitDepth === 1 && len === 6 && off + 12 + 6 <= src.length) {
+        const monoCopy = new Uint8Array(src);
+        monoCopy.set(MONO_1BIT_PLTE_DATA, off + 8);
+        writeUint32BE(monoCopy, off + 8 + 6, MONO_1BIT_PLTE_CRC);
+        const monoUrl = URL.createObjectURL(new Blob([monoCopy], { type: "image/png" }));
+        return { colorUrl: baseUrl, monoUrl, createdUrls: [baseUrl, monoUrl] };
+      }
       if (isPlte && len === 768 && off + 12 + 768 <= src.length) {
         const monoCopy = new Uint8Array(src);
         monoCopy.set(MONO_PLTE_DATA, off + 8);

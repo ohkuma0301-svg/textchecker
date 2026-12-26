@@ -143,6 +143,8 @@ def infer_rgb_from_composite(
     use_mask = clean_mask if int(clean_mask.sum()) >= 16 else mask
 
     pts = comp_rgb[use_mask]
+    if pts.shape[0] > 512:
+        pts = pts[:: max(1, pts.shape[0] // 512)]
     med = np.median(pts, axis=0)
     return (int(med[0]), int(med[1]), int(med[2]))
 
@@ -195,46 +197,84 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + payload + struct.pack(">I", zlib.crc32(payload) & 0xFFFFFFFF)
 
 
+def _is_desktop_fast_png() -> bool:
+    return os.environ.get("TC_DESKTOP_MODE") == "1"
+
+
+def _deflate_bytes(buf: bytes | memoryview, *, color_type: int, compress_level: int | None) -> bytes:
+    # 必ず zlib.compressobj を使用して GIL を解放する（zlib.compress は GIL 保持で 8 並列時に 3x 遅延する）
+    lvl = 1 if compress_level is None else compress_level
+    strategy = zlib.Z_RLE if color_type in (0, 3) else zlib.Z_FIXED
+    comp = zlib.compressobj(lvl, zlib.DEFLATED, 15, 9, strategy)
+    return comp.compress(buf) + comp.flush()
+
+
 def encode_fast_png(
     img: np.ndarray,
     *,
     color_type: int,
+    bit_depth: int = 8,
     plte_rgb: bytes | None = None,
     trns: bytes | None = None,
-    compress_level: int = 1,
+    compress_level: int | None = None,
 ) -> bytes:
-    """PNG フィルタ=0 + zlib(level=1) で高速 PNG エンコードする（OpenCV の 5 フィルタ探索と BGR 変換を完全回避）。
+    """PNG フィルタ=0 + 高速 DEFLATE で PNG エンコードする（デスクトップ時は level=0 で ~20x 高速化）。
 
     - color_type=0: 8bit グレースケール (H, W)
     - color_type=2: 24bit RGB (H, W, 3)（RGB そのまま渡し可）
-    - color_type=3: 8bit インデックスカラー (H, W) + 768byte `plte_rgb`
+    - color_type=3: 1/2/8bit インデックスカラー (H, W) + `plte_rgb`
     """
     if color_type in (0, 3):
         if img.ndim != 2:
             raise ValueError(f"Expected 2D array for color_type={color_type}, got shape={img.shape}")
         h, w = img.shape
-        row_bytes = w
-        view_2d = np.ascontiguousarray(img, dtype=np.uint8)
         if color_type == 3 and (plte_rgb is None or len(plte_rgb) == 0):
             raise ValueError("plte_rgb is required for color_type=3")
+        src_u8 = np.ascontiguousarray(img, dtype=np.uint8)
+        if color_type == 3 and bit_depth == 1:
+            view_2d = np.packbits(src_u8, axis=1)
+            row_bytes = view_2d.shape[1]
+            raw = np.empty((h, row_bytes + 1), dtype=np.uint8)
+            raw[:, 0] = 0
+            raw[:, 1:] = view_2d
+        elif color_type == 3 and bit_depth == 2:
+            row_bytes = (w + 3) // 4
+            raw = np.zeros((h, row_bytes + 1), dtype=np.uint8)
+            # 非ゼロ行範囲だけ 2-bit パック（疎な diff_marks / 見当ズレオーバーレイで ~7x 高速）
+            _, by, _, bh = cv2.boundingRect(src_u8)
+            if bh > 0:
+                sub = src_u8[by : by + bh]
+                pad_w = (-w) & 3
+                if pad_w:
+                    sub = np.pad(sub, ((0, 0), (0, pad_w)), mode="constant")
+                v = sub.reshape(bh, -1, 4)
+                out_p = np.left_shift(v[:, :, 0], 6)
+                out_p |= np.left_shift(v[:, :, 1], 4)
+                out_p |= np.left_shift(v[:, :, 2], 2)
+                out_p |= v[:, :, 3]
+                raw[by : by + bh, 1:] = out_p
+        else:
+            bit_depth = 8
+            row_bytes = w
+            raw = np.empty((h, row_bytes + 1), dtype=np.uint8)
+            raw[:, 0] = 0
+            raw[:, 1:] = src_u8
     elif color_type == 2:
         if img.ndim != 3 or img.shape[2] != 3:
             raise ValueError(f"Expected (H, W, 3) RGB array for color_type=2, got shape={img.shape}")
         h, w, _ = img.shape
+        bit_depth = 8
         row_bytes = w * 3
         view_2d = np.ascontiguousarray(img, dtype=np.uint8).reshape(h, row_bytes)
+        raw = np.empty((h, row_bytes + 1), dtype=np.uint8)
+        raw[:, 0] = 0
+        raw[:, 1:] = view_2d
     else:
         raise ValueError(f"Unsupported PNG color_type={color_type}")
 
-    raw = np.empty((h, row_bytes + 1), dtype=np.uint8)
-    raw[:, 0] = 0
-    raw[:, 1:] = view_2d
-    # 1ch 版画像は Z_RLE（高速かつ ~3x 小サイズ）、3ch RGB は Z_FIXED（~22% 高速）
-    strategy = zlib.Z_RLE if color_type in (0, 3) else zlib.Z_FIXED
-    comp = zlib.compressobj(compress_level, zlib.DEFLATED, 15, 9, strategy)
-    idat = comp.compress(memoryview(raw)) + comp.flush()
+    idat = _deflate_bytes(memoryview(raw), color_type=color_type, compress_level=compress_level)
 
-    ihdr = struct.pack(">IIBBBBB", w, h, 8, color_type, 0, 0, 0)
+    ihdr = struct.pack(">IIBBBBB", w, h, bit_depth, color_type, 0, 0, 0)
     parts = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr)]
     if color_type == 3 and plte_rgb is not None:
         parts.append(_png_chunk(b"PLTE", plte_rgb))
@@ -260,19 +300,21 @@ def encode_empty_diff_marks_png(h: int, w: int) -> bytes:
     return encode_fast_png(
         np.zeros((h, w), dtype=np.uint8),
         color_type=3,
+        bit_depth=2,
         plte_rgb=_DIFF_MARKS_PLTE,
         trns=_DIFF_MARKS_TRNS,
     )
 
 
 def encode_diff_marks_png(idx_u8: np.ndarray) -> bytes:
-    """差分マーク配列 (0=透過, 1=カスレ水色, 2=欠落青, 3=潰れ赤) を透過インデックス PNG で超高速出力する。"""
+    """差分マーク配列 (0=透過, 1=カスレ水色, 2=欠落青, 3=潰れ赤) を 2-bit 透過インデックス PNG で超高速出力する。"""
     if cv2.minMaxLoc(idx_u8)[1] == 0:
         h, w = idx_u8.shape
         return encode_empty_diff_marks_png(h, w)
     return encode_fast_png(
         idx_u8,
         color_type=3,
+        bit_depth=2,
         plte_rgb=_DIFF_MARKS_PLTE,
         trns=_DIFF_MARKS_TRNS,
     )
@@ -362,6 +404,7 @@ def encode_single_plate_png(
     display_rgb: tuple[int, int, int],
     *,
     mono: bool = False,
+    known_binary: bool = False,
 ) -> bytes:
     """1版分の 0..255 網%配列を 3ch RGB 展開・filter 探索なしで高速 PNG エンコードする。
 
@@ -383,6 +426,12 @@ def encode_single_plate_png(
     rgb_key = (int(display_rgb[0]), int(display_rgb[1]), int(display_rgb[2]))
     if rgb_key == (255, 255, 255):
         return encode_white_plate_png(h, w)
+
+    # 純2値（0 / 255 のみ）の版は 1-bit indexed PNG (6-byte PLTE + Z_RLE) で高速・極小出力
+    # np.packbits は 255 -> 1, 0 -> 0 のため冗長な cv2.threshold をスキップ
+    if known_binary or cv2.countNonZero(cv2.inRange(cov_u8, 1, 254)) == 0:
+        plte_2 = bytes([255, 255, 255, rgb_key[0], rgb_key[1], rgb_key[2]])
+        return encode_fast_png(cov_u8, color_type=3, bit_depth=1, plte_rgb=plte_2)
 
     lut = make_plate_lut(rgb_key, mono=False)
     return encode_fast_png(cov_u8, color_type=3, plte_rgb=lut.tobytes())

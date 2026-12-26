@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 import re
+from typing import Callable
 
 import pikepdf
 import pymupdf
@@ -20,7 +22,7 @@ from ..model import (
 from ..pdf.colorspace import ALL_INKS, PROCESS_DISPLAY, ColorSpaceResolver
 from ..pdf.interpreter import ContentInterpreter, apply, display_matrix
 from ..render.mupdf_sep import extract_page_spots_and_live_text, is_mupdf_spot_available
-from .detect import DetectResult, detect_from_pdf, detect_header
+from .detect import DetectResult, detect_from_pdf, detect_header, detect_header_bytes
 
 # 高速ストリームスキャン用正規表現（parse_vectors=False 時）
 _RE_RGB_OP = re.compile(rb"(?:^|[\s\x00-\x20])(?:rg|RG)(?=[\s\x00-\x20/\[(]|$)")
@@ -160,24 +162,34 @@ def _scan_resources_spots(
         pass
 
 
-def _read_page_content_bytes(page_obj) -> bytes:
-    """ページの /Contents（単一ストリームまたは配列）を生バイト列として連結取得する。"""
+def _iter_page_content_chunks(page_obj):
+    """ページの /Contents（単一ストリームまたは配列）を連結コピーなしで順次返す。"""
     contents = page_obj.get("/Contents")
     if contents is None:
-        return b""
-    chunks: list[bytes] = []
+        return
     try:
         if isinstance(contents, pikepdf.Array):
             for item in contents:
                 try:
-                    chunks.append(bytes(item.read_bytes()))
+                    yield item.read_bytes()
                 except Exception:  # noqa: BLE001
                     continue
         else:
-            chunks.append(bytes(contents.read_bytes()))
+            yield contents.read_bytes()
     except Exception:  # noqa: BLE001
-        return b""
-    return b"\n".join(chunks)
+        return
+
+
+def _scan_raw_stream_signals(raw: bytes) -> int:
+    if not raw:
+        return 0
+    if b"rg" in raw or b"RG" in raw:
+        cnt = len(_RE_RGB_OP.findall(raw))
+        if cnt > 0:
+            return cnt
+    if b"RGB" in raw or b"Lab" in raw:
+        return len(_RE_NON_CMYK_CS.findall(raw))
+    return 0
 
 
 def _fast_scan_extgstate_transparency(resources) -> bool:
@@ -223,11 +235,11 @@ def _fast_scan_page_signals(
         transparency = True
 
     try:
-        raw = bytes(obj.read_bytes()) if is_form else _read_page_content_bytes(obj)
-        if raw:
-            unresolved += len(_RE_RGB_OP.findall(raw))
-            if unresolved == 0:
-                unresolved += len(_RE_NON_CMYK_CS.findall(raw))
+        if is_form:
+            unresolved += _scan_raw_stream_signals(obj.read_bytes())
+        else:
+            for chunk in _iter_page_content_chunks(obj):
+                unresolved += _scan_raw_stream_signals(chunk)
     except Exception:  # noqa: BLE001
         pass
 
@@ -265,20 +277,51 @@ def _fast_scan_page_signals(
     return unresolved, transparency
 
 
-def load(path: Path, original_name: str, *, parse_vectors: bool = True) -> DocumentModel:
-    head_res = detect_header(path, original_name)
+def load(
+    path: Path,
+    original_name: str,
+    *,
+    parse_vectors: bool = True,
+    pdf_bytes: bytes | None = None,
+    prefetched_page0: tuple[list[str], list[tuple[tuple[float, float, float, float], str, str]]] | None = None,
+    on_page0_size: Callable[[float, float], None] | None = None,
+    page0_prefetch_getter: Callable[[], tuple[list[str], list[tuple[tuple[float, float, float, float], str, str]]] | None] | None = None,
+) -> DocumentModel:
+    head_res = detect_header_bytes(pdf_bytes[:1024], original_name) if pdf_bytes is not None else detect_header(path, original_name)
     if head_res is not None:
         raise IngestError(head_res)
 
     try:
-        pdf = pikepdf.open(path)
+        pdf = pikepdf.open(io.BytesIO(pdf_bytes)) if pdf_bytes is not None else pikepdf.open(path)
     except pikepdf.PasswordError:
         raise IngestError(DetectResult("unsupported", "パスワード保護されたPDFは解析できません。"))
     except Exception as e:  # noqa: BLE001
         raise IngestError(DetectResult("unsupported", f"PDFとして読み込めませんでした: {e}"))
 
+    cached_pf0: tuple[list[str], list[tuple[tuple[float, float, float, float], str, str]]] | None = prefetched_page0
+    fetched_pf0 = prefetched_page0 is not None
+
+    def _get_pf0():
+        nonlocal cached_pf0, fetched_pf0
+        if not fetched_pf0:
+            fetched_pf0 = True
+            if page0_prefetch_getter is not None:
+                cached_pf0 = page0_prefetch_getter()
+        return cached_pf0
+
+    def _page0_text_getter() -> str | None:
+        pf = _get_pf0()
+        if pf is None:
+            return None
+        return " ".join(txt for _, txt, _ in pf[1])
+
     with pdf:
-        det = detect_from_pdf(pdf, path, original_name)
+        det = detect_from_pdf(
+            pdf,
+            path,
+            original_name,
+            page_text_getter=_page0_text_getter if (page0_prefetch_getter is not None or prefetched_page0 is not None) else None,
+        )
         if det.kind in ("unsupported", "ai_no_pdf", "ai_legacy"):
             raise IngestError(det)
 
@@ -297,13 +340,15 @@ def load(path: Path, original_name: str, *, parse_vectors: bool = True) -> Docum
             visited_xobjs: set[tuple[int, int]] = set()
             visited_signal_xobjs: set[tuple[int, int]] = set()
             for i, page in enumerate(pdf.pages):
-                _scan_resources_spots(page.obj.get("/Resources"), resolver, spot_display, visited_xobjs)
                 media = [float(v) for v in page.obj.get("/MediaBox", [0, 0, 595, 842])]
                 rotate = int(page.obj.get("/Rotate", 0)) % 360
                 base = display_matrix((media[0], media[1], media[2], media[3]), rotate)
                 mb = _box(page.obj, "/MediaBox", base)
                 w = mb[2] - mb[0]
                 h = mb[3] - mb[1]
+                if i == 0 and on_page0_size is not None:
+                    on_page0_size(w, h)
+                _scan_resources_spots(page.obj.get("/Resources"), resolver, spot_display, visited_xobjs)
                 pg = Page(
                     index=i,
                     width_mm=w,
@@ -327,8 +372,12 @@ def load(path: Path, original_name: str, *, parse_vectors: bool = True) -> Docum
 
                 if not parse_vectors and mupdf_spots_ok:
                     try:
-                        # MuPDF の共有ページキャッシュをここで温め、特色名とライブテキストを 1 回で同時取得
-                        page_spots, raw_spans = extract_page_spots_and_live_text(path, i)
+                        pf0 = _get_pf0() if i == 0 else None
+                        if i == 0 and pf0 is not None:
+                            page_spots, raw_spans = pf0
+                        else:
+                            # MuPDF の共有ページキャッシュをここで温め、特色名とライブテキストを 1 回で同時取得
+                            page_spots, raw_spans = extract_page_spots_and_live_text(path, i)
                         used_inks.update(page_spots)
                         pg.live_text = [
                             LiveTextSpan(

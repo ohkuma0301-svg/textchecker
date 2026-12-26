@@ -24,6 +24,7 @@ from ..render import (
     find_ghostscript,
     is_mupdf_spot_available,
     render_rect_plates_mupdf,
+    render_super_tile_crops_mupdf,
 )
 from .engine import SIM_DPI, cv2_single_thread_pool_guard
 from .presets import SimParams
@@ -181,6 +182,7 @@ def _build_raw_tile_from_padded(
     ry1: float,
     dpi: float,
     copy_slices: bool = False,
+    extracted_plates: frozenset[str] | None = None,
 ) -> RawMultiPlateTile:
     any_arr = next(iter(raw_plates.values()))
     h_px, w_px = any_arr.shape
@@ -194,14 +196,14 @@ def _build_raw_tile_from_padded(
     padded: dict[str, np.ndarray | None] = {}
     crops: dict[str, np.ndarray | None] = {}
     for pname, cov_u8 in raw_plates.items():
-        if int(cov_u8.max()) == 0:
+        if cv2.minMaxLoc(cov_u8)[1] == 0:
             padded[pname] = None
             crops[pname] = None
             continue
         arr = cov_u8.copy() if copy_slices else cov_u8
         crop_view = arr[ty0:ty1, tx0:tx1]
         padded[pname] = arr
-        crops[pname] = crop_view if int(crop_view.max()) > 0 else None
+        crops[pname] = crop_view if cv2.minMaxLoc(crop_view)[1] > 0 else None
 
     return RawMultiPlateTile(
         height=ty1 - ty0,
@@ -211,6 +213,7 @@ def _build_raw_tile_from_padded(
         crop_box=(tx0, ty0, tx1, ty1),
         padded_plates=padded,
         before_crops=crops,
+        extracted_plates=extracted_plates,
     )
 
 
@@ -223,6 +226,7 @@ def _compute_tile_hint_from_base_covs(
     px1: float,
     py1: float,
     safety_mm: float = 1.0,
+    target_plates: set[str] | None = None,
 ) -> tuple[set[str], tuple[float, float, float, float] | None]:
     """事前分版済み `base_plate_covs` から、タイル内の非空版ヒントとタイトインキ矩形を返す。"""
     active_plates: set[str] = set()
@@ -234,6 +238,8 @@ def _compute_tile_hint_from_base_covs(
     ref_w = 0
 
     for pname, cov in base_plate_covs.items():
+        if target_plates is not None and pname not in target_plates:
+            continue
         if cov is None or cov.size == 0:
             continue
         bh, bw = cov.shape
@@ -290,6 +296,7 @@ def _extract_raw_rect_tile(
     dpi: float,
     known_spots: list[str],
     base_plate_covs: dict[str, np.ndarray] | None = None,
+    target_plates: set[str] | None = None,
 ) -> RawMultiPlateTile:
     """指定矩形 [rx0, ry0, rx1, ry1] の生分版（CMYK＋特色）を固定余白付きで抽出する。"""
     px0 = max(0.0, rx0 - RAW_TILE_PAD_MM)
@@ -297,11 +304,13 @@ def _extract_raw_rect_tile(
     px1 = min(page_w_mm, rx1 + RAW_TILE_PAD_MM)
     py1 = min(page_h_mm, ry1 + RAW_TILE_PAD_MM)
 
-    active_hint: set[str] | None = None
+    ext_set = frozenset(target_plates) if target_plates is not None else None
+    active_hint: set[str] | None = set(target_plates) if target_plates is not None else None
     tight_mm: tuple[float, float, float, float] | None = None
     if base_plate_covs:
         active_hint, tight_mm = _compute_tile_hint_from_base_covs(
-            base_plate_covs, page_w_mm, page_h_mm, px0, py0, px1, py1, safety_mm=1.0
+            base_plate_covs, page_w_mm, page_h_mm, px0, py0, px1, py1, safety_mm=1.0,
+            target_plates=target_plates,
         )
         if not active_hint:
             scale = float(dpi) / 25.4
@@ -315,6 +324,7 @@ def _extract_raw_rect_tile(
                 crop_box=(0, 0, tw, th),
                 padded_plates={},
                 before_crops={},
+                extracted_plates=ext_set,
             )
 
     raw_plates: dict[str, np.ndarray] | None = None
@@ -372,7 +382,9 @@ def _extract_raw_rect_tile(
         else:
             raw_plates = _extract_rect_plates_pymupdf_cmyk(pdf_path, page_idx, px0, py0, px1, py1, dpi)
 
-    return _build_raw_tile_from_padded(raw_plates, px0, py0, px1, py1, rx0, ry0, rx1, ry1, dpi, copy_slices=False)
+    return _build_raw_tile_from_padded(
+        raw_plates, px0, py0, px1, py1, rx0, ry0, rx1, ry1, dpi, copy_slices=False, extracted_plates=ext_set
+    )
 
 
 def _ensure_exact_raw_tiles(
@@ -386,13 +398,17 @@ def _ensure_exact_raw_tiles(
     use_gs: bool,
     tile_cache: SimTileCache,
     base_plate_covs: dict[str, np.ndarray] | None = None,
+    target_plates: set[str] | None = None,
 ) -> dict[tuple, RawMultiPlateTile]:
-    """2400 dpi 未キャッシュ生分版タイル群を MuPDF C 分版（またはフォールバック GS/PyMuPDF）で取得する。"""
+    """2400 dpi 未キャッシュ生分版タイル群を MuPDF C 分版（2x2 スーパータイル一括）で高速取得する。"""
     resolved: dict[tuple, RawMultiPlateTile] = {}
     missing = []
     for j in tile_jobs:
         cached = tile_cache.get_raw(j[7])
-        if cached is not None:
+        if cached is not None and (
+            cached.extracted_plates is None
+            or (target_plates is not None and target_plates.issubset(cached.extracted_plates))
+        ):
             resolved[j[7]] = cached
         else:
             missing.append(j)
@@ -401,12 +417,122 @@ def _ensure_exact_raw_tiles(
 
     tr_mod = sys.modules.get("app.sim.tile_renderer")
     extract_fn = getattr(tr_mod, "_extract_raw_rect_tile", _extract_raw_rect_tile)
+    ext_set = frozenset(target_plates) if target_plates is not None else None
 
     if is_mupdf_spot_available():
+        # 複数タイル時は 2x2 スーパータイル一括描画（個別描画比 ~1.43x 高速）
+        if len(missing) >= 2 and extract_fn is _extract_raw_rect_tile:
+            groups: dict[tuple[int, int], list[tuple]] = {}
+            for j in missing:
+                groups.setdefault((j[0] // 2, j[1] // 2), []).append(j)
+
+            for grp in groups.values():
+                if len(grp) == 1:
+                    _, _, x0, y0, x1, y1, _, rkey = grp[0]
+                    rt = _extract_raw_rect_tile(
+                        pdf_path, page_idx, page_w_mm, page_h_mm, x0, y0, x1, y1, SIM_DPI, known_spots,
+                        base_plate_covs=base_plate_covs, target_plates=target_plates,
+                    )
+                    tile_cache.put_raw(rkey, rt)
+                    resolved[rkey] = rt
+                    continue
+
+                ux0 = max(0.0, min(j[2] for j in grp) - RAW_TILE_PAD_MM)
+                uy0 = max(0.0, min(j[3] for j in grp) - RAW_TILE_PAD_MM)
+                ux1 = min(page_w_mm, max(j[4] for j in grp) + RAW_TILE_PAD_MM)
+                uy1 = min(page_h_mm, max(j[5] for j in grp) + RAW_TILE_PAD_MM)
+
+                tile_clips_mm: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+                tile_hints: dict[tuple[int, int], set[str]] = {}
+                union_hint: set[str] = set()
+                has_hints = bool(base_plate_covs)
+                if has_hints and base_plate_covs is not None:
+                    for tx, ty, x0, y0, x1, y1, _, _ in grp:
+                        px0 = max(0.0, x0 - RAW_TILE_PAD_MM)
+                        py0 = max(0.0, y0 - RAW_TILE_PAD_MM)
+                        px1 = min(page_w_mm, x1 + RAW_TILE_PAD_MM)
+                        py1 = min(page_h_mm, y1 + RAW_TILE_PAD_MM)
+                        tile_clips_mm[(tx, ty)] = (px0, py0, px1, py1)
+                        thint, _ = _compute_tile_hint_from_base_covs(
+                            base_plate_covs, page_w_mm, page_h_mm, px0, py0, px1, py1,
+                            safety_mm=1.0, target_plates=target_plates,
+                        )
+                        tile_hints[(tx, ty)] = thint
+                        union_hint.update(thint)
+                    if not union_hint:
+                        scale = SIM_DPI / 25.4
+                        for tx, ty, x0, y0, x1, y1, _, rkey in grp:
+                            px0, py0, px1, py1 = tile_clips_mm[(tx, ty)]
+                            tw = max(1, int(round((x1 - x0) * scale)))
+                            th = max(1, int(round((y1 - y0) * scale)))
+                            rt = RawMultiPlateTile(
+                                height=th, width=tw, dpi=SIM_DPI,
+                                pad_box=(px0, py0, px1, py1), crop_box=(0, 0, tw, th),
+                                padded_plates={}, before_crops={}, extracted_plates=ext_set,
+                            )
+                            tile_cache.put_raw(rkey, rt)
+                            resolved[rkey] = rt
+                        continue
+                else:
+                    for tx, ty, x0, y0, x1, y1, _, _ in grp:
+                        tile_clips_mm[(tx, ty)] = (
+                            max(0.0, x0 - RAW_TILE_PAD_MM),
+                            max(0.0, y0 - RAW_TILE_PAD_MM),
+                            min(page_w_mm, x1 + RAW_TILE_PAD_MM),
+                            min(page_h_mm, y1 + RAW_TILE_PAD_MM),
+                        )
+                    if target_plates is not None:
+                        union_hint = set(target_plates)
+                    else:
+                        union_hint = {"Cyan", "Magenta", "Yellow", "Black", *known_spots}
+
+                try:
+                    crops_by_coord, sizes_by_coord = render_super_tile_crops_mupdf(
+                        pdf_path, page_idx, SIM_DPI,
+                        super_clip_mm=(ux0, uy0, ux1, uy1),
+                        tile_clips_mm=tile_clips_mm,
+                        super_active_plates_hint=union_hint,
+                        tile_plate_hints=tile_hints if has_hints else None,
+                        target_plates=target_plates,
+                        disable_aa=True,
+                    )
+                    for tx, ty, x0, y0, x1, y1, _, rkey in grp:
+                        px0, py0, px1, py1 = tile_clips_mm[(tx, ty)]
+                        t_plates = crops_by_coord.get((tx, ty), {})
+                        if not t_plates:
+                            scale = SIM_DPI / 25.4
+                            tw = max(1, int(round((x1 - x0) * scale)))
+                            th = max(1, int(round((y1 - y0) * scale)))
+                            rt = RawMultiPlateTile(
+                                height=th, width=tw, dpi=SIM_DPI,
+                                pad_box=(px0, py0, px1, py1), crop_box=(0, 0, tw, th),
+                                padded_plates={}, before_crops={}, extracted_plates=ext_set,
+                            )
+                        else:
+                            rt = _build_raw_tile_from_padded(
+                                t_plates, px0, py0, px1, py1, x0, y0, x1, y1, SIM_DPI,
+                                copy_slices=False, extracted_plates=ext_set,
+                            )
+                        tile_cache.put_raw(rkey, rt)
+                        resolved[rkey] = rt
+                    continue
+                except Exception:  # noqa: BLE001
+                    pass
+
+                for _, _, x0, y0, x1, y1, _, rkey in grp:
+                    rt = _extract_raw_rect_tile(
+                        pdf_path, page_idx, page_w_mm, page_h_mm, x0, y0, x1, y1, SIM_DPI, known_spots,
+                        base_plate_covs=base_plate_covs, target_plates=target_plates,
+                    )
+                    tile_cache.put_raw(rkey, rt)
+                    resolved[rkey] = rt
+            return resolved
+
         for _, _, x0, y0, x1, y1, _, rkey in missing:
             rt = extract_fn(
                 pdf_path, page_idx, page_w_mm, page_h_mm, x0, y0, x1, y1, SIM_DPI, known_spots,
                 base_plate_covs=base_plate_covs,
+                **({"target_plates": target_plates} if extract_fn is _extract_raw_rect_tile else {}),
             )
             tile_cache.put_raw(rkey, rt)
             resolved[rkey] = rt

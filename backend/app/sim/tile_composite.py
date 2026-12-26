@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from ..model import InkInfo
-from ..render import encode_diff_marks_png, make_plate_lut
+from ..render import encode_diff_marks_png, encode_empty_diff_marks_png, make_plate_lut
 from .tile_cache import (
     PlateTileSlice,
     RawMultiPlateTile,
@@ -24,6 +24,33 @@ def _downsample_mask_preserve_any(mask_u8: np.ndarray, dst_w: int, dst_h: int) -
     return cv2.resize(mask_u8, (dst_w, dst_h), interpolation=cv2.INTER_AREA) > 0
 
 
+def _paint_mask_to_idx(idx: np.ndarray, mask_u8: np.ndarray, dst_w: int, dst_h: int, val: int) -> None:
+    """2値差分マスク（0..255）をタイト bbox 内だけ縮小し、非ゼロ画素を `idx` へ高速書き込みする。"""
+    bx, by, bw, bh = cv2.boundingRect(mask_u8)
+    if bw == 0 or bh == 0:
+        return
+    mh, mw = mask_u8.shape
+    if mw == dst_w and mh == dst_h:
+        sub_idx = idx[by : by + bh, bx : bx + bw]
+        sub_idx[mask_u8[by : by + bh, bx : bx + bw] > 0] = val
+        return
+    sx = float(dst_w) / float(mw)
+    sy = float(dst_h) / float(mh)
+    dx0 = max(0, min(dst_w - 1, int(bx * sx)))
+    dy0 = max(0, min(dst_h - 1, int(by * sy)))
+    dx1 = max(dx0 + 1, min(dst_w, int(round((bx + bw) * sx)) + 1))
+    dy1 = max(dy0 + 1, min(dst_h, int(round((by + bh) * sy)) + 1))
+    # 元座標に逆射影して境界ピクセルの欠落を防止
+    px0 = max(0, min(mw - 1, int(dx0 / sx)))
+    py0 = max(0, min(mh - 1, int(dy0 / sy)))
+    px1 = max(px0 + 1, min(mw, int(round(dx1 / sx))))
+    py1 = max(py0 + 1, min(mh, int(round(dy1 / sy))))
+    roi_src = mask_u8[py0:py1, px0:px1]
+    roi_ds = cv2.resize(roi_src, (dx1 - dx0, dy1 - dy0), interpolation=cv2.INTER_AREA)
+    sub_idx = idx[dy0:dy1, dx0:dx1]
+    sub_idx[roi_ds > 0] = val
+
+
 def build_diff_marks_png(
     haze_u8: np.ndarray | None,
     drop_u8: np.ndarray,
@@ -36,12 +63,91 @@ def build_diff_marks_png(
     優先度: 潰れ赤 (3) > カスレ水色 (1) > 完全欠落青 (2) > 透過 (0)
     """
     idx = np.zeros((dst_h, dst_w), dtype=np.uint8)
-    if cv2.minMaxLoc(drop_u8)[1] > 0:
-        idx[_downsample_mask_preserve_any(drop_u8, dst_w, dst_h)] = 2
-    if haze_u8 is not None and cv2.minMaxLoc(haze_u8)[1] > 0:
-        idx[_downsample_mask_preserve_any(haze_u8, dst_w, dst_h)] = 1
-    if cv2.minMaxLoc(fill_u8)[1] > 0:
-        idx[_downsample_mask_preserve_any(fill_u8, dst_w, dst_h)] = 3
+    _paint_mask_to_idx(idx, drop_u8, dst_w, dst_h, 2)
+    if haze_u8 is not None:
+        _paint_mask_to_idx(idx, haze_u8, dst_w, dst_h, 1)
+    _paint_mask_to_idx(idx, fill_u8, dst_w, dst_h, 3)
+    return encode_diff_marks_png(idx)
+
+
+def build_diff_marks_png_from_sim(
+    before_u8: np.ndarray,
+    after_u8: np.ndarray,
+    haze_arr: np.ndarray | None,
+    dst_w: int,
+    dst_h: int,
+) -> bytes:
+    """`before`/`after`/`haze` からフル配列の subtract/threshold を回避し、タイト ROI 内で高速に差分マーク PNG を生成する。"""
+    has_haze = haze_arr is not None and haze_arr.size > 0 and int(cv2.minMaxLoc(haze_arr)[1]) >= 30
+    diff_any = cv2.absdiff(before_u8, after_u8)
+    _, diff_bin = cv2.threshold(diff_any, 29, 255, cv2.THRESH_BINARY)
+    bx, by, bw, bh = cv2.boundingRect(diff_bin)
+    if bw == 0 and not has_haze:
+        return encode_empty_diff_marks_png(dst_h, dst_w)
+
+    idx = np.zeros((dst_h, dst_w), dtype=np.uint8)
+    mh, mw = before_u8.shape
+    if bw > 0:
+        b_roi = before_u8[by : by + bh, bx : bx + bw]
+        a_roi = after_u8[by : by + bh, bx : bx + bw]
+        _, drop_roi = cv2.threshold(cv2.subtract(b_roi, a_roi), 29, 255, cv2.THRESH_BINARY)
+        _, fill_roi = cv2.threshold(cv2.subtract(a_roi, b_roi), 29, 255, cv2.THRESH_BINARY)
+        if mw == dst_w and mh == dst_h:
+            sub_idx = idx[by : by + bh, bx : bx + bw]
+            sub_idx[drop_roi > 0] = 2
+            if has_haze:
+                hz_roi = haze_arr[by : by + bh, bx : bx + bw]  # type: ignore[index]
+                # haze が bbox 外にもある場合は下で全範囲処理
+                sub_idx[hz_roi >= 30] = 1
+            sub_idx[fill_roi > 0] = 3
+            if has_haze:
+                hx, hy, hw, hh = cv2.boundingRect(cv2.threshold(haze_arr, 29, 255, cv2.THRESH_BINARY)[1])  # type: ignore[arg-type]
+                if hw > 0 and (hx < bx or hy < by or hx + hw > bx + bw or hy + hh > by + bh):
+                    # haze のみ先に反映して優先度 (fill > haze > drop) を完全維持
+                    idx_h = np.zeros((dst_h, dst_w), dtype=np.uint8)
+                    idx_h[by : by + bh, bx : bx + bw][drop_roi > 0] = 2
+                    idx_h[hy : hy + hh, hx : hx + hw][haze_arr[hy : hy + hh, hx : hx + hw] >= 30] = 1  # type: ignore[index]
+                    idx_h[by : by + bh, bx : bx + bw][fill_roi > 0] = 3
+                    return encode_diff_marks_png(idx_h)
+            return encode_diff_marks_png(idx)
+
+        def _paint_roi(roi_mask: np.ndarray, rx: int, ry: int, val: int) -> None:
+            lbx, lby, lbw, lbh = cv2.boundingRect(roi_mask)
+            if lbw == 0:
+                return
+            gbx, gby = rx + lbx, ry + lby
+            sx = float(dst_w) / float(mw)
+            sy = float(dst_h) / float(mh)
+            dx0 = max(0, min(dst_w - 1, int(gbx * sx)))
+            dy0 = max(0, min(dst_h - 1, int(gby * sy)))
+            dx1 = max(dx0 + 1, min(dst_w, int(round((gbx + lbw) * sx)) + 1))
+            dy1 = max(dy0 + 1, min(dst_h, int(round((gby + lbh) * sy)) + 1))
+            px0 = max(0, min(mw - 1, int(dx0 / sx)))
+            py0 = max(0, min(mh - 1, int(dy0 / sy)))
+            px1 = max(px0 + 1, min(mw, int(round(dx1 / sx))))
+            py1 = max(py0 + 1, min(mh, int(round(dy1 / sy))))
+            src_pad = np.zeros((py1 - py0, px1 - px0), dtype=np.uint8)
+            ix0 = max(px0, rx)
+            iy0 = max(py0, ry)
+            ix1 = min(px1, rx + roi_mask.shape[1])
+            iy1 = min(py1, ry + roi_mask.shape[0])
+            if ix1 > ix0 and iy1 > iy0:
+                src_pad[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0] = roi_mask[
+                    iy0 - ry : iy1 - ry, ix0 - rx : ix1 - rx
+                ]
+            roi_ds = cv2.resize(src_pad, (dx1 - dx0, dy1 - dy0), interpolation=cv2.INTER_AREA)
+            idx[dy0:dy1, dx0:dx1][roi_ds > 0] = val
+
+        _paint_roi(drop_roi, bx, by, 2)
+        if has_haze:
+            _, hz_bin = cv2.threshold(haze_arr, 29, 255, cv2.THRESH_BINARY)  # type: ignore[arg-type]
+            _paint_mask_to_idx(idx, hz_bin, dst_w, dst_h, 1)
+        _paint_roi(fill_roi, bx, by, 3)
+        return encode_diff_marks_png(idx)
+
+    # bw == 0 かつ has_haze == True
+    _, hz_bin = cv2.threshold(haze_arr, 29, 255, cv2.THRESH_BINARY)  # type: ignore[arg-type]
+    _paint_mask_to_idx(idx, hz_bin, dst_w, dst_h, 1)
     return encode_diff_marks_png(idx)
 
 
@@ -164,7 +270,7 @@ def _composite_subtile_rgb(
             return _apply_haze_to_coverage_u8(
                 ps.after[sy0:sy1, sx0:sx1],
                 ps.haze[sy0:sy1, sx0:sx1],
-                ps.neg_haze[sy0:sy1, sx0:sx1],
+                ps.neg_haze[sy0:sy1, sx0:sx1] if ps.neg_haze.size else ps.neg_haze,
                 world_origin_px,
             )
         bc = raw_tile.before_crops.get(pname)

@@ -97,12 +97,35 @@ def _obj_matches_target_plates(obj: PathObj, target_set: set[str]) -> bool:
     return False
 
 
+def _build_before_breakup_meta(before_fg: np.ndarray, px_per_mm: float) -> dict[str, Any]:
+    """文字の連結成分構造（before_fg のみ依存・不変）を事前計算して breakup/bridging で共有する。"""
+    min_comp_px = max(4, int(round((0.04 * px_per_mm) ** 2)))
+    n_b, lbl_b, stats_b, cent_b = cv2.connectedComponentsWithStats(
+        before_fg, connectivity=8, ltype=cv2.CV_16U
+    )
+    valid_b = [i for i in range(1, n_b) if int(stats_b[i, cv2.CC_STAT_AREA]) >= min_comp_px]
+    return {
+        "shape": before_fg.shape,
+        "n_b": n_b,
+        "lbl_b": lbl_b,
+        "stats_b": stats_b,
+        "cent_b": cent_b,
+        "valid_b": valid_b,
+        "min_comp_px": min_comp_px,
+    }
+
+
+_K3_RING: np.ndarray = np.ones((3, 3), dtype=np.uint8)
+
+
 def _check_breakup_or_disappearance(
     before_fg: np.ndarray,
     after_fg: np.ndarray,
     px_per_mm: float,
     origin_mm: tuple[float, float],
     negative: bool,
+    *,
+    breakup_meta: dict[str, Any] | None = None,
 ) -> tuple[list[str], float, tuple[float, float] | None]:
     """(a) 連結成分の分断・消滅を検出する。ハライ先端の軽微な短縮は無視する。"""
     reasons: list[str] = []
@@ -117,10 +140,77 @@ def _check_breakup_or_disappearance(
     min_comp_px = max(4, int(round((0.04 * px_per_mm) ** 2)))
     sig_comp_px = max(12, int(round((0.08 * px_per_mm) ** 2)))
 
-    n_b, lbl_b, stats_b, cent_b = cv2.connectedComponentsWithStats(before_fg, connectivity=8)
-    n_a, lbl_a, stats_a, _ = cv2.connectedComponentsWithStats(after_fg, connectivity=8)
+    # 100% 厳密な位相的リング連結早期終了:
+    # 消失画素の各 8 連結成分 L_k について、その 8 近傍リング R_k = dilate(L_k, 3x3) & after_fg が
+    # 単一 8 連結成分 (n_r == 2) なら、before_fg の分断・孤立島消滅は数学的に絶対不可能。
+    if area_after * 25 >= area_before * 2:  # >= 8% 残存
+        lost_mask = cv2.subtract(before_fg, after_fg)
+        lost_px = cv2.countNonZero(lost_mask)
+        if lost_px == 0:
+            return reasons, lost_pct, None
+        if lost_px < int(0.88 * sig_comp_px):
+            bx_l, by_l, bw_l, bh_l = cv2.boundingRect(lost_mask)
+            if bw_l > 0 and bh_l > 0:
+                n_l, lbl_l, stats_l, _ = cv2.connectedComponentsWithStats(
+                    lost_mask[by_l : by_l + bh_l, bx_l : bx_l + bw_l],
+                    connectivity=8,
+                    ltype=cv2.CV_16U,
+                )
+                if 1 <= (n_l - 1) <= 16:
+                    h_fg, w_fg = after_fg.shape
+                    all_safe = True
+                    for li in range(1, n_l):
+                        lx = int(stats_l[li, cv2.CC_STAT_LEFT])
+                        ly = int(stats_l[li, cv2.CC_STAT_TOP])
+                        lw = int(stats_l[li, cv2.CC_STAT_WIDTH])
+                        lh = int(stats_l[li, cv2.CC_STAT_HEIGHT])
+                        gx0 = max(0, bx_l + lx - 1)
+                        gy0 = max(0, by_l + ly - 1)
+                        gx1 = min(w_fg, bx_l + lx + lw + 1)
+                        gy1 = min(h_fg, by_l + ly + lh + 1)
+                        lk_patch = np.zeros((gy1 - gy0, gx1 - gx0), dtype=np.uint8)
+                        ox0 = bx_l + lx - gx0
+                        oy0 = by_l + ly - gy0
+                        lk_patch[oy0 : oy0 + lh, ox0 : ox0 + lw] = (
+                            lbl_l[ly : ly + lh, lx : lx + lw] == li
+                        ).astype(np.uint8)
+                        ring = cv2.bitwise_and(
+                            cv2.dilate(lk_patch, _K3_RING),
+                            after_fg[gy0:gy1, gx0:gx1],
+                        )
+                        n_r, _ = cv2.connectedComponents(ring, connectivity=8, ltype=cv2.CV_16U)
+                        if n_r != 2:
+                            all_safe = False
+                            break
+                    if all_safe:
+                        return reasons, lost_pct, None
 
-    valid_b = [i for i in range(1, n_b) if int(stats_b[i, cv2.CC_STAT_AREA]) >= min_comp_px]
+    if breakup_meta is not None and breakup_meta.get("shape") == before_fg.shape and breakup_meta.get("min_comp_px") == min_comp_px:
+        n_b = breakup_meta["n_b"]
+        lbl_b = breakup_meta["lbl_b"]
+        stats_b = breakup_meta["stats_b"]
+        cent_b = breakup_meta["cent_b"]
+        valid_b = breakup_meta["valid_b"]
+    else:
+        bx_f, by_f, bw_f, bh_f = cv2.boundingRect(cv2.bitwise_or(before_fg, after_fg))
+        if bw_f > 0 and bh_f > 0:
+            origin_mm = (origin_mm[0] + bx_f / px_per_mm, origin_mm[1] + by_f / px_per_mm)
+            before_fg = before_fg[by_f : by_f + bh_f, bx_f : bx_f + bw_f]
+            after_fg = after_fg[by_f : by_f + bh_f, bx_f : bx_f + bw_f]
+        if breakup_meta is not None and breakup_meta.get("shape") == before_fg.shape and breakup_meta.get("min_comp_px") == min_comp_px:
+            n_b = breakup_meta["n_b"]
+            lbl_b = breakup_meta["lbl_b"]
+            stats_b = breakup_meta["stats_b"]
+            cent_b = breakup_meta["cent_b"]
+            valid_b = breakup_meta["valid_b"]
+        else:
+            n_b, lbl_b, stats_b, cent_b = cv2.connectedComponentsWithStats(
+                before_fg, connectivity=8, ltype=cv2.CV_16U
+            )
+            valid_b = [i for i in range(1, n_b) if int(stats_b[i, cv2.CC_STAT_AREA]) >= min_comp_px]
+    n_a, lbl_a, stats_a, _ = cv2.connectedComponentsWithStats(
+        after_fg, connectivity=8, ltype=cv2.CV_16U
+    )
     valid_a = [i for i in range(1, n_a) if int(stats_a[i, cv2.CC_STAT_AREA]) >= min_comp_px]
 
     if area_after / area_before < 0.08 or not valid_a:
@@ -215,51 +305,83 @@ def _check_breakup_or_disappearance(
     return reasons, lost_pct, focus
 
 
-def _check_hole_collapse(
-    before_fg: np.ndarray,
-    after_fg: np.ndarray,
-    px_per_mm: float,
-    origin_mm: tuple[float, float],
-) -> tuple[list[str], int, float, float, tuple[float, float] | None]:
-    """(b) 文字内部の閉じた白抜き穴（口・日・歯・療・質・賞等）の閉塞・大幅縮小を検出する。"""
-    reasons: list[str] = []
-    focus: tuple[float, float] | None = None
-
+def _build_before_hole_meta(before_fg: np.ndarray, px_per_mm: float) -> dict[str, Any]:
+    """文字の閉じた白抜き穴構造（before_fg のみ依存・不変）を事前計算してキャッシュ可能にする。"""
     pad = 1
-    row_nz = np.flatnonzero(np.any(before_fg, axis=1))
-    if row_nz.size == 0:
-        return [], 0, 0.0, 0.0, None
-    y0_t, y1_t = int(row_nz[0]), int(row_nz[-1]) + 1
-    col_nz = np.flatnonzero(np.any(before_fg[y0_t:y1_t, :], axis=0))
-    if col_nz.size == 0:
-        return [], 0, 0.0, 0.0, None
-    x0_t, x1_t = int(col_nz[0]), int(col_nz[-1]) + 1
-    b_crop = before_fg[y0_t:y1_t, x0_t:x1_t]
-    a_crop = after_fg[y0_t:y1_t, x0_t:x1_t]
-
-    b_pad = np.pad(b_crop, pad, mode="constant", constant_values=0)
-    a_pad = np.pad(a_crop, pad, mode="constant", constant_values=0)
-
+    x0_t, y0_t, bw_t, bh_t = cv2.boundingRect(before_fg)
+    if bw_t == 0 or bh_t == 0:
+        return {"has_holes": False}
+    b_crop = before_fg[y0_t : y0_t + bh_t, x0_t : x0_t + bw_t]
+    b_pad = cv2.copyMakeBorder(b_crop, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
     n_holes, hole_lbl, hole_stats, hole_cent = cv2.connectedComponentsWithStats(
-        (1 - b_pad).astype(np.uint8), connectivity=4
+        cv2.bitwise_xor(b_pad, 1), connectivity=4, ltype=cv2.CV_16U
     )
-    # 閉じた穴が 1 つもない文字（外周背景のみ）は即リターン（bincount スキップ）
     if n_holes <= 2:
-        return [], 0, 0.0, 0.0, None
+        return {"has_holes": False}
     ext_label = int(hole_lbl[0, 0])
-
     min_hole_area = max(9, int(round(math.pi * ((0.0225 * px_per_mm) ** 2))))
     max_hole_area = int(round(25.0 * (px_per_mm ** 2)))
-
     valid_holes = [
         hi
         for hi in range(1, n_holes)
         if hi != ext_label and min_hole_area <= int(hole_stats[hi, cv2.CC_STAT_AREA]) <= max_hole_area
     ]
     if not valid_holes:
+        return {"has_holes": False}
+    hole_valid_lut = np.zeros(n_holes, dtype=np.uint8)
+    for hi in valid_holes:
+        hole_valid_lut[hi] = 1
+    hole_lbl_inner = np.ascontiguousarray(hole_lbl[pad : pad + bh_t, pad : pad + bw_t])
+    hole_mask_any = np.ascontiguousarray(hole_valid_lut[hole_lbl_inner])
+    return {
+        "has_holes": True,
+        "x0_t": x0_t,
+        "y0_t": y0_t,
+        "bw_t": bw_t,
+        "bh_t": bh_t,
+        "n_holes": n_holes,
+        "hole_lbl_inner": hole_lbl_inner,
+        "hole_stats": hole_stats,
+        "hole_cent": hole_cent,
+        "valid_holes": valid_holes,
+        "hole_mask_inner": hole_mask_any,
+    }
+
+
+def _check_hole_collapse(
+    before_fg: np.ndarray,
+    after_fg: np.ndarray,
+    px_per_mm: float,
+    origin_mm: tuple[float, float],
+    *,
+    hole_meta: dict[str, Any] | None = None,
+) -> tuple[list[str], int, float, float, tuple[float, float] | None]:
+    """(b) 文字内部の閉じた白抜き穴（口・日・歯・療・質・賞等）の閉塞・大幅縮小を検出する。"""
+    reasons: list[str] = []
+    focus: tuple[float, float] | None = None
+    pad = 1
+
+    meta = hole_meta if hole_meta is not None else _build_before_hole_meta(before_fg, px_per_mm)
+    if not meta["has_holes"]:
         return [], 0, 0.0, 0.0, None
 
-    surviving_arr = np.bincount(hole_lbl[a_pad == 0], minlength=n_holes)
+    x0_t = meta["x0_t"]
+    y0_t = meta["y0_t"]
+    bw_t = meta["bw_t"]
+    bh_t = meta["bh_t"]
+    a_crop = after_fg[y0_t : y0_t + bh_t, x0_t : x0_t + bw_t]
+    # 高速アーリーアウト + 侵入ピクセルのみ bincount（a_pad コピー＆全面スキャンを完全排除！）
+    intruded = cv2.bitwise_and(a_crop, meta["hole_mask_inner"])
+    if cv2.countNonZero(intruded) == 0:
+        return [], 0, 0.0, 0.0, None
+
+    n_holes = meta["n_holes"]
+    hole_lbl_inner = meta["hole_lbl_inner"]
+    hole_stats = meta["hole_stats"]
+    hole_cent = meta["hole_cent"]
+    valid_holes = meta["valid_holes"]
+
+    intruded_arr = np.bincount(hole_lbl_inner[intruded > 0], minlength=n_holes)
 
     collapsed = 0
     shrunk = 0
@@ -269,7 +391,7 @@ def _check_hole_collapse(
 
     for hi in valid_holes:
         h_area = int(hole_stats[hi, cv2.CC_STAT_AREA])
-        surviving = int(surviving_arr[hi])
+        surviving = max(0, h_area - int(intruded_arr[hi]))
         sum_before_hole += h_area
         sum_after_hole += surviving
 
@@ -310,15 +432,29 @@ def _check_stroke_bridging(
     after_fg: np.ndarray,
     px_per_mm: float,
     origin_mm: tuple[float, float],
+    *,
+    breakup_meta: dict[str, Any] | None = None,
 ) -> tuple[int, tuple[float, float] | None]:
     """文字内の独立した画線パーツ同士（例: 三・川・は・に・濁点等）がインキ太りで癒着した箇所数を返す。"""
     min_comp_px = max(8, int(round((0.05 * px_per_mm) ** 2)))
-    n_b, lbl_b, stats_b, _ = cv2.connectedComponentsWithStats(before_fg, connectivity=8)
+    if breakup_meta is not None and breakup_meta.get("shape") == before_fg.shape:
+        # breakup_meta の min_comp_px は bridging より小さいため、valid_b < 2 なら即 0 を返せる
+        if len(breakup_meta.get("valid_b", ())) < 2:
+            return 0, None
+        n_b = breakup_meta["n_b"]
+        lbl_b = breakup_meta["lbl_b"]
+        stats_b = breakup_meta["stats_b"]
+    else:
+        n_b, lbl_b, stats_b, _ = cv2.connectedComponentsWithStats(
+            before_fg, connectivity=8, ltype=cv2.CV_16U
+        )
     valid_b = [i for i in range(1, n_b) if int(stats_b[i, cv2.CC_STAT_AREA]) >= min_comp_px]
     if len(valid_b) < 2:
         return 0, None
 
-    n_a, lbl_a, _, _ = cv2.connectedComponentsWithStats(after_fg, connectivity=4)
+    n_a, lbl_a, _, _ = cv2.connectedComponentsWithStats(
+        after_fg, connectivity=4, ltype=cv2.CV_16U
+    )
     if n_a <= 1:
         return 0, None
 
@@ -527,17 +663,27 @@ def _segment_glyph_boxes_from_raster(
     - 表の枠線・極細長罫線・巨大図形・ヘアライン十字トンボ・バーコード縞を自動除外
     - 同一文字の分離パーツ（偏旁・濁点・半濁点・い/は/に/こ 等）は近接統合
     """
-    row_nz = np.flatnonzero(np.any(fg_bin, axis=1))
-    if row_nz.size == 0:
+    bx_t, by_t, bw_t, bh_t = cv2.boundingRect(fg_bin)
+    if bw_t == 0 or bh_t == 0:
         return []
-    ry0, ry1 = int(row_nz[0]), int(row_nz[-1]) + 1
-    col_nz = np.flatnonzero(np.any(fg_bin[ry0:ry1, :], axis=0))
-    if col_nz.size == 0:
-        return []
-    rx0, rx1 = int(col_nz[0]), int(col_nz[-1]) + 1
+    rx0, ry0, rx1, ry1 = bx_t, by_t, bx_t + bw_t, by_t + bh_t
     fg_crop = np.ascontiguousarray(fg_bin[ry0:ry1, rx0:rx1])
 
-    n, _, stats, _ = cv2.connectedComponentsWithStats(fg_crop, connectivity=8)
+    # 大領域は 2x 縮小 (1200dpi, INTER_AREA で 1px 細線完全保持) で高速連結成分抽出
+    ch_c, cw_c = fg_crop.shape
+    ds_factor = 2 if max(ch_c, cw_c) >= 512 else 1
+    if ds_factor == 2:
+        # 0/255 入力時は *255 コピーを完全スキップ（INTER_AREA で 1px 細線も平均 >= 63 > 0 で完全保持）
+        src_ds = fg_crop if int(cv2.minMaxLoc(fg_crop)[1]) > 1 else (fg_crop * 255)
+        fg_ds = cv2.resize(src_ds, ((cw_c + 1) // 2, (ch_c + 1) // 2), interpolation=cv2.INTER_AREA)
+        _, cc_in = cv2.threshold(fg_ds, 0, 1, cv2.THRESH_BINARY)
+        sx_back = cw_c / float(cc_in.shape[1])
+        sy_back = ch_c / float(cc_in.shape[0])
+    else:
+        cc_in = fg_crop
+        sx_back = sy_back = 1.0
+
+    n, _, stats, _ = cv2.connectedComponentsWithStats(cc_in, connectivity=8, ltype=cv2.CV_16U)
     if n <= 1:
         return []
 
@@ -545,17 +691,36 @@ def _segment_glyph_boxes_from_raster(
     min_px = max(4, int(round(_MIN_GLYPH_MM * px_per_mm)))
     max_px = int(round(_MAX_GLYPH_MM * px_per_mm))
     min_area = max(12, int(round((0.04 * px_per_mm) ** 2)))
+    area_scale = sx_back * sy_back
 
     for i in range(1, n):
-        x = int(stats[i, cv2.CC_STAT_LEFT]) + rx0
-        y = int(stats[i, cv2.CC_STAT_TOP]) + ry0
-        bw = int(stats[i, cv2.CC_STAT_WIDTH])
-        bh = int(stats[i, cv2.CC_STAT_HEIGHT])
-        area = int(stats[i, cv2.CC_STAT_AREA])
+        lx = int(round(int(stats[i, cv2.CC_STAT_LEFT]) * sx_back))
+        ly = int(round(int(stats[i, cv2.CC_STAT_TOP]) * sy_back))
+        bw = max(1, int(round(int(stats[i, cv2.CC_STAT_WIDTH]) * sx_back)))
+        bh = max(1, int(round(int(stats[i, cv2.CC_STAT_HEIGHT]) * sy_back)))
+        area = int(round(int(stats[i, cv2.CC_STAT_AREA]) * area_scale))
         if area < min_area:
             continue
         if max(bw, bh) < min_px or max(bw, bh) > max_px:
             continue
+        # 2x 縮小時は 2400dpi 原画像上のタイト bbox に補正
+        if ds_factor == 2:
+            qx0 = max(0, lx - 2)
+            qy0 = max(0, ly - 2)
+            qx1 = min(cw_c, lx + bw + 2)
+            qy1 = min(ch_c, ly + bh + 2)
+            tbx, tby, tbw, tbh = cv2.boundingRect(fg_crop[qy0:qy1, qx0:qx1])
+            if tbw == 0 or tbh == 0:
+                continue
+            x = qx0 + tbx + rx0
+            y = qy0 + tby + ry0
+            bw, bh = tbw, tbh
+            area = cv2.countNonZero(fg_crop[qy0 + tby : qy0 + tby + tbh, qx0 + tbx : qx0 + tbx + tbw])
+            if area < min_area or max(bw, bh) < min_px or max(bw, bh) > max_px:
+                continue
+        else:
+            x = lx + rx0
+            y = ly + ry0
         w_mm = bw / px_per_mm
         h_mm = bh / px_per_mm
         long_mm = max(w_mm, h_mm)

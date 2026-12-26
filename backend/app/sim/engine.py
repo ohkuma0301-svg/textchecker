@@ -325,25 +325,56 @@ def _simulate_plate_core(
     # --- Step A ---
     if not negative:
         if kx <= 1 and ky <= 1:
-            after_a = work.copy()
+            after_a = work if has_gain else work.copy()
             haze_raw = np.zeros_like(work, dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
         else:
             after_a = _anisotropic_open(work, kx, ky)
             if compute_haze:
-                partial = _anisotropic_open(work, kx_lo, ky_lo)
-                haze_raw = cv2.subtract(partial, after_a)
+                # 1.0x Opening で落ちた領域（dropped）にしか haze は存在しない（100% ビット完全一致高速化）
+                dropped = cv2.subtract(work, after_a)
+                dbx, dby, dbw, dbh = cv2.boundingRect(dropped)
+                if dbw == 0 or dbh == 0:
+                    haze_raw = np.zeros_like(work, dtype=np.uint8)
+                else:
+                    h_w0, w_w0 = work.shape
+                    hp = max(kx_lo, ky_lo) + 2
+                    hy0 = max(0, dby - hp)
+                    hy1 = min(h_w0, dby + dbh + hp)
+                    hx0 = max(0, dbx - hp)
+                    hx1 = min(w_w0, dbx + dbw + hp)
+                    sub_partial = _anisotropic_open(work[hy0:hy1, hx0:hx1], kx_lo, ky_lo)
+                    haze_raw = np.zeros_like(work, dtype=np.uint8)
+                    haze_raw[dby : dby + dbh, dbx : dbx + dbw] = cv2.subtract(
+                        sub_partial[dby - hy0 : dby - hy0 + dbh, dbx - hx0 : dbx - hx0 + dbw],
+                        after_a[dby : dby + dbh, dbx : dbx + dbw],
+                    )
             else:
                 haze_raw = np.empty((0, 0), dtype=np.uint8)
     else:
         white_u8 = cv2.bitwise_not(work)
         if kx <= 1 and ky <= 1:
-            after_a = work.copy()
+            after_a = work if has_gain else work.copy()
             haze_raw = np.zeros_like(work, dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
         else:
             white_after = _anisotropic_open(white_u8, kx, ky)
             if compute_haze:
-                white_partial = _anisotropic_open(white_u8, kx_lo, ky_lo)
-                haze_raw = cv2.subtract(white_partial, white_after)
+                dropped_w = cv2.subtract(white_u8, white_after)
+                dbx, dby, dbw, dbh = cv2.boundingRect(dropped_w)
+                if dbw == 0 or dbh == 0:
+                    haze_raw = np.zeros_like(work, dtype=np.uint8)
+                else:
+                    h_w0, w_w0 = white_u8.shape
+                    hp = max(kx_lo, ky_lo) + 2
+                    hy0 = max(0, dby - hp)
+                    hy1 = min(h_w0, dby + dbh + hp)
+                    hx0 = max(0, dbx - hp)
+                    hx1 = min(w_w0, dbx + dbw + hp)
+                    sub_partial = _anisotropic_open(white_u8[hy0:hy1, hx0:hx1], kx_lo, ky_lo)
+                    haze_raw = np.zeros_like(work, dtype=np.uint8)
+                    haze_raw[dby : dby + dbh, dbx : dbx + dbw] = cv2.subtract(
+                        sub_partial[dby - hy0 : dby - hy0 + dbh, dbx - hx0 : dbx - hx0 + dbw],
+                        white_after[dby : dby + dbh, dbx : dbx + dbw],
+                    )
             else:
                 haze_raw = np.empty((0, 0), dtype=np.uint8)
             after_a = cv2.bitwise_not(white_after)
@@ -353,13 +384,44 @@ def _simulate_plate_core(
     if not has_gain:
         return after_a, haze_raw
 
-    blurred_u8 = cv2.GaussianBlur(
-        after_a,
-        (kx_odd, ky_odd),
-        sigmaX=sigma_x,
-        sigmaY=sigma_y,
-        borderType=cv2.BORDER_REPLICATE,
-    )
+    # 正確な中心合わせ Gaussian ピラミッド (2-lvl: vc=10.0 for sigma>=6.0, 1-lvl: vc=2.0 for sigma>=3.0)
+    h_w, w_w = after_a.shape
+    if sigma_x >= 6.0 and sigma_y >= 6.0 and h_w >= 128 and w_w >= 128:
+        pad_r = (-w_w) & 3
+        pad_b = (-h_w) & 3
+        src_ev = cv2.copyMakeBorder(after_a, 0, pad_b, 0, pad_r, cv2.BORDER_REPLICATE) if (pad_r or pad_b) else after_a
+        eh, ew = src_ev.shape
+        sm1 = cv2.pyrDown(src_ev)
+        sm2 = cv2.pyrDown(sm1)
+        sx4 = math.sqrt(max(0.25, sigma_x * sigma_x - 10.0)) * 0.25
+        sy4 = math.sqrt(max(0.25, sigma_y * sigma_y - 10.0)) * 0.25
+        kx4 = max(3, int(math.ceil(sx4 * 3.2)) * 2 + 1)
+        ky4 = max(3, int(math.ceil(sy4 * 3.2)) * 2 + 1)
+        blur_s2 = cv2.GaussianBlur(sm2, (kx4, ky4), sigmaX=sx4, sigmaY=sy4, borderType=cv2.BORDER_REPLICATE)
+        up1 = cv2.pyrUp(blur_s2, dstsize=(sm1.shape[1], sm1.shape[0]))
+        blur_ev = cv2.pyrUp(up1, dstsize=(ew, eh))
+        blurred_u8 = blur_ev[:h_w, :w_w] if (pad_r or pad_b) else blur_ev
+    elif sigma_x >= 3.0 and sigma_y >= 3.0 and h_w >= 64 and w_w >= 64:
+        pad_r = w_w & 1
+        pad_b = h_w & 1
+        src_ev = cv2.copyMakeBorder(after_a, 0, pad_b, 0, pad_r, cv2.BORDER_REPLICATE) if (pad_r or pad_b) else after_a
+        eh, ew = src_ev.shape
+        small = cv2.pyrDown(src_ev)
+        sx2 = math.sqrt(max(0.25, sigma_x * sigma_x - 2.0)) * 0.5
+        sy2 = math.sqrt(max(0.25, sigma_y * sigma_y - 2.0)) * 0.5
+        kx2 = max(3, int(math.ceil(sx2 * 3.2)) * 2 + 1)
+        ky2 = max(3, int(math.ceil(sy2 * 3.2)) * 2 + 1)
+        blur_s = cv2.GaussianBlur(small, (kx2, ky2), sigmaX=sx2, sigmaY=sy2, borderType=cv2.BORDER_REPLICATE)
+        blur_ev = cv2.pyrUp(blur_s, dstsize=(ew, eh))
+        blurred_u8 = blur_ev[:h_w, :w_w] if (pad_r or pad_b) else blur_ev
+    else:
+        blurred_u8 = cv2.GaussianBlur(
+            after_a,
+            (kx_odd, ky_odd),
+            sigmaX=sigma_x,
+            sigmaY=sigma_y,
+            borderType=cv2.BORDER_REPLICATE,
+        )
 
     # 純2値（0 / 255 のみ）の版は dilate/erode/float32 を完全スキップし SIMD 1 パスでしきい値判定
     if cv2.countNonZero(cv2.inRange(after_a, 1, 254)) == 0:
@@ -398,87 +460,98 @@ def _find_sparse_active_rects(
     before: np.ndarray,
     pad: int,
     bg_val: int,
-    block: int = 128,
+    block: int = 16,
+    out_r: int | None = None,
 ) -> list[tuple[int, int, int, int]] | None:
-    """128×128 粗グリッドで「非均一セルまたは隣接セルと値が異なるセル」の連結外接矩形群を返す。
+    """16×16 高速 AVX2 `cv2.resize(INTER_AREA)` グリッドで非均一・境界セルのみを抽出する。
 
     - 全画素が同一値の内部セル（pad px 近傍まで完全均一）は Opening / GaussianBlur の不動点のため
-      100% ビット完全一致のまま演算スキップできる。
-    - 面積削減率が十分（< 65%）な場合のみ矩形リスト `[(y0, y1, x0, x1), ...]` を返し、そうでなければ None。
+      演算を安全にスキップできる。
+    - 面積削減率が十分（< 85%）な場合のみ矩形リスト `[(y0, y1, x0, x1), ...]` を返し、そうでなければ None。
     """
     h, w = before.shape
-    if h < block * 3 or w < block * 3:
+    if h < block * 4 or w < block * 4:
         return None
 
-    nh = (h + block - 1) // block
-    nw = (w + block - 1) // block
-    cmin = np.empty((nh, nw), dtype=np.uint8)
-    cmax = np.empty((nh, nw), dtype=np.uint8)
+    nh = h // block
+    nw = w // block
+    # ハーフセルを欠落させないため、割り切れる主領域を INTER_AREA 平均し、余り帯があれば常時活性扱い
+    bh_px = nh * block
+    bw_px = nw * block
+    avg = cv2.resize(before[:bh_px, :bw_px], (nw, nh), interpolation=cv2.INTER_AREA)
 
-    bh = h // block
-    bw = w // block
-    if bh > 0 and bw > 0:
-        grid = before[: bh * block, : bw * block].reshape(bh, block, bw, block)
-        cmin[:bh, :bw] = grid.min(axis=(1, 3))
-        cmax[:bh, :bw] = grid.max(axis=(1, 3))
-    if bw < nw and bh > 0:
-        r_strip = before[: bh * block, bw * block :].reshape(bh, block, w - bw * block)
-        cmin[:bh, bw] = r_strip.min(axis=(1, 2))
-        cmax[:bh, bw] = r_strip.max(axis=(1, 2))
-    if bh < nh and bw > 0:
-        b_strip = before[bh * block :, : bw * block].reshape(h - bh * block, bw, block)
-        cmin[bh, :bw] = b_strip.min(axis=(0, 2))
-        cmax[bh, :bw] = b_strip.max(axis=(0, 2))
-    if bh < nh and bw < nw:
-        corner = before[bh * block :, bw * block :]
-        cmin[bh, bw] = corner.min()
-        cmax[bh, bw] = corner.max()
-
-    # セル内変化あり、または隣接セルと値が異なるセルを活性マーク
-    active = cmin != cmax
+    # 非均一セル（0 < avg < 255）または隣接セルと値が異なるセルを活性マーク
+    active = (avg > 0) & (avg < 255)
     if nh > 1:
-        diff_v = (cmin[:-1, :] != cmin[1:, :]) | (cmax[:-1, :] != cmax[1:, :])
+        diff_v = avg[:-1, :] != avg[1:, :]
         active[:-1, :] |= diff_v
         active[1:, :] |= diff_v
     if nw > 1:
-        diff_h = (cmin[:, :-1] != cmin[:, 1:]) | (cmax[:, :-1] != cmax[:, 1:])
+        diff_h = avg[:, :-1] != avg[:, 1:]
         active[:, :-1] |= diff_h
         active[:, 1:] |= diff_h
 
-    # 外周境界は BORDER_CONSTANT=0 の影響を受けるため、bg_val 以外の外周セルも必ず活性扱い
-    active[0, :] |= (cmin[0, :] != bg_val) | (cmax[0, :] != bg_val)
-    active[nh - 1, :] |= (cmin[nh - 1, :] != bg_val) | (cmax[nh - 1, :] != bg_val)
-    active[:, 0] |= (cmin[:, 0] != bg_val) | (cmax[:, 0] != bg_val)
-    active[:, nw - 1] |= (cmin[:, nw - 1] != bg_val) | (cmax[:, nw - 1] != bg_val)
+    # 外周境界は BORDER_CONSTANT=0 の影響を受けるため bg_val 以外の外周セルを活性扱い
+    active[0, :] |= avg[0, :] != bg_val
+    active[nh - 1, :] |= avg[nh - 1, :] != bg_val
+    active[:, 0] |= avg[:, 0] != bg_val
+    active[:, nw - 1] |= avg[:, nw - 1] != bg_val
 
-    # pad px 分だけ粗グリッドを膨張（通常 1 セル）
-    dil_r = max(1, (pad + block - 1) // block)
+    # 端数ストリップを行/列ブロック単位で厳密判定（全行・全列の過剰活性化を回避しつつ 1px も欠落させない）
+    if bw_px < w:
+        active[:, nw - 1] |= np.any(before[:bh_px, bw_px:].reshape(nh, block, w - bw_px) != bg_val, axis=(1, 2))
+    if bh_px < h:
+        active[nh - 1, :] |= np.any(before[bh_px:, :bw_px].reshape(h - bh_px, nw, block) != bg_val, axis=(0, 2))
+        if bw_px < w and np.any(before[bh_px:, bw_px:] != bg_val):
+            active[nh - 1, nw - 1] = True
+
+    if not np.any(active):
+        return []
+
+    eff_out_r = pad if out_r is None else max(1, int(out_r))
+    dil_r = max(1, (eff_out_r + block - 1) // block)
     k = dil_r * 2 + 1
     active_u8 = cv2.dilate(active.astype(np.uint8), np.ones((k, k), dtype=np.uint8))
 
-    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(active_u8, connectivity=8)
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(active_u8, connectivity=8, ltype=cv2.CV_16U)
     if n_cc <= 1:
         return []
 
     rects: list[tuple[int, int, int, int]] = []
-    total_area = 0
     for i in range(1, n_cc):
         gx0 = int(stats[i, cv2.CC_STAT_LEFT])
         gy0 = int(stats[i, cv2.CC_STAT_TOP])
         gw = int(stats[i, cv2.CC_STAT_WIDTH])
         gh = int(stats[i, cv2.CC_STAT_HEIGHT])
         y0 = gy0 * block
-        y1 = min(h, (gy0 + gh) * block)
+        y1 = h if (gy0 + gh >= nh) else min(h, (gy0 + gh) * block)
         x0 = gx0 * block
-        x1 = min(w, (gx0 + gw) * block)
-        py0 = max(0, y0 - pad)
-        py1 = min(h, y1 + pad)
-        px0 = max(0, x0 - pad)
-        px1 = min(w, x1 + pad)
-        total_area += (py1 - py0) * (px1 - px0)
+        x1 = w if (gx0 + gw >= nw) else min(w, (gx0 + gw) * block)
         rects.append((y0, y1, x0, x1))
 
-    if total_area >= int(0.68 * h * w):
+    # パディング込み面積が減少するペアのみ貪欲マージ（過剰結合による空白領域演算を回避）
+    def _parea(r: tuple[int, int, int, int]) -> int:
+        return (min(h, r[1] + pad) - max(0, r[0] - pad)) * (min(w, r[3] + pad) - max(0, r[2] - pad))
+
+    merged = True
+    while merged and len(rects) > 1:
+        merged = False
+        i = 0
+        while i < len(rects):
+            j = i + 1
+            while j < len(rects):
+                ra, rb = rects[i], rects[j]
+                u = (min(ra[0], rb[0]), max(ra[1], rb[1]), min(ra[2], rb[2]), max(ra[3], rb[3]))
+                if _parea(u) <= _parea(ra) + _parea(rb):
+                    rects[i] = u
+                    rects.pop(j)
+                    merged = True
+                else:
+                    j += 1
+            i += 1
+
+    total_area = sum(_parea(r) for r in rects)
+    if total_area >= int(0.85 * h * w):
         return None
     return rects
 
@@ -566,8 +639,9 @@ def simulate_plate_coverage(
     bg_val = 0 if not negative else 255
     pad_a = max(kx, ky)
     pad = pad_a + max(kx_odd // 2, ky_odd // 2, rx, ry) + 4
+    out_r = max(kx, ky, rx, ry) + 2
 
-    sparse_rects = _find_sparse_active_rects(before, pad, bg_val, block=128)
+    sparse_rects = _find_sparse_active_rects(before, pad, bg_val, block=16, out_r=out_r)
     if sparse_rects is not None:
         after_u8 = before.copy()
         haze_u8 = np.zeros((h, w), dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
@@ -682,7 +756,7 @@ def compute_plate_haze(
     h, w = before.shape
     bg_val = 0 if not negative else 255
     pad = max(kx, ky) + 4
-    sparse_rects = _find_sparse_active_rects(before, pad, bg_val, block=128)
+    sparse_rects = _find_sparse_active_rects(before, pad, bg_val, block=16)
     if sparse_rects is not None:
         haze_u8 = np.zeros((h, w), dtype=np.uint8)
         for y0, y1, x0, x1 in sparse_rects:

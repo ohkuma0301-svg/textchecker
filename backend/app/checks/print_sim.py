@@ -35,6 +35,7 @@ from ..text_layout import GlyphCandidate
 from .base import CheckContext, CheckPlugin, ParamSpec
 from .print_sim_metrics import (
     _GlyphSimBundle,
+    _build_before_hole_meta,
     _check_breakup_or_disappearance,
     _check_hole_collapse,
     _check_stroke_bridging,
@@ -152,19 +153,27 @@ class PrintSimCheck(CheckPlugin):
                 )
                 cov_map = {k: v for k, v in raw_low.before_crops.items() if v is not None}
 
-            reg_mask: np.ndarray | None = None
-            valid_covs = [arr for arr in cov_map.values() if arr is not None and arr.size > 0]
-            if len(valid_covs) >= 4:
-                ref_shape = valid_covs[0].shape
-                stack_cnt = np.zeros(ref_shape, dtype=np.uint8)
-                for arr in valid_covs:
-                    if arr.shape == ref_shape:
-                        _, m200 = cv2.threshold(arr, 199, 1, cv2.THRESH_BINARY)
-                        cv2.add(stack_cnt, m200, dst=stack_cnt)
-                reg_mask = stack_cnt >= 4
-
             neg_boxes = _page_neg_boxes(pg.index, negative_regions)
             norm_neg, _ = _normalize_neg_and_params(params, neg_boxes)
+
+            # reg_mask はアクティブタイルキャッシュミス時のみ遅延構築（W7 再検査で 5 回分の全面 threshold を回避）
+            reg_mask_built = False
+            reg_mask: np.ndarray | None = None
+
+            def _get_reg_mask() -> np.ndarray | None:
+                nonlocal reg_mask_built, reg_mask
+                if not reg_mask_built:
+                    reg_mask_built = True
+                    valid_covs = [arr for arr in cov_map.values() if arr is not None and arr.size > 0]
+                    if len(valid_covs) >= 4:
+                        ref_shape = valid_covs[0].shape
+                        stack_cnt = np.zeros(ref_shape, dtype=np.uint8)
+                        for arr in valid_covs:
+                            if arr.shape == ref_shape:
+                                _, m200 = cv2.threshold(arr, 199, 1, cv2.THRESH_BINARY)
+                                cv2.add(stack_cnt, m200, dst=stack_cnt)
+                        reg_mask = stack_cnt >= 4
+                return reg_mask
 
             coord_to_plates: dict[tuple[int, int], list[str]] = {}
             has_base_covs = pg.index in base_plate_covs
@@ -178,10 +187,10 @@ class PrintSimCheck(CheckPlugin):
                     if cached_at is not None:
                         coords = cached_at
                     else:
-                        coords = _find_active_world_tiles(cov, pg.width_mm, pg.height_mm, reg_mask, neg_boxes)
+                        coords = _find_active_world_tiles(cov, pg.width_mm, pg.height_mm, _get_reg_mask(), neg_boxes)
                         tile_cache.put_active_tiles(at_key, coords)
                 else:
-                    coords = _find_active_world_tiles(cov, pg.width_mm, pg.height_mm, reg_mask, neg_boxes)
+                    coords = _find_active_world_tiles(cov, pg.width_mm, pg.height_mm, _get_reg_mask(), neg_boxes)
                 for tx, ty in coords:
                     coord_to_plates.setdefault((tx, ty), []).append(pname)
 
@@ -233,9 +242,98 @@ class PrintSimCheck(CheckPlugin):
             page_base_covs = base_plate_covs.get(page_idx)
             raw_tiles_map: dict[tuple, Any] = {}
             sim_map: dict[tuple[tuple, str], PlateTileSlice | None] = {}
+            target_set_for_page = set(plates_to_check)
+
+            # デスクトップモード時は 8 プロセス永続ワーカープールで全タイル完全並列判定
+            job_id_shared = ctx.shared.get("job_id")
+            if (
+                job_id_shared
+                and os.environ.get("TC_DESKTOP_MODE") == "1"
+                and is_mupdf_spot_available()
+                and len(jobs_here) >= 2
+            ):
+                from ..sim.worker_pool import get_worker_pool, is_worker_pool_enabled
+
+                if is_worker_pool_enabled():
+                    pool = get_worker_pool()
+                    if pool is not None:
+                        try:
+                            raw_items = pool.run_check(
+                                job_id=str(job_id_shared),
+                                pdf_path=pdf_path,
+                                page_idx=page_idx,
+                                page_w_mm=pg.width_mm,
+                                page_h_mm=pg.height_mm,
+                                coord_to_plates=coord_to_plates,
+                                params=params,
+                                neg_boxes=neg_boxes,
+                                negative_regions=negative_regions,
+                                target_plates=plates_to_check,
+                                known_spots=known_spots,
+                                base_plate_covs=page_base_covs,
+                            )
+                            # 重複排除して Finding 化
+                            dummy_arr = np.empty((0, 0), dtype=np.uint8)
+                            by_tile: dict[tuple[tuple, str], list[_GlyphSimBundle]] = {}
+                            for it in raw_items:
+                                pname_i = it["plate_name"]
+                                bx0, by0, bx1, by1 = it["bbox"]
+                                cx_i = (bx0 + bx1) * 0.5
+                                cy_i = (by0 + by1) * 0.5
+                                if any(
+                                    sp == page_idx and sn == pname_i and abs(sx - cx_i) < 0.25 and abs(sy - cy_i) < 0.25
+                                    for sp, sn, sx, sy in seen_centers
+                                ):
+                                    continue
+                                seen_centers.append((page_idx, pname_i, cx_i, cy_i))
+                                gc = GlyphCandidate(
+                                    id=0,
+                                    page=page_idx,
+                                    object_ids=[],
+                                    bbox=it["bbox"],
+                                    ink_signature=((pname_i, 100),),
+                                    ring_count=1,
+                                    vertex_count=4,
+                                    fill_area_ratio=0.5,
+                                )
+                                by_tile.setdefault((it["tile_bbox"], pname_i), []).append(
+                                    _GlyphSimBundle(
+                                        glyph=gc,
+                                        negative=bool(it["negative"]),
+                                        eff_dpi=SIM_DPI,
+                                        origin_mm=(bx0, by0),
+                                        letter_before=dummy_arr,
+                                        letter_after=dummy_arr,
+                                        plate_name=pname_i,
+                                        reasons_a=it["reasons_a"],
+                                        reasons_b=it["reasons_b"],
+                                        focus_point=it["focus_point"],
+                                        max_hole_shrink_pct=it["max_hole_shrink_pct"],
+                                        total_hole_shrink_pct=it["total_hole_shrink_pct"],
+                                        collapsed_holes=it["collapsed_holes"],
+                                        lost_area_pct=it["lost_area_pct"],
+                                        bridged_strokes=it["bridged_strokes"],
+                                    )
+                                )
+                            for (tbbox, pname_i), blist in by_tile.items():
+                                _emit_line_findings(
+                                    page_idx=page_idx,
+                                    plate_label=pname_i,
+                                    line_bbox=tbbox,
+                                    bundles=blist,
+                                    ocr_ng_reason=None,
+                                    ocr_extra={},
+                                    severe_crushing_is_ng=True,
+                                    check_id=self.id,
+                                    findings=findings,
+                                )
+                            done_steps += sum(len(v) for v in coord_to_plates.values())
+                            continue
+                        except Exception:  # noqa: BLE001
+                            pass
 
             if is_mupdf_spot_available() and len(jobs_here) > 1:
-                sim_workers = min(6, max(1, (os.cpu_count() or 4) - 1))
+                sim_workers = min(8, max(1, (os.cpu_count() or 4) - 1))
                 pending_futs: list[tuple[tuple[tuple, str], Any]] = []
                 with cv2_single_thread_pool_guard(1):
                     with ThreadPoolExecutor(max_workers=sim_workers) as sim_pool:
@@ -256,19 +354,38 @@ class PrintSimCheck(CheckPlugin):
                                     )
                                     pending_futs.append(((rkey_s, pname_s), fut_s))
 
+                        # 対象版のみ 2x2 スーパータイル単位で抽出しつつシミュレーションとパイプライン並列化
+                        missing_groups: dict[tuple[int, int], list[tuple]] = {}
                         for j in jobs_here:
-                            ctx.check_cancelled()
-                            tx_j, ty_j, x0_j, y0_j, x1_j, y1_j, lneg_j, rkey_j = j
+                            tx_j, ty_j, _, _, _, _, lneg_j, rkey_j = j
                             rt_j = tile_cache.get_raw(rkey_j)
-                            if rt_j is None:
-                                rt_j = _extract_raw_rect_tile(
-                                    pdf_path, page_idx, pg.width_mm, pg.height_mm,
-                                    x0_j, y0_j, x1_j, y1_j, SIM_DPI, known_spots,
-                                    base_plate_covs=page_base_covs,
-                                )
-                                tile_cache.put_raw(rkey_j, rt_j)
-                            raw_tiles_map[rkey_j] = rt_j
-                            _submit_tile_sims(tx_j, ty_j, rt_j, lneg_j, rkey_j)
+                            if rt_j is not None and (
+                                rt_j.extracted_plates is None
+                                or target_set_for_page.issubset(rt_j.extracted_plates)
+                            ):
+                                raw_tiles_map[rkey_j] = rt_j
+                                _submit_tile_sims(tx_j, ty_j, rt_j, lneg_j, rkey_j)
+                            else:
+                                missing_groups.setdefault((tx_j // 2, ty_j // 2), []).append(j)
+
+                        for grp in missing_groups.values():
+                            ctx.check_cancelled()
+                            grp_map = _ensure_exact_raw_tiles(
+                                pdf_path=pdf_path,
+                                page_idx=page_idx,
+                                page_w_mm=pg.width_mm,
+                                page_h_mm=pg.height_mm,
+                                tile_jobs=grp,
+                                known_spots=known_spots,
+                                use_gs=use_gs,
+                                tile_cache=tile_cache,
+                                base_plate_covs=page_base_covs,
+                                target_plates=target_set_for_page,
+                            )
+                            raw_tiles_map.update(grp_map)
+                            for j in grp:
+                                tx_j, ty_j, _, _, _, _, lneg_j, rkey_j = j
+                                _submit_tile_sims(tx_j, ty_j, grp_map[rkey_j], lneg_j, rkey_j)
 
                         for k_s, fut_s in pending_futs:
                             sim_map[k_s] = fut_s.result()
@@ -284,6 +401,7 @@ class PrintSimCheck(CheckPlugin):
                     use_gs=use_gs,
                     tile_cache=tile_cache,
                     base_plate_covs=page_base_covs,
+                    target_plates=target_set_for_page,
                 )
                 ctx.check_cancelled()
 
@@ -382,18 +500,25 @@ class PrintSimCheck(CheckPlugin):
                         _, b_tight = cv2.threshold(stitched_b[gy0:gy1, gx0:gx1], 127, 1, cv2.THRESH_BINARY)
                         _, a_crop_bin = cv2.threshold(stitched_a[cy0_p:cy1_p, cx0_p:cx1_p], 127, 1, cv2.THRESH_BINARY)
                         b_sub[gy0 - cy0_p : gy1 - cy0_p, gx0 - cx0_p : gx1 - cx0_p] = b_tight
-                        reach_mask = cv2.dilate(b_sub, reach_kernel)
-                        a_sub = cv2.bitwise_and(a_crop_bin, reach_mask)
+                        _, b_full_crop = cv2.threshold(stitched_b[cy0_p:cy1_p, cx0_p:cx1_p], 127, 1, cv2.THRESH_BINARY)
+                        has_neighbor = cv2.countNonZero(b_full_crop) != cv2.countNonZero(b_tight)
+                        a_sub = cv2.bitwise_and(a_crop_bin, cv2.dilate(b_sub, reach_kernel)) if has_neighbor else a_crop_bin
                     else:
                         assert before_bin is not None and after_bin is not None
                         b_tight = before_bin[gy0:gy1, gx0:gx1]
                         b_sub[gy0 - cy0_p : gy1 - cy0_p, gx0 - cx0_p : gx1 - cx0_p] = b_tight
-                        reach_mask = cv2.dilate(b_sub, reach_kernel)
-                        a_sub = cv2.bitwise_and(after_bin[cy0_p:cy1_p, cx0_p:cx1_p], reach_mask)
+                        has_neighbor = cv2.countNonZero(before_bin[cy0_p:cy1_p, cx0_p:cx1_p]) != cv2.countNonZero(b_tight)
+                        a_crop_bin = after_bin[cy0_p:cy1_p, cx0_p:cx1_p]
+                        a_sub = cv2.bitwise_and(a_crop_bin, cv2.dilate(b_sub, reach_kernel)) if has_neighbor else a_crop_bin
                     has_loss = cv2.countNonZero(cv2.subtract(b_sub, a_sub)) > 0
                     has_gain = cv2.countNonZero(cv2.subtract(a_sub, b_sub)) > 0
                     if not has_loss and not has_gain:
                         continue
+
+                    gmeta_key = (gb_key, gx0, gy0, gx1, gy1)
+                    gmeta = tile_cache.get_glyph_meta(gmeta_key)
+                    if gmeta is None:
+                        gmeta = {}
 
                     orig_mm = (ex0 + cx0_p / px_per_mm, ey0 + cy0_p / px_per_mm)
                     if has_loss:
@@ -404,8 +529,13 @@ class PrintSimCheck(CheckPlugin):
                         reasons_a, lost_pct, focus_a = [], 0.0, None
 
                     if has_gain:
+                        h_meta = gmeta.get("hole")
+                        if h_meta is None:
+                            h_meta = _build_before_hole_meta(b_sub, px_per_mm)
+                            gmeta["hole"] = h_meta
+                            tile_cache.put_glyph_meta(gmeta_key, gmeta)
                         reasons_b, collapsed_holes, max_shrink_pct, total_shrink_pct, focus_b = _check_hole_collapse(
-                            b_sub, a_sub, px_per_mm, orig_mm
+                            b_sub, a_sub, px_per_mm, orig_mm, hole_meta=h_meta
                         )
                     else:
                         reasons_b, collapsed_holes, max_shrink_pct, total_shrink_pct, focus_b = [], 0, 0.0, 0.0, None
@@ -522,7 +652,7 @@ class PrintSimCheck(CheckPlugin):
                 return tile_bundles
 
             if len(work_items) > 1:
-                workers = min(6, os.cpu_count() or 4, len(work_items))
+                workers = min(8, os.cpu_count() or 4, len(work_items))
                 with cv2_single_thread_pool_guard(1):
                     with ThreadPoolExecutor(max_workers=workers) as pool:
                         eval_results = list(pool.map(_eval_one_tile_plate, work_items))

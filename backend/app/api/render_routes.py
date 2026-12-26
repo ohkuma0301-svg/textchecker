@@ -9,7 +9,7 @@ import anyio
 import cv2
 import numpy as np
 import pymupdf
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -47,6 +47,26 @@ from .job_store import (
 )
 
 
+def _sim_params_dep(
+    min_line_v_mm: float = Query(0.05),
+    min_line_h_mm: float = Query(0.05),
+    min_knockout_v_mm: float = Query(0.08),
+    min_knockout_h_mm: float = Query(0.08),
+    gain_v_mm: float = Query(0.015),
+    gain_h_mm: float = Query(0.015),
+    bleed_strength: float = Query(0.35),
+):
+    return build_sim_params(
+        min_line_v_mm,
+        min_line_h_mm,
+        min_knockout_v_mm,
+        min_knockout_h_mm,
+        gain_v_mm,
+        gain_h_mm,
+        bleed_strength,
+    )
+
+
 class RegistrationAnalyzeRequest(BaseModel):
     shifts: dict[str, tuple[float, float]] = Field(default_factory=dict)
     enabled_plates: list[str] | None = None
@@ -65,7 +85,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         return job, job.doc.pages[page_idx]
 
     @router.post("/api/jobs/{job_id}/pages/{page_idx}/registration/analyze")
-    def analyze_registration(
+    async def analyze_registration(
         job_id: str,
         page_idx: int,
         req: RegistrationAnalyzeRequest,
@@ -92,6 +112,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
             enabled_plates=req.enabled_plates,
             min_gap_mm=req.min_gap_mm,
             reg_cache=job.reg_cache,
+            job_id=job.id,
         )
 
     @router.get("/api/jobs/{job_id}/pages/{page_idx}/registration/overlay")
@@ -124,7 +145,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
     ) -> Response:
         """高解像度 24mm タイル単位の白フチ強調透過 PNG を返す。"""
         job, _ = _require_job_page(job_id, page_idx)
-        png = get_reg_tile_overlay_png(job.reg_cache, key, tx, ty)
+        png = get_reg_tile_overlay_png(job.reg_cache, key, tx, ty, job_id=job.id)
         if png is None:
             png = encode_reg_gap_overlay_png(np.zeros((16, 16), dtype=np.uint8))
         return Response(
@@ -242,13 +263,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         x1: float = Query(...),
         y1: float = Query(...),
         mode: Literal["before", "after", "diff"] = Query("after"),
-        min_line_v_mm: float = Query(0.05),
-        min_line_h_mm: float = Query(0.05),
-        min_knockout_v_mm: float = Query(0.08),
-        min_knockout_h_mm: float = Query(0.08),
-        gain_v_mm: float = Query(0.015),
-        gain_h_mm: float = Query(0.015),
-        bleed_strength: float = Query(0.35),
+        sim_params=Depends(_sim_params_dep),
         neg_boxes: str | None = Query(None, description="JSON 配列 [[x0,y0,x1,y1], ...]"),
         plates: str | None = Query(None, description="カンマ区切りの版名。省略時は全版"),
         sim_plates: str | None = Query(None, description="シミュレーション対象の版名（カンマ区切り）。省略時は全版"),
@@ -274,10 +289,6 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
                 pix = src[page_idx].get_pixmap(clip=clip, dpi=dpi, alpha=False)
                 return Response(content=pix.tobytes("png"), media_type="image/png")
 
-        sim_params = build_sim_params(
-            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
-            gain_v_mm, gain_h_mm, bleed_strength,
-        )
         parsed_neg = parse_neg_boxes(neg_boxes)
 
         out_rgb, used_dpi, is_overview = render_viewport_sim(
@@ -359,23 +370,13 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         plates: str | None = Query(None),
         sim_plates: str | None = Query(None),
         mono: bool = Query(False),
-        min_line_v_mm: float = Query(0.05),
-        min_line_h_mm: float = Query(0.05),
-        min_knockout_v_mm: float = Query(0.08),
-        min_knockout_h_mm: float = Query(0.08),
-        gain_v_mm: float = Query(0.015),
-        gain_h_mm: float = Query(0.015),
-        bleed_strength: float = Query(0.35),
+        sim_params=Depends(_sim_params_dep),
         neg_boxes: str | None = Query(None),
     ) -> Response:
         """広域プレビュー用の事前シミュレート版／差分／透過差分マーク PNG を返す。"""
         job, pg = _require_job_page(job_id, page_idx)
         covs = ensure_base_plates(job, page_idx)
 
-        sim_params = build_sim_params(
-            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
-            gain_v_mm, gain_h_mm, bleed_strength,
-        )
         parsed_neg = parse_neg_boxes(neg_boxes)
         enabled_list = parse_plate_list(plates)
         sim_list = parse_plate_list(sim_plates)
@@ -439,13 +440,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         page_idx: int,
         tiles: str = Query(..., description="カンマ区切りの tx_ty 座標一覧（例: 3_5,4_5）"),
         mode: Literal["before", "after", "diff", "diff_marks"] = Query("after"),
-        min_line_v_mm: float = Query(0.05),
-        min_line_h_mm: float = Query(0.05),
-        min_knockout_v_mm: float = Query(0.08),
-        min_knockout_h_mm: float = Query(0.08),
-        gain_v_mm: float = Query(0.015),
-        gain_h_mm: float = Query(0.015),
-        bleed_strength: float = Query(0.35),
+        sim_params=Depends(_sim_params_dep),
         neg_boxes: str | None = Query(None),
         sim_plates: str | None = Query(None),
         before_dpi: int = Query(1200, ge=300, le=2400),
@@ -465,10 +460,6 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
             except ValueError:
                 continue
 
-        sim_params = build_sim_params(
-            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
-            gain_v_mm, gain_h_mm, bleed_strength,
-        )
         parsed_neg = parse_neg_boxes(neg_boxes)
         target_sim_plates = parse_plate_list(sim_plates)
 
@@ -512,13 +503,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         before_dpi: int = Query(1200, ge=300, le=2400),
         max_px: int = Query(1536, ge=256, le=2400),
         force: bool = Query(False),
-        min_line_v_mm: float = Query(0.05),
-        min_line_h_mm: float = Query(0.05),
-        min_knockout_v_mm: float = Query(0.08),
-        min_knockout_h_mm: float = Query(0.08),
-        gain_v_mm: float = Query(0.015),
-        gain_h_mm: float = Query(0.015),
-        bleed_strength: float = Query(0.35),
+        sim_params=Depends(_sim_params_dep),
         neg_boxes: str | None = Query(None),
         sim_plates: str | None = Query(None),
     ) -> Response:
@@ -540,10 +525,6 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         if not layer_set:
             layer_set = {"before"}
 
-        sim_params = build_sim_params(
-            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
-            gain_v_mm, gain_h_mm, bleed_strength,
-        )
         parsed_neg = parse_neg_boxes(neg_boxes)
         target_sim_plates = parse_plate_list(sim_plates)
 
@@ -571,6 +552,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
                     force=force,
                     progress_cb=_on_tile_progress,
                     base_plate_covs=job.base_plate_covs.get(page_idx),
+                    job_id=job.id,
                 )
             )
             with job.progress_lock:
@@ -596,13 +578,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         sim_plates: str | None = Query(None),
         mono: bool = Query(False),
         max_px: int = Query(1536, ge=256, le=2400),
-        min_line_v_mm: float = Query(0.05),
-        min_line_h_mm: float = Query(0.05),
-        min_knockout_v_mm: float = Query(0.08),
-        min_knockout_h_mm: float = Query(0.08),
-        gain_v_mm: float = Query(0.015),
-        gain_h_mm: float = Query(0.015),
-        bleed_strength: float = Query(0.35),
+        sim_params=Depends(_sim_params_dep),
         neg_boxes: str | None = Query(None),
     ) -> Response:
         """キャッシュ済み 24mm ワールドタイル (tx, ty) の 1 版または差分／透過差分マーク PNG を返す。"""
@@ -619,10 +595,6 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
                 headers={"Cache-Control": "public, max-age=3600"},
             )
 
-        sim_params = build_sim_params(
-            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
-            gain_v_mm, gain_h_mm, bleed_strength,
-        )
         parsed_neg = parse_neg_boxes(neg_boxes)
         target_sim_plates = parse_plate_list(sim_plates)
 
@@ -661,13 +633,7 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         x1: float = Query(...),
         y1: float = Query(...),
         mode: Literal["before", "after", "diff"] = Query("after"),
-        min_line_v_mm: float = Query(0.05),
-        min_line_h_mm: float = Query(0.05),
-        min_knockout_v_mm: float = Query(0.08),
-        min_knockout_h_mm: float = Query(0.08),
-        gain_v_mm: float = Query(0.015),
-        gain_h_mm: float = Query(0.015),
-        bleed_strength: float = Query(0.35),
+        sim_params=Depends(_sim_params_dep),
         neg_boxes: str | None = Query(None),
         sim_plates: str | None = Query(None, description="シミュレーション対象の版名（カンマ区切り）。省略時は全版"),
         max_px: int = Query(1600, ge=256, le=2400),
@@ -679,10 +645,6 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         cx1 = max(cx0 + 0.2, min(pg.width_mm, x1))
         cy1 = max(cy0 + 0.2, min(pg.height_mm, y1))
 
-        sim_params = build_sim_params(
-            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
-            gain_v_mm, gain_h_mm, bleed_strength,
-        )
         parsed_neg = parse_neg_boxes(neg_boxes)
         target_sim_plates = parse_plate_list(sim_plates)
 
