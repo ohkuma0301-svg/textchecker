@@ -70,11 +70,52 @@ export function useViewport({
   const pendingPanRef = useRef<{ panX: number; panY: number } | null>(null);
   const wheelRafRef = useRef<number | null>(null);
   const pendingWheelRef = useRef<{ factor: number; mx: number; my: number } | null>(null);
+  const tweenRafRef = useRef<number | null>(null);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+
+  const cancelTween = useCallback(() => {
+    if (tweenRafRef.current !== null) {
+      window.cancelAnimationFrame(tweenRafRef.current);
+      tweenRafRef.current = null;
+    }
+  }, []);
+
+  const transitionViewTo = useCallback(
+    (target: { scale: number; panX: number; panY: number }, smooth: boolean) => {
+      cancelTween();
+      setAnimateView(false);
+      if (!smooth) {
+        setView(target);
+        return;
+      }
+      const start = { ...viewRef.current };
+      const t0 = performance.now();
+      const durationMs = 175;
+      const step = (now: number) => {
+        const u = Math.min(1, (now - t0) / durationMs);
+        const ease = 1 - Math.pow(1 - u, 3);
+        setView({
+          scale: start.scale + (target.scale - start.scale) * ease,
+          panX: start.panX + (target.panX - start.panX) * ease,
+          panY: start.panY + (target.panY - start.panY) * ease,
+        });
+        if (u < 1) {
+          tweenRafRef.current = window.requestAnimationFrame(step);
+        } else {
+          tweenRafRef.current = null;
+        }
+      };
+      tweenRafRef.current = window.requestAnimationFrame(step);
+    },
+    [cancelTween]
+  );
 
   useEffect(() => {
     return () => {
       if (panRafRef.current !== null) window.cancelAnimationFrame(panRafRef.current);
       if (wheelRafRef.current !== null) window.cancelAnimationFrame(wheelRafRef.current);
+      if (tweenRafRef.current !== null) window.cancelAnimationFrame(tweenRafRef.current);
     };
   }, []);
 
@@ -92,27 +133,30 @@ export function useViewport({
       const docH = pg.height_mm * BASE_PX_PER_MM;
       const pad = 32;
       const s = clamp(Math.min((sw - pad * 2) / docW, (sh - pad * 2) / docH), MIN_SCALE, MAX_SCALE);
-      setAnimateView(smooth);
-      setView({ scale: s, panX: (sw - docW * s) / 2, panY: (sh - docH * s) / 2 });
+      transitionViewTo({ scale: s, panX: (sw - docW * s) / 2, panY: (sh - docH * s) / 2 }, smooth);
     },
-    [currentPage]
+    [currentPage, transitionViewTo]
   );
 
   const handleFitView = useCallback(() => fitToStage(null, true), [fitToStage]);
 
-  const zoomByFactor = useCallback((factor: number) => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    const cx = stage.clientWidth / 2;
-    const cy = stage.clientHeight / 2;
-    setAnimateView(true);
-    setView((prev) => {
+  const zoomByFactor = useCallback(
+    (factor: number) => {
+      const stage = stageRef.current;
+      if (!stage) return;
+      const cx = stage.clientWidth / 2;
+      const cy = stage.clientHeight / 2;
+      const prev = viewRef.current;
       const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
       const docX = (cx - prev.panX) / prev.scale;
       const docY = (cy - prev.panY) / prev.scale;
-      return { scale: nextScale, panX: cx - docX * nextScale, panY: cy - docY * nextScale };
-    });
-  }, []);
+      transitionViewTo(
+        { scale: nextScale, panX: cx - docX * nextScale, panY: cy - docY * nextScale },
+        true
+      );
+    },
+    [transitionViewTo]
+  );
 
   const handleZoomOut = useCallback(() => zoomByFactor(1 / 1.35), [zoomByFactor]);
   const handleZoomIn = useCallback(() => zoomByFactor(1.35), [zoomByFactor]);
@@ -137,38 +181,45 @@ export function useViewport({
         MIN_SCALE,
         Math.min(12.0, MAX_SCALE)
       );
-      setAnimateView(true);
-      setView({
-        scale: targetScale,
-        panX: sw * 0.5 - cx * BASE_PX_PER_MM * targetScale,
-        panY: sh * 0.5 - cy * BASE_PX_PER_MM * targetScale,
-      });
+      transitionViewTo(
+        {
+          scale: targetScale,
+          panX: sw * 0.5 - cx * BASE_PX_PER_MM * targetScale,
+          panY: sh * 0.5 - cy * BASE_PX_PER_MM * targetScale,
+        },
+        true
+      );
     },
-    [job, pageIdx, setPageIdx, setSelectedFindingId]
+    [job, pageIdx, setPageIdx, setSelectedFindingId, transitionViewTo]
   );
 
-  const focusBox = useCallback((bbox: [number, number, number, number]) => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    const sw = stage.clientWidth;
-    const sh = stage.clientHeight;
-    const [x0, y0, x1, y1] = bbox;
-    const cx = (x0 + x1) * 0.5;
-    const cy = (y0 + y1) * 0.5;
-    const boxW = Math.max(x1 - x0, 5.0) * 2.2;
-    const boxH = Math.max(y1 - y0, 5.0) * 2.2;
-    const targetScale = clamp(
-      Math.min(sw / (boxW * BASE_PX_PER_MM), sh / (boxH * BASE_PX_PER_MM)),
-      MIN_SCALE,
-      MAX_SCALE
-    );
-    setAnimateView(true);
-    setView({
-      scale: targetScale,
-      panX: sw * 0.5 - cx * BASE_PX_PER_MM * targetScale,
-      panY: sh * 0.5 - cy * BASE_PX_PER_MM * targetScale,
-    });
-  }, []);
+  const focusBox = useCallback(
+    (bbox: [number, number, number, number]) => {
+      const stage = stageRef.current;
+      if (!stage) return;
+      const sw = stage.clientWidth;
+      const sh = stage.clientHeight;
+      const [x0, y0, x1, y1] = bbox;
+      const cx = (x0 + x1) * 0.5;
+      const cy = (y0 + y1) * 0.5;
+      const boxW = Math.max(x1 - x0, 5.0) * 2.2;
+      const boxH = Math.max(y1 - y0, 5.0) * 2.2;
+      const targetScale = clamp(
+        Math.min(sw / (boxW * BASE_PX_PER_MM), sh / (boxH * BASE_PX_PER_MM)),
+        MIN_SCALE,
+        MAX_SCALE
+      );
+      transitionViewTo(
+        {
+          scale: targetScale,
+          panX: sw * 0.5 - cx * BASE_PX_PER_MM * targetScale,
+          panY: sh * 0.5 - cy * BASE_PX_PER_MM * targetScale,
+        },
+        true
+      );
+    },
+    [transitionViewTo]
+  );
 
   // マウスホイール: カーソル位置中心ズーム（rAF コアレスで高速スクロール時も 60/120fps を維持）
   useEffect(() => {
@@ -177,6 +228,7 @@ export function useViewport({
     const onWheel = (e: WheelEvent) => {
       if (!job) return;
       e.preventDefault();
+      cancelTween();
       const rect = el.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
@@ -251,18 +303,19 @@ export function useViewport({
         return;
       }
       e.preventDefault();
+      cancelTween();
       setAnimateView(false);
       setIsPanning(true);
       dragRef.current = {
         active: true,
         startX: e.clientX,
         startY: e.clientY,
-        origPanX: view.panX,
-        origPanY: view.panY,
+        origPanX: viewRef.current.panX,
+        origPanY: viewRef.current.panY,
         moved: false,
       };
     },
-    [job, rulerMode, drawNegMode, clientToMm, pageIdx, view.panX, view.panY]
+    [job, rulerMode, drawNegMode, clientToMm, pageIdx, cancelTween]
   );
 
   const handleStageMouseMove = useCallback(

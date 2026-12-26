@@ -64,24 +64,76 @@ def test_anisotropic_opening_dropout_x_vs_y() -> None:
 
 
 def test_boundary_haze_detected_near_threshold() -> None:
-    """最小再現線幅の 1.0x〜1.25x 境界帯でカスレマスク（haze）が検出される。"""
+    """最小再現線幅の直下（0.65x〜1.0x 未達帯）でカスレマスク（haze）が検出され、
+    基準以上の太い画線および 0.65x 未満の完全欠落線には haze が付かないこと。
+    """
     h, w = 200, 200
     params = SimParams(min_line_v_mm=0.10, min_line_h_mm=0.10, gain_v_mm=0.0, gain_h_mm=0.0)
 
-    # 1.12mm 相当ではなく 0.112mm（1.12x）の縦棒 -> 境界カスレ対象
+    # 0.082mm（0.82x = 最小基準 0.10mm 未達）の縦棒 -> 抜け落ち＋カスレ対象
     borderline = np.zeros((h, w), dtype=np.uint8)
-    bw = _mm_to_px(0.112)
+    bw = _mm_to_px(0.082)
     borderline[30:170, 90 : 90 + bw] = 1
     res_border = simulate_mask(borderline, params, dpi=SIM_DPI)
-    assert int(res_border.after.sum()) > 0
-    assert int(res_border.haze.sum()) > 0, "境界帯（1.0x〜1.25x）で haze が検出されない"
+    assert int(res_border.after.sum()) == 0, "最小基準未達の画線が通常画線として残ってしまった"
+    assert int(res_border.haze.sum()) > 0, "基準直下帯（0.65x〜1.0x）で haze が検出されない"
 
-    # 0.30mm（3.0x）の太い縦棒 -> 中心は安定（角以外ほぼ haze なし）
+    # 0.04mm（0.40x）の極細縦棒 -> 完全欠落（haze も 0）
+    too_thin = np.zeros((h, w), dtype=np.uint8)
+    ttw = _mm_to_px(0.04)
+    too_thin[30:170, 90 : 90 + ttw] = 1
+    res_thin = simulate_mask(too_thin, params, dpi=SIM_DPI)
+    assert int(res_thin.after.sum()) == 0
+    assert int(res_thin.haze.sum()) == 0
+
+    # 0.30mm（3.0x）の太い縦棒 -> 版に安定形成（haze なし）
     thick = np.zeros((h, w), dtype=np.uint8)
     tw = _mm_to_px(0.30)
     thick[30:170, 80 : 80 + tw] = 1
     res_thick = simulate_mask(thick, params, dpi=SIM_DPI)
     assert int(res_thick.haze[50:150, :].sum()) == 0
+
+
+def test_marginal_haze_stroke_does_not_gain_or_thicken() -> None:
+    """版基準を満たさない細線（0.65x〜1.0x）は太ることなく元の幅の内側でカスレ／抜け落ちし、
+    基準を満たす画線だけが設定値通りに太り、太った画線にカスレが乗らないこと。
+    """
+    from app.sim import simulate_plate_coverage
+    from app.sim.tile_cache import _apply_haze_to_coverage_u8
+
+    h, w = 240, 320
+    # 左: 0.082mm の基準未達細線（min_line=0.10mm の 0.82x）
+    # 右: 0.50mm の安定太線（min_line=0.10mm の 5.0x）
+    img = np.zeros((h, w), dtype=np.uint8)
+    thin_w = _mm_to_px(0.082)
+    thick_w = _mm_to_px(0.50)
+    img[40:200, 50 : 50 + thin_w] = 255
+    img[40:200, 180 : 180 + thick_w] = 255
+
+    params = SimParams(min_line_v_mm=0.10, min_line_h_mm=0.10, gain_v_mm=0.05, gain_h_mm=0.05)
+
+    # 1) 2値 simulate_mask
+    res_m = simulate_mask(img > 0, params, dpi=SIM_DPI)
+    assert int(res_m.after[120, 30:110].sum()) == 0, "基準未達の細線が太ってしまった"
+    assert int(res_m.fill_in[120, 30:110].sum()) == 0, "基準未達の細線に太り(fill_in)が発生した"
+    assert int(res_m.haze[120, 50 : 50 + thin_w].sum()) == thin_w
+    assert int(res_m.haze[120, 30:50].sum()) == 0 and int(res_m.haze[120, 50 + thin_w : 110].sum()) == 0
+    thick_after_w = int(res_m.after[120, 150:280].sum())
+    assert thick_after_w > thick_w + 4, f"基準以上の太線が太っていない: before={thick_w}px, after={thick_after_w}px"
+    assert int(res_m.haze[:, 150:280].sum()) == 0, "太った安定画線にカスレが乗っている"
+
+    # 2) 中間調保持 simulate_plate_coverage + 描画結果確認（元の細線外側へ一切はみ出さずカスレる）
+    res_p = simulate_plate_coverage(img, params, dpi=SIM_DPI)
+    assert int((res_p.after[120, 30:110] > 0).sum()) == 0
+    assert int(res_p.fill_in[120, 30:110].sum()) == 0
+    assert int((res_p.haze[120, 50 : 50 + thin_w] > 0).sum()) == thin_w
+    vis = _apply_haze_to_coverage_u8(res_p.after, res_p.haze, np.zeros_like(res_p.after), (0, 0))
+    # 細線の外側（左 30..50, 右 50+thin_w..110）は完全に紙白 (0) = 一切太らない
+    assert int(vis[40:200, 30:50].max()) == 0 and int(vis[40:200, 50 + thin_w : 110].max()) == 0
+    # 細線内部は一部かすれて残り、大半は抜け落ちている（0 と >0 が混在）
+    inner_slice = vis[40:200, 50 : 50 + thin_w]
+    assert int((inner_slice == 0).sum()) > 0 and int((inner_slice > 0).sum()) > 0
+    assert int((res_p.haze[:, 150:280] > 0).sum()) == 0
 
 
 @pytest.mark.parametrize("bleed_strength", [0.0, 0.5, 1.0])

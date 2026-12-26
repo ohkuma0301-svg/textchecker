@@ -33,13 +33,13 @@ def build_diff_marks_png(
 ) -> bytes:
     """1版分の欠落(青)・カスレ(水色)・潰れ(赤)を透過インデックス PNG に高速エンコードする。
 
-    優先度: 潰れ赤 (3) > 欠落青 (2) > カスレ水色 (1) > 透過 (0)
+    優先度: 潰れ赤 (3) > カスレ水色 (1) > 完全欠落青 (2) > 透過 (0)
     """
     idx = np.zeros((dst_h, dst_w), dtype=np.uint8)
-    if haze_u8 is not None and cv2.minMaxLoc(haze_u8)[1] > 0:
-        idx[_downsample_mask_preserve_any(haze_u8, dst_w, dst_h)] = 1
     if cv2.minMaxLoc(drop_u8)[1] > 0:
         idx[_downsample_mask_preserve_any(drop_u8, dst_w, dst_h)] = 2
+    if haze_u8 is not None and cv2.minMaxLoc(haze_u8)[1] > 0:
+        idx[_downsample_mask_preserve_any(haze_u8, dst_w, dst_h)] = 1
     if cv2.minMaxLoc(fill_u8)[1] > 0:
         idx[_downsample_mask_preserve_any(fill_u8, dst_w, dst_h)] = 3
     return encode_diff_marks_png(idx)
@@ -229,7 +229,7 @@ def _composite_subtile_rgb(
         any_drop |= cv2.subtract(b_s, a_s) >= 30
         any_fill |= cv2.subtract(a_s, b_s) >= 30
 
-    out[any_haze] = (96, 165, 250)
     out[any_drop] = (37, 99, 235)
+    out[any_haze] = (96, 165, 250)
     out[any_fill] = (239, 68, 68)
     return out

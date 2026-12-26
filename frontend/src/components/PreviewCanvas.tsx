@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildRegOverlayUrl, buildRegTileOverlayUrl } from "../api";
 import type { Messages } from "../i18n";
 import type {
@@ -17,6 +17,7 @@ import {
   type CachedWorldTile,
   type TileGridView,
 } from "../hooks/useWorldTileCache";
+import { CanvasImageCache } from "../utils/canvasImageCache";
 
 export interface PlateLayerPair {
   name: string;
@@ -134,49 +135,50 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
     Boolean(regOverlayKey) &&
     (regViewMode === "highlight" || (regViewMode === "split" && regHighlightGaps));
 
-  // 見当ズレモード用: 準備済みの 24mm タイルから即座にプログレッシブ合成（パン移動時に既存タイルがボケ戻らない）
-  const regTileHost = useMemo(() => {
-    if (!isReg || isOverviewSim || !tileGridView || !currentPage) return null;
-    const readyByKey = new Map<string, CachedWorldTile>();
-    for (const tile of renderedWorldTiles) {
-      const hasAll = tile.activePlates.every((p) =>
-        Boolean(tile.beforeMono[p] || tile.beforeColor[p])
-      );
-      if (hasAll) readyByKey.set(tile.key, tile);
-    }
-    if (readyByKey.size === 0) return null;
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [imgTick, setImgTick] = useState(0);
+  const tickRafRef = useRef<number | null>(null);
 
-    let allVisibleReady = true;
-    for (let ty = tileGridView.ty0; ty <= tileGridView.ty1; ty++) {
-      for (let tx = tileGridView.tx0; tx <= tileGridView.tx1; tx++) {
-        if (!readyByKey.has(`${tx}_${ty}`)) {
-          allVisibleReady = false;
-          break;
-        }
-      }
-      if (!allVisibleReady) break;
-    }
+  const scheduleImgRedraw = useCallback(() => {
+    if (tickRafRef.current !== null) return;
+    tickRafRef.current = window.requestAnimationFrame(() => {
+      tickRafRef.current = null;
+      setImgTick((n) => n + 1);
+    });
+  }, []);
 
-    const readyTiles = Array.from(readyByKey.values());
-    let minX = tileGridView.tx0 * WORLD_TILE_MM;
-    let minY = tileGridView.ty0 * WORLD_TILE_MM;
-    let maxX = Math.min(currentPage.width_mm, (tileGridView.tx1 + 1) * WORLD_TILE_MM);
-    let maxY = Math.min(currentPage.height_mm, (tileGridView.ty1 + 1) * WORLD_TILE_MM);
-    for (const t of readyTiles) {
-      if (t.x0 < minX) minX = t.x0;
-      if (t.y0 < minY) minY = t.y0;
-      if (t.x1 > maxX) maxX = t.x1;
-      if (t.y1 > maxY) maxY = t.y1;
-    }
-    return {
-      gx0: minX * BASE_PX_PER_MM,
-      gy0: minY * BASE_PX_PER_MM,
-      gx1: maxX * BASE_PX_PER_MM,
-      gy1: maxY * BASE_PX_PER_MM,
-      allVisibleReady,
-      tiles: readyTiles,
+  const imgCacheRef = useRef<CanvasImageCache | null>(null);
+  if (!imgCacheRef.current) {
+    imgCacheRef.current = new CanvasImageCache(scheduleImgRedraw, 960);
+  }
+
+  useEffect(() => {
+    const cache = imgCacheRef.current;
+    return () => {
+      if (tickRafRef.current !== null) window.cancelAnimationFrame(tickRafRef.current);
+      cache?.clear();
     };
-  }, [isReg, isOverviewSim, tileGridView, currentPage, renderedWorldTiles]);
+  }, []);
+
+  // ステージのリサイズに追従して単一ビューポート <canvas> の解像度を厳密更新
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setStageSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    syncSize();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(syncSize);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener("resize", syncSize);
+    return () => window.removeEventListener("resize", syncSize);
+  }, [stageRef]);
 
   // 高倍率時の 1200 dpi 白フチ強調タイル一覧
   const visibleRegGapTileRects = useMemo(() => {
@@ -208,6 +210,512 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
     }
     return list;
   }, [showRegHighlight, regOverlayKey, isOverviewSim, tileGridView, currentPage, regGapTiles]);
+
+  // 単一ビューポート HTML5 <canvas> コンポジタ描画
+  // - CSS mix-blend-mode × 巨大 transform:scale() による Chromium GPU タイル破損・帯状欠けを 100% 根絶
+  // - 画面サイズ固定 VRAM (~4MB) で 50%〜4000%・多版特色・版ズレ移動・カラー/モノクロ切替を滑らか描画
+  useEffect(() => {
+    void imgTick;
+    const canvas = canvasRef.current;
+    const cache = imgCacheRef.current;
+    if (!canvas || !cache) return;
+    const sw = stageSize.w;
+    const sh = stageSize.h;
+    if (sw <= 0 || sh <= 0) return;
+
+    const dpr = Math.min(2.0, window.devicePixelRatio || 1);
+    const targetW = Math.max(1, Math.round(sw * dpr));
+    const targetH = Math.max(1, Math.round(sh * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, sw, sh);
+
+    if (!job || !currentPage || basePlateLayers.length === 0) return;
+
+    const scalePx = BASE_PX_PER_MM * view.scale;
+    const pageX = view.panX;
+    const pageY = view.panY;
+    const pageW = docW * view.scale;
+    const pageH = docH * view.scale;
+    const activeUrls = new Set<string>();
+
+    const loadImg = (url: string | undefined | null): HTMLImageElement | null => {
+      if (!url) return null;
+      activeUrls.add(url);
+      return cache.get(url);
+    };
+
+    // 4000% 等の極端な拡大でも Skia/D3D11 座標オーバーフローや過剰描画を防ぐ可視領域ソースクロップ描画
+    const drawClipped = (
+      img: HTMLImageElement,
+      dx: number,
+      dy: number,
+      dw: number,
+      dh: number
+    ) => {
+      if (dw <= 0 || dh <= 0) return;
+      const vx0 = Math.max(0, dx);
+      const vy0 = Math.max(0, dy);
+      const vx1 = Math.min(sw, dx + dw);
+      const vy1 = Math.min(sh, dy + dh);
+      if (vx1 <= vx0 || vy1 <= vy0) return;
+      const nw = img.naturalWidth;
+      const nh = img.naturalHeight;
+      if (nw <= 0 || nh <= 0) return;
+      const sx = ((vx0 - dx) / dw) * nw;
+      const sy = ((vy0 - dy) / dh) * nh;
+      const sWidth = ((vx1 - vx0) / dw) * nw;
+      const sHeight = ((vy1 - vy0) / dh) * nh;
+      ctx.drawImage(img, sx, sy, sWidth, sHeight, vx0, vy0, vx1 - vx0, vy1 - vy0);
+    };
+
+    const drawBasePlates = (
+      layers: PlateLayerPair[],
+      shifts?: PlateShifts | null
+    ) => {
+      ctx.globalCompositeOperation = "multiply";
+      for (const layer of layers) {
+        if (enabledPlates[layer.name] === false) continue;
+        const url = plateMono ? layer.monoUrl : layer.colorUrl;
+        const img = loadImg(url);
+        if (!img) continue;
+        let dx = 0;
+        let dy = 0;
+        if (shifts) {
+          const pair = shifts[layer.name];
+          if (pair) {
+            dx = pair[0] * scalePx;
+            dy = pair[1] * scalePx;
+          }
+        }
+        drawClipped(img, pageX + dx, pageY + dy, pageW, pageH);
+      }
+    };
+
+    const fillVisiblePageWhite = () => {
+      const vx0 = Math.max(0, pageX);
+      const vy0 = Math.max(0, pageY);
+      const vx1 = Math.min(sw, pageX + pageW);
+      const vy1 = Math.min(sh, pageY + pageH);
+      if (vx1 > vx0 && vy1 > vy0) {
+        ctx.fillRect(vx0, vy0, vx1 - vx0, vy1 - vy0);
+      }
+    };
+
+    const drawBeforePane = (clipX: number, clipW: number) => {
+      if (clipW <= 0) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(clipX, 0, clipW, sh);
+      ctx.clip();
+      ctx.beginPath();
+      ctx.rect(pageX, pageY, pageW, pageH);
+      ctx.clip();
+
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = "#ffffff";
+      fillVisiblePageWhite();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      drawBasePlates(basePlateLayers, null);
+
+      if (!isOverviewSim) {
+        for (const tile of renderedWorldTiles) {
+          const imgs: HTMLImageElement[] = [];
+          let ready = true;
+          for (const pname of tile.activePlates) {
+            const hasAny = Boolean(tile.beforeMono[pname] || tile.beforeColor[pname]);
+            if (!hasAny) {
+              ready = false;
+              break;
+            }
+            if (enabledPlates[pname] === false) continue;
+            const url = plateMono ? tile.beforeMono[pname] : tile.beforeColor[pname];
+            if (!url) continue;
+            const im = loadImg(url);
+            if (!im) {
+              ready = false;
+              break;
+            }
+            imgs.push(im);
+          }
+          if (!ready) continue;
+          const rx0 = Math.round(pageX + tile.x0 * scalePx);
+          const ry0 = Math.round(pageY + tile.y0 * scalePx);
+          const rx1 = Math.round(pageX + tile.x1 * scalePx);
+          const ry1 = Math.round(pageY + tile.y1 * scalePx);
+          const rw = rx1 - rx0;
+          const rh = ry1 - ry0;
+          if (rw <= 0 || rh <= 0 || rx1 <= 0 || ry1 <= 0 || rx0 >= sw || ry0 >= sh) continue;
+          ctx.globalCompositeOperation = "source-over";
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(rx0, ry0, rw, rh);
+          ctx.globalCompositeOperation = "multiply";
+          for (const im of imgs) {
+            drawClipped(im, rx0, ry0, rw, rh);
+          }
+        }
+      }
+      ctx.restore();
+    };
+
+    const drawAfterPane = (clipX: number, clipW: number) => {
+      if (clipW <= 0) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(clipX, 0, clipW, sh);
+      ctx.clip();
+      ctx.beginPath();
+      ctx.rect(pageX, pageY, pageW, pageH);
+      ctx.clip();
+
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = "#ffffff";
+      fillVisiblePageWhite();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      drawBasePlates(baseSimPlateLayers.length > 0 ? baseSimPlateLayers : basePlateLayers, null);
+
+      if (!isOverviewSim) {
+        for (const tile of renderedWorldTiles) {
+          if (tile.afterKey !== simConfigKey) continue;
+          const imgs: HTMLImageElement[] = [];
+          let ready = true;
+          for (const pname of tile.activePlates) {
+            const isSim = simPlateSet.has(pname);
+            const hasAny = isSim
+              ? Boolean(tile.afterMono[pname] || tile.afterColor[pname])
+              : Boolean(tile.beforeMono[pname] || tile.beforeColor[pname]);
+            if (!hasAny) {
+              ready = false;
+              break;
+            }
+            if (enabledPlates[pname] === false) continue;
+            const url = isSim
+              ? plateMono
+                ? tile.afterMono[pname]
+                : tile.afterColor[pname]
+              : plateMono
+                ? tile.beforeMono[pname]
+                : tile.beforeColor[pname];
+            if (!url) continue;
+            const im = loadImg(url);
+            if (!im) {
+              ready = false;
+              break;
+            }
+            imgs.push(im);
+          }
+          if (!ready) continue;
+          const rx0 = Math.round(pageX + tile.x0 * scalePx);
+          const ry0 = Math.round(pageY + tile.y0 * scalePx);
+          const rx1 = Math.round(pageX + tile.x1 * scalePx);
+          const ry1 = Math.round(pageY + tile.y1 * scalePx);
+          const rw = rx1 - rx0;
+          const rh = ry1 - ry0;
+          if (rw <= 0 || rh <= 0 || rx1 <= 0 || ry1 <= 0 || rx0 >= sw || ry0 >= sh) continue;
+          ctx.globalCompositeOperation = "source-over";
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(rx0, ry0, rw, rh);
+          ctx.globalCompositeOperation = "multiply";
+          for (const im of imgs) {
+            drawClipped(im, rx0, ry0, rw, rh);
+          }
+        }
+      }
+      ctx.restore();
+    };
+
+    const drawDiffPane = (clipX: number, clipW: number) => {
+      if (clipW <= 0) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(clipX, 0, clipW, sh);
+      ctx.clip();
+      ctx.beginPath();
+      ctx.rect(pageX, pageY, pageW, pageH);
+      ctx.clip();
+
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = "#ffffff";
+      fillVisiblePageWhite();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      drawBasePlates(basePlateLayers, null);
+      // 淡色背景（opacity: 0.55 on #fff と等価）
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.45)";
+      fillVisiblePageWhite();
+      for (const layer of baseDiffMarkLayers) {
+        if (enabledPlates[layer.name] === false) continue;
+        const im = loadImg(layer.url);
+        if (im) drawClipped(im, pageX, pageY, pageW, pageH);
+      }
+
+      if (!isOverviewSim) {
+        for (const tile of renderedWorldTiles) {
+          if (tile.diffKey !== simConfigKey) continue;
+          const bgImgs: HTMLImageElement[] = [];
+          const dmImgs: HTMLImageElement[] = [];
+          let ready = true;
+          for (const pname of tile.activePlates) {
+            if (!tile.beforeMono[pname] && !tile.beforeColor[pname]) {
+              ready = false;
+              break;
+            }
+            if (enabledPlates[pname] === false) continue;
+            const bUrl = plateMono ? tile.beforeMono[pname] : tile.beforeColor[pname];
+            if (bUrl) {
+              const im = loadImg(bUrl);
+              if (!im) {
+                ready = false;
+                break;
+              }
+              bgImgs.push(im);
+            }
+            if (simPlateSet.has(pname) && tile.diffMarks[pname]) {
+              const dm = loadImg(tile.diffMarks[pname]);
+              if (!dm) {
+                ready = false;
+                break;
+              }
+              dmImgs.push(dm);
+            }
+          }
+          if (!ready) continue;
+          const rx0 = Math.round(pageX + tile.x0 * scalePx);
+          const ry0 = Math.round(pageY + tile.y0 * scalePx);
+          const rx1 = Math.round(pageX + tile.x1 * scalePx);
+          const ry1 = Math.round(pageY + tile.y1 * scalePx);
+          const rw = rx1 - rx0;
+          const rh = ry1 - ry0;
+          if (rw <= 0 || rh <= 0 || rx1 <= 0 || ry1 <= 0 || rx0 >= sw || ry0 >= sh) continue;
+          ctx.globalCompositeOperation = "source-over";
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(rx0, ry0, rw, rh);
+          ctx.globalCompositeOperation = "multiply";
+          for (const im of bgImgs) {
+            drawClipped(im, rx0, ry0, rw, rh);
+          }
+          ctx.globalCompositeOperation = "source-over";
+          ctx.fillStyle = "rgba(255, 255, 255, 0.45)";
+          ctx.fillRect(rx0, ry0, rw, rh);
+          for (const dm of dmImgs) {
+            drawClipped(dm, rx0, ry0, rw, rh);
+          }
+        }
+      }
+      ctx.restore();
+    };
+
+    const drawRegPane = (clipX: number, clipW: number, withHighlight: boolean) => {
+      if (clipW <= 0) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(clipX, 0, clipW, sh);
+      ctx.clip();
+      ctx.beginPath();
+      ctx.rect(pageX, pageY, pageW, pageH);
+      ctx.clip();
+
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = "#ffffff";
+      fillVisiblePageWhite();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      drawBasePlates(basePlateLayers, regShifts);
+
+      if (!isOverviewSim && tileGridView) {
+        const readyTiles: CachedWorldTile[] = [];
+        const readyKeySet = new Set<string>();
+        const tileImgLookup = new Map<string, HTMLImageElement>();
+
+        for (const tile of renderedWorldTiles) {
+          let ok = true;
+          for (const pname of tile.activePlates) {
+            if (!tile.beforeMono[pname] && !tile.beforeColor[pname]) {
+              ok = false;
+              break;
+            }
+            if (enabledPlates[pname] === false) continue;
+            const url = plateMono ? tile.beforeMono[pname] : tile.beforeColor[pname];
+            if (!url) continue;
+            const im = loadImg(url);
+            if (!im) {
+              ok = false;
+              break;
+            }
+            tileImgLookup.set(`${tile.key}\u0000${pname}`, im);
+          }
+          if (ok) {
+            readyTiles.push(tile);
+            readyKeySet.add(tile.key);
+          }
+        }
+
+        if (readyTiles.length > 0) {
+          let allVisibleReady = true;
+          for (let ty = tileGridView.ty0; ty <= tileGridView.ty1; ty++) {
+            for (let tx = tileGridView.tx0; tx <= tileGridView.tx1; tx++) {
+              if (!readyKeySet.has(`${tx}_${ty}`)) {
+                allVisibleReady = false;
+                break;
+              }
+            }
+            if (!allVisibleReady) break;
+          }
+
+          ctx.save();
+          ctx.beginPath();
+          if (allVisibleReady) {
+            const gx0 = Math.round(pageX + tileGridView.tx0 * WORLD_TILE_MM * scalePx);
+            const gy0 = Math.round(pageY + tileGridView.ty0 * WORLD_TILE_MM * scalePx);
+            const gx1 = Math.round(
+              pageX + Math.min(currentPage.width_mm, (tileGridView.tx1 + 1) * WORLD_TILE_MM) * scalePx
+            );
+            const gy1 = Math.round(
+              pageY + Math.min(currentPage.height_mm, (tileGridView.ty1 + 1) * WORLD_TILE_MM) * scalePx
+            );
+            ctx.rect(gx0, gy0, gx1 - gx0, gy1 - gy0);
+          } else {
+            for (const tile of readyTiles) {
+              const rx0 = Math.round(pageX + tile.x0 * scalePx);
+              const ry0 = Math.round(pageY + tile.y0 * scalePx);
+              const rx1 = Math.round(pageX + tile.x1 * scalePx);
+              const ry1 = Math.round(pageY + tile.y1 * scalePx);
+              ctx.rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+            }
+          }
+          ctx.clip();
+
+          ctx.globalCompositeOperation = "source-over";
+          ctx.fillStyle = "#ffffff";
+          fillVisiblePageWhite();
+          ctx.globalCompositeOperation = "multiply";
+
+          for (const ink of job.inks) {
+            if (enabledPlates[ink.name] === false) continue;
+            const [dxMm, dyMm] = regShifts[ink.name] ?? [0, 0];
+            const sdx = dxMm * scalePx;
+            const sdy = dyMm * scalePx;
+            for (const tile of readyTiles) {
+              const im = tileImgLookup.get(`${tile.key}\u0000${ink.name}`);
+              if (!im) continue;
+              const rx0 = Math.round(pageX + tile.x0 * scalePx + sdx);
+              const ry0 = Math.round(pageY + tile.y0 * scalePx + sdy);
+              const rx1 = Math.round(pageX + tile.x1 * scalePx + sdx);
+              const ry1 = Math.round(pageY + tile.y1 * scalePx + sdy);
+              if (rx1 > rx0 && ry1 > ry0) {
+                drawClipped(im, rx0, ry0, rx1 - rx0, ry1 - ry0);
+              }
+            }
+          }
+          ctx.restore();
+        }
+      }
+
+      if (withHighlight && regOverlayKey) {
+        ctx.save();
+        ctx.globalCompositeOperation = "source-over";
+        if (isOverviewSim) {
+          const ovImg = loadImg(buildRegOverlayUrl(job.job_id, pageIdx, regOverlayKey));
+          if (ovImg) {
+            ctx.imageSmoothingEnabled = true;
+            drawClipped(ovImg, pageX, pageY, pageW, pageH);
+          }
+        } else {
+          ctx.imageSmoothingEnabled = false;
+          for (const tr of visibleRegGapTileRects) {
+            const ovImg = loadImg(buildRegTileOverlayUrl(job.job_id, pageIdx, tr.tx, tr.ty, regOverlayKey));
+            if (!ovImg) continue;
+            const rx0 = Math.round(pageX + tr.x0 * scalePx);
+            const ry0 = Math.round(pageY + tr.y0 * scalePx);
+            const rx1 = Math.round(pageX + tr.x1 * scalePx);
+            const ry1 = Math.round(pageY + tr.y1 * scalePx);
+            if (rx1 > rx0 && ry1 > ry0) {
+              drawClipped(ovImg, rx0, ry0, rx1 - rx0, ry1 - ry0);
+            }
+          }
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+    };
+
+    // ページ背面のドロップシャドウを描画（極端な高倍率時はビューポート近傍へクランプ）
+    const shX0 = Math.max(-48, pageX);
+    const shY0 = Math.max(-48, pageY);
+    const shX1 = Math.min(sw + 48, pageX + pageW);
+    const shY1 = Math.min(sh + 48, pageY + pageH);
+    if (shX1 > shX0 && shY1 > shY0) {
+      ctx.save();
+      ctx.shadowColor = "rgba(0, 0, 0, 0.65)";
+      ctx.shadowBlur = 24;
+      ctx.shadowOffsetY = 6;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(shX0, shY0, shX1 - shX0, shY1 - shY0);
+      ctx.restore();
+    }
+
+    const splitX = Math.round((sw * splitPct) / 100);
+    if (!isReg) {
+      if (previewMode === "before") {
+        drawBeforePane(0, sw);
+      } else if (previewMode === "after") {
+        drawAfterPane(0, sw);
+      } else if (previewMode === "diff") {
+        drawDiffPane(0, sw);
+      } else {
+        drawBeforePane(0, splitX);
+        if (splitRightMode === "after") {
+          drawAfterPane(splitX, sw - splitX);
+        } else {
+          drawDiffPane(splitX, sw - splitX);
+        }
+      }
+    } else if (regViewMode === "split") {
+      drawBeforePane(0, splitX);
+      drawRegPane(splitX, sw - splitX, showRegHighlight);
+    } else {
+      drawRegPane(0, sw, showRegHighlight);
+    }
+
+    cache.pruneExcept(activeUrls);
+  }, [
+    imgTick,
+    stageSize,
+    job,
+    currentPage,
+    pageIdx,
+    docW,
+    docH,
+    view,
+    isReg,
+    previewMode,
+    splitRightMode,
+    splitPct,
+    regViewMode,
+    regShifts,
+    showRegHighlight,
+    regOverlayKey,
+    visibleRegGapTileRects,
+    plateMono,
+    enabledPlates,
+    simPlateSet,
+    simConfigKey,
+    isOverviewSim,
+    tileGridView,
+    basePlateLayers,
+    baseSimPlateLayers,
+    baseDiffMarkLayers,
+    renderedWorldTiles,
+  ]);
 
   return (
     <div
@@ -247,404 +755,10 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
         </div>
       )}
 
+      <canvas ref={canvasRef} className="preview-stage-canvas" />
+
       {job && currentPage && basePlateLayers.length > 0 && (
         <>
-          {/* 1) 元データ（Before）レイヤー（印刷シミュ before/split または 見当ズレ split 左側） */}
-          {((!isReg && (previewMode === "before" || previewMode === "split")) ||
-            (isReg && regViewMode === "split")) && (
-            <div
-              className={`canvas-wrap ${animateView ? "smooth-transform" : ""}`}
-              style={{ width: docW, height: docH, transform: canvasTransform }}
-            >
-              <div className="plate-stack-layer">
-                {basePlateLayers.map((layer) => {
-                  const isOn = enabledPlates[layer.name] !== false;
-                  const url = plateMono ? layer.monoUrl : layer.colorUrl;
-                  if (!url) return null;
-                  return (
-                    <img
-                      key={layer.name}
-                      src={url}
-                      alt=""
-                      className="plate-layer-img"
-                      draggable={false}
-                      style={{ visibility: isOn ? "visible" : "hidden" }}
-                    />
-                  );
-                })}
-              </div>
-
-              {!isOverviewSim &&
-                renderedWorldTiles.map((tile) => {
-                  const hasAll = tile.activePlates.every((p) =>
-                    Boolean(tile.beforeMono[p] || tile.beforeColor[p])
-                  );
-                  if (!hasAll) return null;
-                  return (
-                    <div
-                      key={tile.key}
-                      className="world-tile-stack"
-                      style={{
-                        left: tile.x0 * BASE_PX_PER_MM,
-                        top: tile.y0 * BASE_PX_PER_MM,
-                        width: (tile.x1 - tile.x0) * BASE_PX_PER_MM,
-                        height: (tile.y1 - tile.y0) * BASE_PX_PER_MM,
-                      }}
-                    >
-                      {tile.activePlates.map((pname) => {
-                        const isOn = enabledPlates[pname] !== false;
-                        const url = plateMono ? tile.beforeMono[pname] : tile.beforeColor[pname];
-                        if (!url) return null;
-                        return (
-                          <img
-                            key={pname}
-                            src={url}
-                            alt=""
-                            className="plate-layer-img"
-                            decoding="async"
-                            draggable={false}
-                            style={{ visibility: isOn ? "visible" : "hidden" }}
-                          />
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-            </div>
-          )}
-
-          {/* 2) 印刷シミュレーション（After）レイヤー */}
-          {!isReg && (previewMode === "after" || (previewMode === "split" && splitRightMode === "after")) && (
-            <div
-              className={previewMode === "split" ? "split-clip-pane" : undefined}
-              style={
-                previewMode === "split"
-                  ? { clipPath: `inset(0 0 0 ${splitPct}%)` }
-                  : { position: "absolute", inset: 0, pointerEvents: "none" }
-              }
-            >
-              <div
-                className={`canvas-wrap ${previewMode === "split" ? "canvas-wrap-overlay" : ""} ${animateView ? "smooth-transform" : ""}`}
-                style={{ width: docW, height: docH, transform: canvasTransform }}
-              >
-                <div className="plate-stack-layer">
-                  {baseSimPlateLayers.map((layer) => {
-                    const isOn = enabledPlates[layer.name] !== false;
-                    const url = plateMono ? layer.monoUrl : layer.colorUrl;
-                    if (!url) return null;
-                    return (
-                      <img
-                        key={layer.name}
-                        src={url}
-                        alt=""
-                        className="plate-layer-img"
-                        draggable={false}
-                        style={{ visibility: isOn ? "visible" : "hidden" }}
-                      />
-                    );
-                  })}
-                </div>
-
-                {!isOverviewSim &&
-                  renderedWorldTiles.map((tile) => {
-                    if (tile.afterKey !== simConfigKey) return null;
-                    const hasAll = tile.activePlates.every((p) => {
-                      const isSim = simPlateSet.has(p);
-                      if (isSim) return Boolean(tile.afterMono[p] || tile.afterColor[p]);
-                      return Boolean(tile.beforeMono[p] || tile.beforeColor[p]);
-                    });
-                    if (!hasAll) return null;
-                    return (
-                      <div
-                        key={tile.key}
-                        className="world-tile-stack"
-                        style={{
-                          left: tile.x0 * BASE_PX_PER_MM,
-                          top: tile.y0 * BASE_PX_PER_MM,
-                          width: (tile.x1 - tile.x0) * BASE_PX_PER_MM,
-                          height: (tile.y1 - tile.y0) * BASE_PX_PER_MM,
-                        }}
-                      >
-                        {tile.activePlates.map((pname) => {
-                          const isOn = enabledPlates[pname] !== false;
-                          const isSim = simPlateSet.has(pname);
-                          const url = isSim
-                            ? plateMono
-                              ? tile.afterMono[pname]
-                              : tile.afterColor[pname]
-                            : plateMono
-                              ? tile.beforeMono[pname]
-                              : tile.beforeColor[pname];
-                          if (!url) return null;
-                          return (
-                            <img
-                              key={pname}
-                              src={url}
-                              alt=""
-                              className="plate-layer-img"
-                              decoding="async"
-                              draggable={false}
-                              style={{ visibility: isOn ? "visible" : "hidden" }}
-                            />
-                          );
-                        })}
-                      </div>
-                    );
-                  })}
-              </div>
-            </div>
-          )}
-
-          {/* 3) 差分（青=欠落/赤=潰れ）レイヤー: 既存 Before 淡色背景 + 版別透過 diff_marks で版切替・モノクロ切替 0ms */}
-          {!isReg && (previewMode === "diff" || (previewMode === "split" && splitRightMode === "diff")) && (
-            <div
-              className={previewMode === "split" ? "split-clip-pane" : undefined}
-              style={
-                previewMode === "split"
-                  ? { clipPath: `inset(0 0 0 ${splitPct}%)` }
-                  : { position: "absolute", inset: 0, pointerEvents: "none" }
-              }
-            >
-              <div
-                className={`canvas-wrap ${previewMode === "split" ? "canvas-wrap-overlay" : ""} ${animateView ? "smooth-transform" : ""}`}
-                style={{ width: docW, height: docH, transform: canvasTransform }}
-              >
-                {/* 広域淡色背景（既存 basePlateLayers を再利用 = 0ms） */}
-                <div className="plate-stack-layer diff-bg-stack">
-                  {basePlateLayers.map((layer) => {
-                    const isOn = enabledPlates[layer.name] !== false;
-                    const url = plateMono ? layer.monoUrl : layer.colorUrl;
-                    if (!url) return null;
-                    return (
-                      <img
-                        key={layer.name}
-                        src={url}
-                        alt=""
-                        className="plate-layer-img"
-                        draggable={false}
-                        style={{ visibility: isOn ? "visible" : "hidden" }}
-                      />
-                    );
-                  })}
-                </div>
-                {/* 広域版別透過差分マーク */}
-                {baseDiffMarkLayers.map((layer) => {
-                  const isOn = enabledPlates[layer.name] !== false;
-                  return (
-                    <img
-                      key={`base-dm-${layer.name}`}
-                      src={layer.url}
-                      alt=""
-                      className="diff-marks-img"
-                      draggable={false}
-                      style={{ visibility: isOn ? "visible" : "hidden" }}
-                    />
-                  );
-                })}
-
-                {/* 24mm 高精細差分タイル（キャッシュ済み Before 淡色背景 + 透過 diff_marks = 版切替/M切替 0ms） */}
-                {!isOverviewSim &&
-                  renderedWorldTiles.map((tile) => {
-                    if (tile.diffKey !== simConfigKey) return null;
-                    const hasAllBefore = tile.activePlates.every((p) =>
-                      Boolean(tile.beforeMono[p] || tile.beforeColor[p])
-                    );
-                    if (!hasAllBefore) return null;
-                    return (
-                      <div
-                        key={tile.key}
-                        className="world-tile-stack"
-                        style={{
-                          left: tile.x0 * BASE_PX_PER_MM,
-                          top: tile.y0 * BASE_PX_PER_MM,
-                          width: (tile.x1 - tile.x0) * BASE_PX_PER_MM,
-                          height: (tile.y1 - tile.y0) * BASE_PX_PER_MM,
-                        }}
-                      >
-                        <div className="diff-bg-stack">
-                          {tile.activePlates.map((pname) => {
-                            const isOn = enabledPlates[pname] !== false;
-                            const url = plateMono ? tile.beforeMono[pname] : tile.beforeColor[pname];
-                            if (!url) return null;
-                            return (
-                              <img
-                                key={`db-${pname}`}
-                                src={url}
-                                alt=""
-                                className="plate-layer-img"
-                                draggable={false}
-                                style={{ visibility: isOn ? "visible" : "hidden" }}
-                              />
-                            );
-                          })}
-                        </div>
-                        {tile.activePlates.map((pname) => {
-                          if (!simPlateSet.has(pname)) return null;
-                          const dmUrl = tile.diffMarks[pname];
-                          if (!dmUrl) return null;
-                          const isOn = enabledPlates[pname] !== false;
-                          return (
-                            <img
-                              key={`dm-${pname}`}
-                              src={dmUrl}
-                              alt=""
-                              className="diff-marks-img"
-                              draggable={false}
-                              style={{ visibility: isOn ? "visible" : "hidden" }}
-                            />
-                          );
-                        })}
-                      </div>
-                    );
-                  })}
-              </div>
-            </div>
-          )}
-
-          {/* 4) 見当ズレ（版ズレ）0ms GPU シフト＋白フチ強調レイヤー */}
-          {isReg && (
-            <div
-              className={regViewMode === "split" ? "split-clip-pane" : undefined}
-              style={
-                regViewMode === "split"
-                  ? { clipPath: `inset(0 0 0 ${splitPct}%)` }
-                  : { position: "absolute", inset: 0, pointerEvents: "none" }
-              }
-            >
-              <div
-                className={`canvas-wrap reg-canvas-wrap ${regViewMode === "split" ? "canvas-wrap-overlay" : ""} ${animateView ? "smooth-transform" : ""}`}
-                style={{ width: docW, height: docH, transform: canvasTransform }}
-              >
-                {/* 広域シフト済み全版レイヤー（GPU translate 0ms） */}
-                <div className="plate-stack-layer">
-                  {basePlateLayers.map((layer) => {
-                    const isOn = enabledPlates[layer.name] !== false;
-                    const url = plateMono ? layer.monoUrl : layer.colorUrl;
-                    if (!url) return null;
-                    const [dxMm, dyMm] = regShifts[layer.name] ?? [0, 0];
-                    const shiftStyle: React.CSSProperties = {
-                      transform:
-                        dxMm !== 0 || dyMm !== 0
-                          ? `translate(${dxMm * BASE_PX_PER_MM}px, ${dyMm * BASE_PX_PER_MM}px)`
-                          : undefined,
-                    };
-                    return (
-                      <img
-                        key={layer.name}
-                        src={url}
-                        alt=""
-                        className="plate-layer-img"
-                        draggable={false}
-                        style={{
-                          ...shiftStyle,
-                          visibility: isOn ? "visible" : "hidden",
-                        }}
-                      />
-                    );
-                  })}
-                </div>
-
-                {/* 24mm 高精細シームレス版ズレ合成（プログレッシブ表示でパン時もボケ戻りゼロ） */}
-                {regTileHost && (
-                  <div
-                    className="reg-world-tiles-host"
-                    style={{
-                      left: regTileHost.gx0,
-                      top: regTileHost.gy0,
-                      width: regTileHost.gx1 - regTileHost.gx0,
-                      height: regTileHost.gy1 - regTileHost.gy0,
-                    }}
-                  >
-                    {regTileHost.allVisibleReady ? (
-                      <div className="reg-tile-backing-full" />
-                    ) : (
-                      regTileHost.tiles.map((tile) => (
-                        <div
-                          key={`bg-${tile.key}`}
-                          className="reg-tile-backing"
-                          style={{
-                            left: tile.x0 * BASE_PX_PER_MM - regTileHost.gx0,
-                            top: tile.y0 * BASE_PX_PER_MM - regTileHost.gy0,
-                            width: (tile.x1 - tile.x0) * BASE_PX_PER_MM,
-                            height: (tile.y1 - tile.y0) * BASE_PX_PER_MM,
-                          }}
-                        />
-                      ))
-                    )}
-                    {job.inks.map((ink) => {
-                      const isOn = enabledPlates[ink.name] !== false;
-                      if (!isOn) return null;
-                      const [dxMm, dyMm] = regShifts[ink.name] ?? [0, 0];
-                      return (
-                        <div
-                          key={ink.name}
-                          className="reg-plate-tile-group"
-                          style={{
-                            transform:
-                              dxMm !== 0 || dyMm !== 0
-                                ? `translate(${dxMm * BASE_PX_PER_MM}px, ${dyMm * BASE_PX_PER_MM}px)`
-                                : undefined,
-                          }}
-                        >
-                          {regTileHost.tiles.map((tile) => {
-                            const url = plateMono
-                              ? tile.beforeMono[ink.name]
-                              : tile.beforeColor[ink.name];
-                            if (!url) return null;
-                            return (
-                              <img
-                                key={tile.key}
-                                src={url}
-                                alt=""
-                                className="world-tile-img"
-                                decoding="async"
-                                draggable={false}
-                                style={{
-                                  left: tile.x0 * BASE_PX_PER_MM - regTileHost.gx0,
-                                  top: tile.y0 * BASE_PX_PER_MM - regTileHost.gy0,
-                                  width: (tile.x1 - tile.x0) * BASE_PX_PER_MM,
-                                  height: (tile.y1 - tile.y0) * BASE_PX_PER_MM,
-                                }}
-                              />
-                            );
-                          })}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* 白フチ（隙間）ネオン強調オーバーレイ: 広域はフルページ PNG、拡大時は 1200 dpi 精密タイル PNG */}
-                {showRegHighlight && regOverlayKey && (
-                  isOverviewSim ? (
-                    <img
-                      src={buildRegOverlayUrl(job.job_id, pageIdx, regOverlayKey)}
-                      alt=""
-                      className="reg-gap-overlay-img"
-                      draggable={false}
-                    />
-                  ) : (
-                    visibleRegGapTileRects.map((tr) => (
-                      <img
-                        key={`reg-ov-${tr.key}-${regOverlayKey}`}
-                        src={buildRegTileOverlayUrl(job.job_id, pageIdx, tr.tx, tr.ty, regOverlayKey)}
-                        alt=""
-                        className="reg-gap-tile-img"
-                        draggable={false}
-                        style={{
-                          left: tr.x0 * BASE_PX_PER_MM,
-                          top: tr.y0 * BASE_PX_PER_MM,
-                          width: (tr.x1 - tr.x0) * BASE_PX_PER_MM,
-                          height: (tr.y1 - tr.y0) * BASE_PX_PER_MM,
-                        }}
-                      />
-                    ))
-                  )
-                )}
-              </div>
-            </div>
-          )}
-
           {/* 指摘枠・白抜き領域・定規オーバーレイ */}
           <div
             className={`overlay-wrap ${animateView ? "smooth-transform" : ""}`}

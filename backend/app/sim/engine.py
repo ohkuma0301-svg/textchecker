@@ -132,7 +132,12 @@ def _step_a_dropout(
     px_per_mm: float,
     negative: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Step A: 異方性 Opening で最小基準未満を欠落させ、1.0x〜1.25x の境界カスレ領域を抽出する。"""
+    """Step A: 異方性 Opening で最小基準未満を欠落させ、基準直下 (0.65x〜1.0x) の未形成カスレ帯を抽出する。
+
+    - >= 1.0x min_line: 版に正常形成（Step B の太り対象、カスレなし）
+    - 0.65x〜1.0x min_line: 版基準未達のため太らず、かすれ・途切れ表現（haze）
+    - < 0.65x min_line: 完全欠落（抜け落ち）
+    """
     if not negative:
         kx = max(1, int(round(params.min_line_v_mm * px_per_mm)))
         ky = max(1, int(round(params.min_line_h_mm * px_per_mm)))
@@ -140,10 +145,14 @@ def _step_a_dropout(
             return ink_mask.copy(), np.zeros_like(ink_mask)
         after_a = _anisotropic_open(ink_mask, kx, ky)
 
-        kx_hi = max(kx + 1, int(round(params.min_line_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
-        ky_hi = max(ky + 1, int(round(params.min_line_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
-        strict = _anisotropic_open(ink_mask, kx_hi, ky_hi)
-        haze = ((after_a > 0) & (strict == 0)).astype(np.uint8)
+        kx_lo = max(1, int(round(params.min_line_v_mm * 0.65 * px_per_mm))) if kx > 1 else 1
+        ky_lo = max(1, int(round(params.min_line_h_mm * 0.65 * px_per_mm))) if ky > 1 else 1
+        if kx_lo >= kx and kx > 1:
+            kx_lo = kx - 1
+        if ky_lo >= ky and ky > 1:
+            ky_lo = ky - 1
+        partial = _anisotropic_open(ink_mask, kx_lo, ky_lo)
+        haze = ((partial > 0) & (after_a == 0)).astype(np.uint8)
         return after_a, haze
 
     # 白抜き（ネガ）モード: 白抜き部分 (1 - ink_mask) に対して異方性 Opening を適用（= インキ側の Closing）
@@ -154,12 +163,16 @@ def _step_a_dropout(
         return ink_mask.copy(), np.zeros_like(ink_mask)
 
     white_after = _anisotropic_open(white_mask, kx, ky)
-    kx_hi = max(kx + 1, int(round(params.min_knockout_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
-    ky_hi = max(ky + 1, int(round(params.min_knockout_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
-    white_strict = _anisotropic_open(white_mask, kx_hi, ky_hi)
+    kx_lo = max(1, int(round(params.min_knockout_v_mm * 0.65 * px_per_mm))) if kx > 1 else 1
+    ky_lo = max(1, int(round(params.min_knockout_h_mm * 0.65 * px_per_mm))) if ky > 1 else 1
+    if kx_lo >= kx and kx > 1:
+        kx_lo = kx - 1
+    if ky_lo >= ky and ky > 1:
+        ky_lo = ky - 1
+    white_partial = _anisotropic_open(white_mask, kx_lo, ky_lo)
 
     after_a = (1 - white_after).astype(np.uint8)
-    haze = ((white_after > 0) & (white_strict == 0)).astype(np.uint8)
+    haze = ((white_partial > 0) & (white_after == 0)).astype(np.uint8)
     return after_a, haze
 
 
@@ -241,8 +254,13 @@ def simulate_mask(
             negative=negative,
         )
 
-    after_a, haze = _step_a_dropout(before, p, px_per_mm, negative=negative)
+    after_a, haze_raw = _step_a_dropout(before, p, px_per_mm, negative=negative)
     after = _step_b_gain(after_a, p, px_per_mm)
+    if not negative:
+        # 基準未達 (0.65x〜1.0x) のカスレ帯は太らせず、隣接する太線の太りで覆われた部分だけ除外
+        haze = ((haze_raw > 0) & (after == 0)).astype(np.uint8)
+    else:
+        haze = ((haze_raw > 0) & (after > 0)).astype(np.uint8)
 
     dropout = ((before == 1) & (after == 0)).astype(np.uint8)
     fill_in = ((before == 0) & (after == 1)).astype(np.uint8)
@@ -264,20 +282,20 @@ def _compute_haze_core(
     negative: bool,
     kx: int,
     ky: int,
-    kx_hi: int,
-    ky_hi: int,
+    kx_lo: int,
+    ky_lo: int,
 ) -> np.ndarray:
-    """境界カスレ帯 (1.0x〜1.45x) のみを計算するヘルパー（遅延 haze 生成用）。"""
+    """最小基準直下 (0.65x〜1.0x) の未形成カスレ帯のみを計算するヘルパー（遅延 haze 生成用）。"""
     if kx <= 1 and ky <= 1:
         return np.zeros_like(work, dtype=np.uint8)
     if not negative:
         after_a = _anisotropic_open(work, kx, ky)
-        strict = _anisotropic_open(work, kx_hi, ky_hi)
-        return cv2.subtract(after_a, strict)
+        partial = _anisotropic_open(work, kx_lo, ky_lo)
+        return cv2.subtract(partial, after_a)
     white_u8 = cv2.bitwise_not(work)
     white_after = _anisotropic_open(white_u8, kx, ky)
-    white_strict = _anisotropic_open(white_u8, kx_hi, ky_hi)
-    return cv2.subtract(white_after, white_strict)
+    white_partial = _anisotropic_open(white_u8, kx_lo, ky_lo)
+    return cv2.subtract(white_partial, white_after)
 
 
 def _simulate_plate_core(
@@ -287,8 +305,8 @@ def _simulate_plate_core(
     negative: bool,
     kx: int,
     ky: int,
-    kx_hi: int,
-    ky_hi: int,
+    kx_lo: int,
+    ky_lo: int,
     gx: float,
     gy: float,
     k: float,
@@ -301,36 +319,39 @@ def _simulate_plate_core(
     t_thresh: float,
     compute_haze: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Step A (異方性 Opening + 任意 haze) と Step B (異方性 Gaussian + erf しきい値) の中核演算。"""
+    """Step A (異方性 Opening + 基準未達カスレ帯 0.65x〜1.0x) と Step B (版形成分のみ太り) の中核演算。"""
+    has_gain = not (gx < 1e-4 and gy < 1e-4)
+
     # --- Step A ---
     if not negative:
         if kx <= 1 and ky <= 1:
             after_a = work.copy()
-            haze_u8 = np.zeros_like(work, dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
+            haze_raw = np.zeros_like(work, dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
         else:
             after_a = _anisotropic_open(work, kx, ky)
             if compute_haze:
-                strict = _anisotropic_open(work, kx_hi, ky_hi)
-                haze_u8 = cv2.subtract(after_a, strict)
+                partial = _anisotropic_open(work, kx_lo, ky_lo)
+                haze_raw = cv2.subtract(partial, after_a)
             else:
-                haze_u8 = np.empty((0, 0), dtype=np.uint8)
+                haze_raw = np.empty((0, 0), dtype=np.uint8)
     else:
         white_u8 = cv2.bitwise_not(work)
         if kx <= 1 and ky <= 1:
             after_a = work.copy()
-            haze_u8 = np.zeros_like(work, dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
+            haze_raw = np.zeros_like(work, dtype=np.uint8) if compute_haze else np.empty((0, 0), dtype=np.uint8)
         else:
             white_after = _anisotropic_open(white_u8, kx, ky)
             if compute_haze:
-                white_strict = _anisotropic_open(white_u8, kx_hi, ky_hi)
-                haze_u8 = cv2.subtract(white_after, white_strict)
+                white_partial = _anisotropic_open(white_u8, kx_lo, ky_lo)
+                haze_raw = cv2.subtract(white_partial, white_after)
             else:
-                haze_u8 = np.empty((0, 0), dtype=np.uint8)
+                haze_raw = np.empty((0, 0), dtype=np.uint8)
             after_a = cv2.bitwise_not(white_after)
 
     # --- Step B ---
-    if gx < 1e-4 and gy < 1e-4:
-        return after_a, haze_u8
+    # 基準を満たして版に形成された画線 (after_a) のみ太らせる。基準未達のカスレ帯は一切太らない。
+    if not has_gain:
+        return after_a, haze_raw
 
     blurred_u8 = cv2.GaussianBlur(
         after_a,
@@ -341,10 +362,8 @@ def _simulate_plate_core(
     )
 
     # 純2値（0 / 255 のみ）の版は dilate/erode/float32 を完全スキップし SIMD 1 パスでしきい値判定
-    # (b - 0) >= t_thresh * 255  <=>  b >= ceil(t_thresh * 255)  <=>  b > ceil(t_thresh * 255) - 1
     if cv2.countNonZero(cv2.inRange(after_a, 1, 254)) == 0:
         t_255 = t_thresh * 255.0
-        # float32 比較 `(float32(b) >= float32(t_thresh) * float32(255.0))` と完全一致させる
         thresh_int = int(math.ceil(t_255 - 1e-6))
         if thresh_int <= 0:
             after_u8 = np.full_like(after_a, 255)
@@ -352,22 +371,27 @@ def _simulate_plate_core(
             after_u8 = np.zeros_like(after_a)
         else:
             _, after_u8 = cv2.threshold(blurred_u8, thresh_int - 1, 255, cv2.THRESH_BINARY)
+    else:
+        nb_kernel = make_anisotropic_ellipse_kernel(rx * 2 + 1, ry * 2 + 1)
+        local_hi = cv2.dilate(after_a, nb_kernel, borderType=cv2.BORDER_REPLICATE)
+        local_lo = cv2.erode(after_a, nb_kernel, borderType=cv2.BORDER_REPLICATE)
+        delta_u8 = cv2.subtract(local_hi, local_lo)
+
+        after_u8 = after_a.copy()
+        edge_mask = delta_u8 > 10
+        if np.any(edge_mask):
+            b_e = blurred_u8[edge_mask].astype(np.float32)
+            lo_e = local_lo[edge_mask].astype(np.float32)
+            d_e = delta_u8[edge_mask].astype(np.float32)
+            after_u8[edge_mask] = np.where((b_e - lo_e) >= t_thresh * d_e, local_hi[edge_mask], local_lo[edge_mask])
+
+    if compute_haze and not negative and (kx > 1 or ky > 1):
+        # 隣接する太線の太り (gain_delta) が被さった部分はカスレから除外
+        gain_delta = cv2.subtract(after_u8, after_a)
+        haze_u8 = cv2.subtract(haze_raw, gain_delta)
         return after_u8, haze_u8
 
-    nb_kernel = make_anisotropic_ellipse_kernel(rx * 2 + 1, ry * 2 + 1)
-    local_hi = cv2.dilate(after_a, nb_kernel, borderType=cv2.BORDER_REPLICATE)
-    local_lo = cv2.erode(after_a, nb_kernel, borderType=cv2.BORDER_REPLICATE)
-    delta_u8 = cv2.subtract(local_hi, local_lo)
-
-    after_u8 = after_a.copy()
-    edge_mask = delta_u8 > 10
-    if np.any(edge_mask):
-        b_e = blurred_u8[edge_mask].astype(np.float32)
-        lo_e = local_lo[edge_mask].astype(np.float32)
-        d_e = delta_u8[edge_mask].astype(np.float32)
-        after_u8[edge_mask] = np.where((b_e - lo_e) >= t_thresh * d_e, local_hi[edge_mask], local_lo[edge_mask])
-
-    return after_u8, haze_u8
+    return after_u8, haze_raw
 
 
 def _find_sparse_active_rects(
@@ -500,13 +524,17 @@ def simulate_plate_coverage(
     if not negative:
         kx = max(1, int(round(p.min_line_v_mm * px_per_mm)))
         ky = max(1, int(round(p.min_line_h_mm * px_per_mm)))
-        kx_hi = max(kx + 1, int(round(p.min_line_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
-        ky_hi = max(ky + 1, int(round(p.min_line_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
+        kx_lo = max(1, int(round(p.min_line_v_mm * 0.65 * px_per_mm))) if kx > 1 else 1
+        ky_lo = max(1, int(round(p.min_line_h_mm * 0.65 * px_per_mm))) if ky > 1 else 1
     else:
         kx = max(1, int(round(p.min_knockout_v_mm * px_per_mm)))
         ky = max(1, int(round(p.min_knockout_h_mm * px_per_mm)))
-        kx_hi = max(kx + 1, int(round(p.min_knockout_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
-        ky_hi = max(ky + 1, int(round(p.min_knockout_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
+        kx_lo = max(1, int(round(p.min_knockout_v_mm * 0.65 * px_per_mm))) if kx > 1 else 1
+        ky_lo = max(1, int(round(p.min_knockout_h_mm * 0.65 * px_per_mm))) if ky > 1 else 1
+    if kx_lo >= kx and kx > 1:
+        kx_lo = kx - 1
+    if ky_lo >= ky and ky > 1:
+        ky_lo = ky - 1
 
     gx = max(0.0, p.gain_v_mm * px_per_mm)
     gy = max(0.0, p.gain_h_mm * px_per_mm)
@@ -536,7 +564,7 @@ def simulate_plate_coverage(
     h, w = before.shape
     roi_applied = False
     bg_val = 0 if not negative else 255
-    pad_a = max(kx_hi, ky_hi) if compute_haze else max(kx, ky)
+    pad_a = max(kx, ky)
     pad = pad_a + max(kx_odd // 2, ky_odd // 2, rx, ry) + 4
 
     sparse_rects = _find_sparse_active_rects(before, pad, bg_val, block=128)
@@ -551,7 +579,7 @@ def simulate_plate_coverage(
             sub_work = np.ascontiguousarray(before[py0:py1, px0:px1])
             sub_after, sub_haze = _simulate_plate_core(
                 sub_work, p, px_per_mm, negative,
-                kx, ky, kx_hi, ky_hi, gx, gy, k,
+                kx, ky, kx_lo, ky_lo, gx, gy, k,
                 sigma_x, sigma_y, kx_odd, ky_odd, rx, ry, t_thresh,
                 compute_haze=compute_haze,
             )
@@ -576,7 +604,7 @@ def simulate_plate_coverage(
                     sub_work = np.ascontiguousarray(before[ry0:ry1, rx0:rx1])
                     sub_after, sub_haze = _simulate_plate_core(
                         sub_work, p, px_per_mm, negative,
-                        kx, ky, kx_hi, ky_hi, gx, gy, k,
+                        kx, ky, kx_lo, ky_lo, gx, gy, k,
                         sigma_x, sigma_y, kx_odd, ky_odd, rx, ry, t_thresh,
                         compute_haze=compute_haze,
                     )
@@ -592,7 +620,7 @@ def simulate_plate_coverage(
     if not roi_applied:
         after_u8, haze_u8 = _simulate_plate_core(
             before, p, px_per_mm, negative,
-            kx, ky, kx_hi, ky_hi, gx, gy, k,
+            kx, ky, kx_lo, ky_lo, gx, gy, k,
             sigma_x, sigma_y, kx_odd, ky_odd, rx, ry, t_thresh,
             compute_haze=compute_haze,
         )
@@ -636,20 +664,24 @@ def compute_plate_haze(
     if not negative:
         kx = max(1, int(round(p.min_line_v_mm * px_per_mm)))
         ky = max(1, int(round(p.min_line_h_mm * px_per_mm)))
-        kx_hi = max(kx + 1, int(round(p.min_line_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
-        ky_hi = max(ky + 1, int(round(p.min_line_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
+        kx_lo = max(1, int(round(p.min_line_v_mm * 0.65 * px_per_mm))) if kx > 1 else 1
+        ky_lo = max(1, int(round(p.min_line_h_mm * 0.65 * px_per_mm))) if ky > 1 else 1
     else:
         kx = max(1, int(round(p.min_knockout_v_mm * px_per_mm)))
         ky = max(1, int(round(p.min_knockout_h_mm * px_per_mm)))
-        kx_hi = max(kx + 1, int(round(p.min_knockout_v_mm * 1.45 * px_per_mm))) if kx > 1 else 1
-        ky_hi = max(ky + 1, int(round(p.min_knockout_h_mm * 1.45 * px_per_mm))) if ky > 1 else 1
+        kx_lo = max(1, int(round(p.min_knockout_v_mm * 0.65 * px_per_mm))) if kx > 1 else 1
+        ky_lo = max(1, int(round(p.min_knockout_h_mm * 0.65 * px_per_mm))) if ky > 1 else 1
+    if kx_lo >= kx and kx > 1:
+        kx_lo = kx - 1
+    if ky_lo >= ky and ky > 1:
+        ky_lo = ky - 1
 
     if kx <= 1 and ky <= 1:
         return np.zeros_like(before, dtype=np.uint8)
 
     h, w = before.shape
     bg_val = 0 if not negative else 255
-    pad = max(kx_hi, ky_hi) + 4
+    pad = max(kx, ky) + 4
     sparse_rects = _find_sparse_active_rects(before, pad, bg_val, block=128)
     if sparse_rects is not None:
         haze_u8 = np.zeros((h, w), dtype=np.uint8)
@@ -659,7 +691,7 @@ def compute_plate_haze(
             px0 = max(0, x0 - pad)
             px1 = min(w, x1 + pad)
             sub_haze = _compute_haze_core(
-                np.ascontiguousarray(before[py0:py1, px0:px1]), negative, kx, ky, kx_hi, ky_hi
+                np.ascontiguousarray(before[py0:py1, px0:px1]), negative, kx, ky, kx_lo, ky_lo
             )
             oy = y0 - py0
             ox = x0 - px0
@@ -677,13 +709,13 @@ def compute_plate_haze(
                 rx1 = min(w, int(col_idx[-1]) + 1 + pad)
                 if (ry1 - ry0) * (rx1 - rx0) < int(0.72 * h * w):
                     sub_haze = _compute_haze_core(
-                        np.ascontiguousarray(before[ry0:ry1, rx0:rx1]), negative, kx, ky, kx_hi, ky_hi
+                        np.ascontiguousarray(before[ry0:ry1, rx0:rx1]), negative, kx, ky, kx_lo, ky_lo
                     )
                     haze_u8 = np.zeros((h, w), dtype=np.uint8)
                     haze_u8[ry0:ry1, rx0:rx1] = sub_haze
                     return haze_u8
 
-    return _compute_haze_core(before, negative, kx, ky, kx_hi, ky_hi)
+    return _compute_haze_core(before, negative, kx, ky, kx_lo, ky_lo)
 
 
 def render_sim_rgb(
@@ -699,30 +731,33 @@ def render_sim_rgb(
     out[:, :] = paper_rgb
     out[result.after > 0] = ink_rgb
 
-    # 境界カスレ帯（1.0x〜1.45x）をベタ潰れと明確に区別できるよう、強い白抜け途切れ＋薄い掠れインキで表現
+    # 境界カスレ帯（太りなしの不安定版領域）を、版飛び・インキ途切れに近いマクロ塊＋細粒カスレでリアル表現
     if np.any(result.haze):
         ox, oy = world_origin_px
         yy = np.arange(oy, oy + h, dtype=np.int64)[:, None]
         xx = np.arange(ox, ox + w, dtype=np.int64)[None, :]
-        # ワールド座標固定のマルチスケール途切れハッシュ（ズーム・パン・タイル境界でも完全連続）
-        bx = xx // 3
-        by = yy // 3
+        # ワールド座標固定の 3 スケール途切れハッシュ（マクロ版飛び ~0.12mm + 中粒 ~0.04mm + 微粒）
+        mx = xx // 11
+        my = yy // 11
+        bx = xx // 4
+        by = yy // 4
+        macro_hash = ((mx * 2654435761) ^ (my * 2246822519)) & 0xFF
         coarse_hash = ((bx * 73856093) ^ (by * 19349663)) & 0xFF
         fine_hash = ((xx * 83492791) ^ (yy * 49979687)) & 0xFF
 
         if not result.negative:
-            target = (result.haze > 0) & (result.after > 0)
-            # 約 68% を紙白へ完全に飛ばし、約 22% を薄グレー掠れ、約 10% のみインキ粒を残す
-            pale_ink = tuple(int(ink_rgb[c] * 0.32 + paper_rgb[c] * 0.68) for c in range(3))
-            mid_ink = tuple(int(ink_rgb[c] * 0.62 + paper_rgb[c] * 0.38) for c in range(3))
-            out[target] = paper_rgb
-            out[target & (coarse_hash < 92) & (fine_hash < 165)] = pale_ink
-            out[target & (coarse_hash < 42) & (fine_hash < 110)] = mid_ink
-        else:
+            # 基準未達 (0.65x〜1.0x) の未太り領域: 大半は紙白へ抜け落ち、元の細線幅の内側にわずかな途切れインキだけ残す
             target = (result.haze > 0) & (result.after == 0)
-            # 白抜きカスレ: 白抜き内部へインキがまだらに侵入して詰まりかける表現
-            clog_ink = tuple(int(ink_rgb[c] * 0.72 + paper_rgb[c] * 0.28) for c in range(3))
-            out[target & (coarse_hash < 155)] = clog_ink
+            pale_ink = tuple(int(ink_rgb[c] * 0.28 + paper_rgb[c] * 0.72) for c in range(3))
+            mid_ink = tuple(int(ink_rgb[c] * 0.64 + paper_rgb[c] * 0.36) for c in range(3))
+            keep_patch = target & (macro_hash < 112)
+            out[keep_patch & (coarse_hash < 125) & (fine_hash < 180)] = pale_ink
+            out[keep_patch & (coarse_hash < 62) & (fine_hash < 130)] = mid_ink
+        else:
+            # 白抜き基準未達 (0.65x〜1.0x): 大半がインキで埋まり、わずかにピンホール状の白抜けが残る
+            target = (result.haze > 0) & (result.after > 0)
+            pinhole_ink = tuple(int(ink_rgb[c] * 0.28 + paper_rgb[c] * 0.72) for c in range(3))
+            out[target & (macro_hash < 92) & (coarse_hash < 110)] = pinhole_ink
 
     return out
 
@@ -736,15 +771,15 @@ def render_diff_rgb(
     haze_rgb: tuple[int, int, int] = (96, 165, 250),     # 水色 (#60A5FA): カスレ危険域
     fill_in_rgb: tuple[int, int, int] = (239, 68, 68),   # 赤 (#EF4444): 潰れ・太り
 ) -> np.ndarray:
-    """差分オーバーレイ RGB 画像を生成する（欠落=青、カスレ危険域=水色、潰れ・太り=赤、正常保持=濃灰）。"""
+    """差分オーバーレイ RGB 画像を生成する（欠落=青、カスレ=水色、潰れ・太り=赤、正常保持=濃灰）。"""
     h, w = result.before.shape
     out = np.empty((h, w, 3), dtype=np.uint8)
     out[:, :] = paper_rgb
 
     kept = (result.before > 0) & (result.after > 0)
     out[kept] = kept_rgb
-    if np.any(result.haze):
-        out[kept & (result.haze > 0)] = haze_rgb
     out[result.dropout > 0] = dropout_rgb
+    if np.any(result.haze):
+        out[result.haze > 0] = haze_rgb
     out[result.fill_in > 0] = fill_in_rgb
     return out

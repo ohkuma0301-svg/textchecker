@@ -245,8 +245,11 @@ def _apply_haze_to_coverage_u8(
     ox, oy = world_origin_px
     wx = xs.astype(np.int64) + int(ox)
     wy = ys.astype(np.int64) + int(oy)
-    bx = wx // 3
-    by = wy // 3
+    mx = wx // 11
+    my = wy // 11
+    bx = wx // 4
+    by = wy // 4
+    macro_hash = ((mx * 2654435761) ^ (my * 2246822519)) & 0xFF
     coarse_hash = ((bx * 73856093) ^ (by * 19349663)) & 0xFF
     fine_hash = ((wx * 83492791) ^ (wy * 49979687)) & 0xFF
 
@@ -256,19 +259,23 @@ def _apply_haze_to_coverage_u8(
 
     pos_idx = ~is_neg
     if np.any(pos_idx):
+        mh = macro_hash[pos_idx]
         ch = coarse_hash[pos_idx]
         fh = fine_hash[pos_idx]
-        drop_scale = np.ones(ch.shape, dtype=np.float32)
-        drop_scale[(ch < 92) & (fh < 165)] = 0.68
-        drop_scale[(ch < 42) & (fh < 110)] = 0.35
-        new_pos = np.clip(aft_vals[pos_idx] - hz_vals[pos_idx] * drop_scale, 0.0, 255.0).astype(np.uint8)
+        # 基準未達 (0.65x〜1.0x) の未太り細線: 大半は紙白へ抜け落ち、元の細線幅の内側に不安定な掠れ片だけ残る
+        keep_scale = np.zeros(ch.shape, dtype=np.float32)
+        keep_patch = mh < 112
+        keep_scale[keep_patch & (ch < 125) & (fh < 180)] = 0.28
+        keep_scale[keep_patch & (ch < 62) & (fh < 130)] = 0.64
+        new_pos = np.clip(aft_vals[pos_idx] + hz_vals[pos_idx] * keep_scale, 0.0, 255.0).astype(np.uint8)
         out[ys[pos_idx], xs[pos_idx]] = new_pos
 
     if np.any(is_neg):
-        clog = is_neg & (coarse_hash < 155)
-        if np.any(clog):
-            new_neg = np.clip(aft_vals[clog] + hz_vals[clog] * 0.72, 0.0, 255.0).astype(np.uint8)
-            out[ys[clog], xs[clog]] = new_neg
+        # 白抜き基準未達 (0.65x〜1.0x): 大半がインキで埋まり、ごく一部のピンホール状白抜けだけ残る
+        pinhole = is_neg & (macro_hash < 92) & (coarse_hash < 110)
+        if np.any(pinhole):
+            new_neg = np.clip(aft_vals[pinhole] - hz_vals[pinhole] * 0.72, 0.0, 255.0).astype(np.uint8)
+            out[ys[pinhole], xs[pinhole]] = new_neg
 
     return out
 
