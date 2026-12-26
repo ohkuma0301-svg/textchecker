@@ -262,7 +262,139 @@ export interface WorldTileMeta {
   y0: number;
   x1: number;
   y1: number;
+  dpi?: number;
   active_plates: string[];
+}
+
+export interface WorldTileBundleEntry {
+  tx: number;
+  ty: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  dpi: number;
+  active_plates: string[];
+  before: Record<string, ArrayBuffer>;
+  after: Record<string, ArrayBuffer>;
+  diff_marks: Record<string, ArrayBuffer>;
+}
+
+export interface WorldTilesBundleResult {
+  dpi: number;
+  tiles: Record<string, WorldTileBundleEntry>;
+}
+
+export async function fetchWorldTilesBundle(
+  jobId: string,
+  pageIdx: number,
+  tileKeys: string[],
+  simParams: SimParams,
+  negBoxes: [number, number, number, number][],
+  opts: {
+    layers: ("before" | "after" | "diff_marks")[];
+    simPlates?: string[] | null;
+    beforeDpi?: 600 | 1200;
+    maxPx?: number;
+    force?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<WorldTilesBundleResult> {
+  const q = new URLSearchParams({
+    tiles: tileKeys.join(","),
+    layers: opts.layers.join(","),
+    before_dpi: String(opts.beforeDpi ?? 1200),
+    max_px: String(opts.maxPx ?? 1536),
+    force: String(Boolean(opts.force)),
+    min_line_v_mm: String(simParams.min_line_v_mm),
+    min_line_h_mm: String(simParams.min_line_h_mm),
+    min_knockout_v_mm: String(simParams.min_knockout_v_mm),
+    min_knockout_h_mm: String(simParams.min_knockout_h_mm),
+    gain_v_mm: String(simParams.gain_v_mm),
+    gain_h_mm: String(simParams.gain_h_mm),
+    bleed_strength: String(simParams.bleed_strength),
+  });
+  if (opts.simPlates !== undefined && opts.simPlates !== null) {
+    q.set("sim_plates", opts.simPlates.join(","));
+  }
+  if (negBoxes.length > 0) {
+    q.set("neg_boxes", JSON.stringify(negBoxes));
+  }
+  const resp = await fetch(`/api/jobs/${jobId}/pages/${pageIdx}/world-tiles/bundle?${q.toString()}`, {
+    signal,
+  });
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const data = await resp.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      // ignore
+    }
+    throw new ApiError(msg, String(resp.status));
+  }
+  const buf = await resp.arrayBuffer();
+  if (buf.byteLength < 4) {
+    throw new Error("Invalid world-tiles bundle response");
+  }
+  const dv = new DataView(buf);
+  const headerLen = dv.getUint32(0, false);
+  if (4 + headerLen > buf.byteLength) {
+    throw new Error("Truncated world-tiles bundle header");
+  }
+  const headerJson = new TextDecoder().decode(new Uint8Array(buf, 4, headerLen));
+  const parsed = JSON.parse(headerJson) as {
+    dpi: number;
+    tiles: Record<
+      string,
+      {
+        tx: number;
+        ty: number;
+        x0: number;
+        y0: number;
+        x1: number;
+        y1: number;
+        dpi: number;
+        active_plates: string[];
+        before?: Record<string, [number, number]>;
+        after?: Record<string, [number, number]>;
+        diff_marks?: Record<string, [number, number]>;
+      }
+    >;
+  };
+
+  const bodyBase = 4 + headerLen;
+  const sliceMap = (m?: Record<string, [number, number]>): Record<string, ArrayBuffer> => {
+    const out: Record<string, ArrayBuffer> = {};
+    if (!m) return out;
+    for (const [pname, range] of Object.entries(m)) {
+      const [off, len] = range;
+      const start = bodyBase + off;
+      const end = start + len;
+      if (len > 0 && end <= buf.byteLength) {
+        out[pname] = buf.slice(start, end);
+      }
+    }
+    return out;
+  };
+
+  const tiles: Record<string, WorldTileBundleEntry> = {};
+  for (const [key, t] of Object.entries(parsed.tiles ?? {})) {
+    tiles[key] = {
+      tx: t.tx,
+      ty: t.ty,
+      x0: t.x0,
+      y0: t.y0,
+      x1: t.x1,
+      y1: t.y1,
+      dpi: t.dpi || parsed.dpi || 1200,
+      active_plates: t.active_plates ?? [],
+      before: sliceMap(t.before),
+      after: sliceMap(t.after),
+      diff_marks: sliceMap(t.diff_marks),
+    };
+  }
+  return { dpi: parsed.dpi || 1200, tiles };
 }
 
 export async function prepareWorldTiles(

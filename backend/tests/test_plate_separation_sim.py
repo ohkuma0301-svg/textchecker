@@ -644,3 +644,100 @@ def test_selective_sim_plates_two_layer_cache_and_auto_check_filter(tmp_path: Pa
     )
     assert r_run_empty.status_code == 200
     assert r_run_empty.json()["findings"] == []
+
+
+def test_world_tiles_bundle_adaptive_dpi_and_force_refresh(tmp_path: Path) -> None:
+    """単一バイナリバンドル API (/world-tiles/bundle) が 600/1200dpi 適応描画・
+    before/after/diff_marks 一括パック・force=true キャッシュ再計算を正しく処理すること。
+    """
+    import json
+    import struct
+
+    pdf_path = tmp_path / "bundle_test.pdf"
+    db = DocBuilder()
+    p = db.new_page(60.0, 40.0)
+    p.rect(4.0, 4.0, 20.0, 20.0, color=CMYK(c=1.0))
+    p.rect(12.0, 10.0, 30.0, 15.0, color=CMYK(k=1.0))
+    db.save(pdf_path)
+
+    app = create_app(
+        storage_root=tmp_path / "jobs",
+        preset_store=PresetStore(path=tmp_path / "presets.json"),
+    )
+    client = TestClient(app)
+    with open(pdf_path, "rb") as f:
+        up = client.post("/api/jobs", files={"file": ("bundle_test.pdf", f, "application/pdf")})
+    assert up.status_code == 200
+    job_id = up.json()["job_id"]
+
+    def _parse_bundle(raw: bytes) -> tuple[dict, bytes]:
+        assert len(raw) >= 4
+        hlen = struct.unpack(">I", raw[:4])[0]
+        assert 4 + hlen <= len(raw)
+        header = json.loads(raw[4 : 4 + hlen].decode("utf-8"))
+        return header, raw[4 + hlen :]
+
+    # 1) 中倍率向け 600dpi before バンドル (2タイル一括)
+    r600 = client.get(
+        f"/api/jobs/{job_id}/pages/0/world-tiles/bundle",
+        params={"tiles": "0_0,1_0", "layers": "before", "before_dpi": 600},
+    )
+    assert r600.status_code == 200
+    hdr600, body600 = _parse_bundle(r600.content)
+    assert hdr600["dpi"] == 600
+    assert "0_0" in hdr600["tiles"] and "1_0" in hdr600["tiles"]
+    t00_600 = hdr600["tiles"]["0_0"]
+    assert t00_600["dpi"] == 600
+    assert "Cyan" in t00_600["before"] and "Black" in t00_600["before"]
+    off, ln = t00_600["before"]["Black"]
+    img600 = _decode_png(body600[off : off + ln])
+    assert 500 <= img600.shape[1] <= 620, f"600dpi 24mm タイル幅が想定外: {img600.shape}"
+
+    # 2) 深拡大で 1200dpi へ昇格（600dpi キャッシュと衝突せず 1134px が返ること）
+    r1200 = client.get(
+        f"/api/jobs/{job_id}/pages/0/world-tiles/bundle",
+        params={"tiles": "0_0", "layers": "before", "before_dpi": 1200},
+    )
+    assert r1200.status_code == 200
+    hdr1200, body1200 = _parse_bundle(r1200.content)
+    assert hdr1200["dpi"] == 1200
+    t00_1200 = hdr1200["tiles"]["0_0"]
+    assert t00_1200["dpi"] == 1200
+    off2, ln2 = t00_1200["before"]["Black"]
+    img1200 = _decode_png(body1200[off2 : off2 + ln2])
+    assert 1080 <= img1200.shape[1] <= 1200, f"1200dpi 24mm タイル幅が想定外: {img1200.shape}"
+
+    # 3) before + after + diff_marks 一括バンドル（sim_plates=Black のみ after/diff_marks 生成）
+    r_all = client.get(
+        f"/api/jobs/{job_id}/pages/0/world-tiles/bundle",
+        params={
+            "tiles": "0_0",
+            "layers": "before,after,diff_marks",
+            "sim_plates": "Black",
+            "gain_v_mm": 0.04,
+            "gain_h_mm": 0.04,
+        },
+    )
+    assert r_all.status_code == 200
+    hdr_all, body_all = _parse_bundle(r_all.content)
+    t00_all = hdr_all["tiles"]["0_0"]
+    assert "Cyan" in t00_all["before"] and "Black" in t00_all["before"]
+    assert "Black" in t00_all["after"] and "Cyan" not in t00_all["after"]
+    assert "Black" in t00_all["diff_marks"] and "Cyan" not in t00_all["diff_marks"]
+    for bucket in (t00_all["before"], t00_all["after"], t00_all["diff_marks"]):
+        for o, l in bucket.values():
+            png_bytes = body_all[o : o + l]
+            assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+            dec = _decode_png(png_bytes)
+            assert dec.shape[0] > 0 and dec.shape[1] > 0
+
+    # 4) force=true でキャッシュ破棄して再計算できること
+    r_force = client.get(
+        f"/api/jobs/{job_id}/pages/0/world-tiles/bundle",
+        params={"tiles": "0_0", "layers": "before", "before_dpi": 600, "force": "true"},
+    )
+    assert r_force.status_code == 200
+    hdr_f, body_f = _parse_bundle(r_force.content)
+    assert hdr_f["tiles"]["0_0"]["dpi"] == 600
+    of_f, ln_f = hdr_f["tiles"]["0_0"]["before"]["Cyan"]
+    assert body_f[of_f : of_f + ln_f][:8] == b"\x89PNG\r\n\x1a\n"

@@ -1271,6 +1271,31 @@ body {
   color: #6ee7b7;
 }
 
+.progress-pill.overview {
+  background: #1f2430;
+  border: 1px solid #475569;
+  color: #cbd5e1;
+}
+
+.progress-pill.error {
+  background: #36171d;
+  border: 1px solid #ef4444;
+  color: #fca5a5;
+}
+
+.btn-recalc {
+  background: #1e293b;
+  border-color: #38bdf8;
+  color: #bae6fd;
+  font-weight: 600;
+}
+
+.btn-recalc:hover:not(:disabled) {
+  background: #0284c7;
+  border-color: #7dd3fc;
+  color: #ffffff;
+}
+
 .progress-mini-track {
   width: 56px;
   height: 6px;
@@ -1739,12 +1764,25 @@ body {
 /* === 見当ズレ 24mm タイルシームレス合成＆白フチネオン強調オーバーレイ === */
 .reg-world-tiles-host {
   position: absolute;
-  background: #ffffff;
+  background: transparent;
   isolation: isolate;
   overflow: hidden;
   pointer-events: none;
   user-select: none;
   z-index: 2;
+}
+
+.reg-tile-backing-full {
+  position: absolute;
+  inset: 0;
+  background: #ffffff;
+  pointer-events: none;
+}
+
+.reg-tile-backing {
+  position: absolute;
+  background: #ffffff;
+  pointer-events: none;
 }
 
 .reg-plate-tile-group {

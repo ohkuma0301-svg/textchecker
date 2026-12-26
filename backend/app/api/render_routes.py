@@ -22,6 +22,7 @@ from ..render import (
     sample_ink_values,
 )
 from ..sim import (
+    build_world_tiles_bundle,
     prepare_viewport_sim,
     prepare_world_tiles,
     render_base_sim_layer_png,
@@ -447,8 +448,10 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
         bleed_strength: float = Query(0.35),
         neg_boxes: str | None = Query(None),
         sim_plates: str | None = Query(None),
+        before_dpi: int = Query(1200, ge=300, le=2400),
+        force: bool = Query(False),
     ) -> dict[str, Any]:
-        """未キャッシュの 24mm 固定ワールドタイル群だけを一括 2400 dpi 分版＆並列シミュレートする。"""
+        """未キャッシュの 24mm 固定ワールドタイル群だけを一括分版＆並列シミュレートする。"""
         job, pg = _require_job_page(job_id, page_idx)
 
         coords: list[tuple[int, int]] = []
@@ -489,10 +492,94 @@ def build_render_router(jobs: JobStore, max_preview_px: int) -> APIRouter:
                 sim_plates=target_sim_plates,
                 progress_cb=_on_tile_progress,
                 base_plate_covs=job.base_plate_covs.get(page_idx),
+                before_dpi=float(before_dpi),
+                force=force,
             )
             with job.progress_lock:
                 job.tile_progress = {"running": False, "percent": 85, "stage": "render"}
             return res
+        except Exception:
+            with job.progress_lock:
+                job.tile_progress = {"running": False, "percent": 0, "stage": "error"}
+            raise
+
+    @router.get("/api/jobs/{job_id}/pages/{page_idx}/world-tiles/bundle")
+    async def get_world_tiles_bundle(
+        job_id: str,
+        page_idx: int,
+        tiles: str = Query(..., description="カンマ区切りの tx_ty 座標一覧（例: 3_5,4_5）"),
+        layers: str = Query("before", description="カンマ区切りの必要レイヤー種別（before,after,diff_marks）"),
+        before_dpi: int = Query(1200, ge=300, le=2400),
+        max_px: int = Query(1536, ge=256, le=2400),
+        force: bool = Query(False),
+        min_line_v_mm: float = Query(0.05),
+        min_line_h_mm: float = Query(0.05),
+        min_knockout_v_mm: float = Query(0.08),
+        min_knockout_h_mm: float = Query(0.08),
+        gain_v_mm: float = Query(0.015),
+        gain_h_mm: float = Query(0.015),
+        bleed_strength: float = Query(0.35),
+        neg_boxes: str | None = Query(None),
+        sim_plates: str | None = Query(None),
+    ) -> Response:
+        """複数 24mm ワールドタイルの全 PNG レイヤーを 1 回の HTTP レスポンスにバイナリバンドルして返す。"""
+        job, pg = _require_job_page(job_id, page_idx)
+
+        coords: list[tuple[int, int]] = []
+        for tok in tiles.split(","):
+            tok = tok.strip()
+            if "_" not in tok:
+                continue
+            try:
+                tx_s, ty_s = tok.split("_", 1)
+                coords.append((int(tx_s), int(ty_s)))
+            except ValueError:
+                continue
+
+        layer_set = {tok.strip() for tok in layers.split(",") if tok.strip() in ("before", "after", "diff_marks")}
+        if not layer_set:
+            layer_set = {"before"}
+
+        sim_params = build_sim_params(
+            min_line_v_mm, min_line_h_mm, min_knockout_v_mm, min_knockout_h_mm,
+            gain_v_mm, gain_h_mm, bleed_strength,
+        )
+        parsed_neg = parse_neg_boxes(neg_boxes)
+        target_sim_plates = parse_plate_list(sim_plates)
+
+        def _on_tile_progress(percent: int, stage: str) -> None:
+            with job.progress_lock:
+                job.tile_progress = {"running": True, "percent": percent, "stage": stage}
+
+        _on_tile_progress(5, "prepare")
+        try:
+            payload = await anyio.to_thread.run_sync(
+                lambda: build_world_tiles_bundle(
+                    pdf_path=job.pdf_path,
+                    page_idx=page_idx,
+                    page_w_mm=pg.width_mm,
+                    page_h_mm=pg.height_mm,
+                    tile_coords=coords,
+                    sim_params=sim_params,
+                    neg_boxes=parsed_neg,
+                    tile_cache=job.sim_tile_cache,
+                    inks=job.doc.inks,
+                    layers=layer_set,
+                    sim_plates=target_sim_plates,
+                    before_dpi=float(before_dpi),
+                    max_px=max_px,
+                    force=force,
+                    progress_cb=_on_tile_progress,
+                    base_plate_covs=job.base_plate_covs.get(page_idx),
+                )
+            )
+            with job.progress_lock:
+                job.tile_progress = {"running": False, "percent": 100, "stage": "done"}
+            return Response(
+                content=payload,
+                media_type="application/octet-stream",
+                headers={"Cache-Control": "no-store"},
+            )
         except Exception:
             with job.progress_lock:
                 job.tile_progress = {"running": False, "percent": 0, "stage": "error"}

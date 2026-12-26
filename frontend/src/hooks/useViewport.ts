@@ -66,6 +66,17 @@ export function useViewport({
     origPanY: number;
     moved: boolean;
   }>({ active: false, startX: 0, startY: 0, origPanX: 0, origPanY: 0, moved: false });
+  const panRafRef = useRef<number | null>(null);
+  const pendingPanRef = useRef<{ panX: number; panY: number } | null>(null);
+  const wheelRafRef = useRef<number | null>(null);
+  const pendingWheelRef = useRef<{ factor: number; mx: number; my: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (panRafRef.current !== null) window.cancelAnimationFrame(panRafRef.current);
+      if (wheelRafRef.current !== null) window.cancelAnimationFrame(wheelRafRef.current);
+    };
+  }, []);
 
   const clearRuler = useCallback(() => setRulerLine(null), []);
 
@@ -159,7 +170,7 @@ export function useViewport({
     });
   }, []);
 
-  // マウスホイール: カーソル位置中心ズーム
+  // マウスホイール: カーソル位置中心ズーム（rAF コアレスで高速スクロール時も 60/120fps を維持）
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -170,16 +181,41 @@ export function useViewport({
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
       const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
-      setAnimateView(false);
-      setView((prev) => {
-        const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
-        const docX = (mx - prev.panX) / prev.scale;
-        const docY = (my - prev.panY) / prev.scale;
-        return { scale: nextScale, panX: mx - docX * nextScale, panY: my - docY * nextScale };
-      });
+      const prevPending = pendingWheelRef.current;
+      pendingWheelRef.current = {
+        factor: prevPending ? prevPending.factor * factor : factor,
+        mx,
+        my,
+      };
+      if (wheelRafRef.current === null) {
+        wheelRafRef.current = window.requestAnimationFrame(() => {
+          wheelRafRef.current = null;
+          const req = pendingWheelRef.current;
+          pendingWheelRef.current = null;
+          if (!req) return;
+          setAnimateView(false);
+          setView((prev) => {
+            const nextScale = clamp(prev.scale * req.factor, MIN_SCALE, MAX_SCALE);
+            const docX = (req.mx - prev.panX) / prev.scale;
+            const docY = (req.my - prev.panY) / prev.scale;
+            return {
+              scale: nextScale,
+              panX: req.mx - docX * nextScale,
+              panY: req.my - docY * nextScale,
+            };
+          });
+        });
+      }
     };
     el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      if (wheelRafRef.current !== null) {
+        window.cancelAnimationFrame(wheelRafRef.current);
+        wheelRafRef.current = null;
+      }
+      pendingWheelRef.current = null;
+    };
   }, [job]);
 
   const clientToMm = useCallback(
@@ -264,11 +300,23 @@ export function useViewport({
         const dx = e.clientX - dragRef.current.startX;
         const dy = e.clientY - dragRef.current.startY;
         if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragRef.current.moved = true;
-        setView((prev) => ({
-          ...prev,
+        pendingPanRef.current = {
           panX: dragRef.current.origPanX + dx,
           panY: dragRef.current.origPanY + dy,
-        }));
+        };
+        if (panRafRef.current === null) {
+          panRafRef.current = window.requestAnimationFrame(() => {
+            panRafRef.current = null;
+            const nextPan = pendingPanRef.current;
+            pendingPanRef.current = null;
+            if (!nextPan) return;
+            setView((prev) => ({
+              ...prev,
+              panX: nextPan.panX,
+              panY: nextPan.panY,
+            }));
+          });
+        }
       }
     },
     [clientToMm, pageIdx]
@@ -300,6 +348,15 @@ export function useViewport({
     }
     if (dragRef.current.active) {
       dragRef.current.active = false;
+      if (panRafRef.current !== null) {
+        window.cancelAnimationFrame(panRafRef.current);
+        panRafRef.current = null;
+      }
+      const flushPan = pendingPanRef.current;
+      pendingPanRef.current = null;
+      if (flushPan) {
+        setView((prev) => ({ ...prev, panX: flushPan.panX, panY: flushPan.panY }));
+      }
       setIsPanning(false);
     }
   }, [draftNegBox, pageIdx, setDrawNegMode, setNegativeRegions]);

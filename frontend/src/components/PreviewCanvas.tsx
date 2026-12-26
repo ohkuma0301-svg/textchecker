@@ -134,7 +134,7 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
     Boolean(regOverlayKey) &&
     (regViewMode === "highlight" || (regViewMode === "split" && regHighlightGaps));
 
-  // 見当ズレモード用: 表示中の全 24mm タイルが揃ったときのみシームレスに一括合成（境界クリップ欠けゼロ）
+  // 見当ズレモード用: 準備済みの 24mm タイルから即座にプログレッシブ合成（パン移動時に既存タイルがボケ戻らない）
   const regTileHost = useMemo(() => {
     if (!isReg || isOverviewSim || !tileGridView || !currentPage) return null;
     const readyByKey = new Map<string, CachedWorldTile>();
@@ -144,18 +144,38 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
       );
       if (hasAll) readyByKey.set(tile.key, tile);
     }
+    if (readyByKey.size === 0) return null;
+
+    let allVisibleReady = true;
     for (let ty = tileGridView.ty0; ty <= tileGridView.ty1; ty++) {
       for (let tx = tileGridView.tx0; tx <= tileGridView.tx1; tx++) {
-        if (!readyByKey.has(`${tx}_${ty}`)) return null;
+        if (!readyByKey.has(`${tx}_${ty}`)) {
+          allVisibleReady = false;
+          break;
+        }
       }
+      if (!allVisibleReady) break;
     }
-    const gx0 = tileGridView.tx0 * WORLD_TILE_MM * BASE_PX_PER_MM;
-    const gy0 = tileGridView.ty0 * WORLD_TILE_MM * BASE_PX_PER_MM;
-    const gx1 =
-      Math.min(currentPage.width_mm, (tileGridView.tx1 + 1) * WORLD_TILE_MM) * BASE_PX_PER_MM;
-    const gy1 =
-      Math.min(currentPage.height_mm, (tileGridView.ty1 + 1) * WORLD_TILE_MM) * BASE_PX_PER_MM;
-    return { gx0, gy0, gx1, gy1, tiles: Array.from(readyByKey.values()) };
+
+    const readyTiles = Array.from(readyByKey.values());
+    let minX = tileGridView.tx0 * WORLD_TILE_MM;
+    let minY = tileGridView.ty0 * WORLD_TILE_MM;
+    let maxX = Math.min(currentPage.width_mm, (tileGridView.tx1 + 1) * WORLD_TILE_MM);
+    let maxY = Math.min(currentPage.height_mm, (tileGridView.ty1 + 1) * WORLD_TILE_MM);
+    for (const t of readyTiles) {
+      if (t.x0 < minX) minX = t.x0;
+      if (t.y0 < minY) minY = t.y0;
+      if (t.x1 > maxX) maxX = t.x1;
+      if (t.y1 > maxY) maxY = t.y1;
+    }
+    return {
+      gx0: minX * BASE_PX_PER_MM,
+      gy0: minY * BASE_PX_PER_MM,
+      gx1: maxX * BASE_PX_PER_MM,
+      gy1: maxY * BASE_PX_PER_MM,
+      allVisibleReady,
+      tiles: readyTiles,
+    };
   }, [isReg, isOverviewSim, tileGridView, currentPage, renderedWorldTiles]);
 
   // 高倍率時の 1200 dpi 白フチ強調タイル一覧
@@ -281,6 +301,7 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
                             src={url}
                             alt=""
                             className="plate-layer-img"
+                            decoding="async"
                             draggable={false}
                             style={{ visibility: isOn ? "visible" : "hidden" }}
                           />
@@ -361,6 +382,7 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
                               src={url}
                               alt=""
                               className="plate-layer-img"
+                              decoding="async"
                               draggable={false}
                               style={{ visibility: isOn ? "visible" : "hidden" }}
                             />
@@ -522,7 +544,7 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
                   })}
                 </div>
 
-                {/* 24mm 2400 dpi 高精細シームレス版ズレ合成（版ごとにグループ並列移動＋乗算合成 = 境界クリップ欠けゼロ） */}
+                {/* 24mm 高精細シームレス版ズレ合成（プログレッシブ表示でパン時もボケ戻りゼロ） */}
                 {regTileHost && (
                   <div
                     className="reg-world-tiles-host"
@@ -533,6 +555,22 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
                       height: regTileHost.gy1 - regTileHost.gy0,
                     }}
                   >
+                    {regTileHost.allVisibleReady ? (
+                      <div className="reg-tile-backing-full" />
+                    ) : (
+                      regTileHost.tiles.map((tile) => (
+                        <div
+                          key={`bg-${tile.key}`}
+                          className="reg-tile-backing"
+                          style={{
+                            left: tile.x0 * BASE_PX_PER_MM - regTileHost.gx0,
+                            top: tile.y0 * BASE_PX_PER_MM - regTileHost.gy0,
+                            width: (tile.x1 - tile.x0) * BASE_PX_PER_MM,
+                            height: (tile.y1 - tile.y0) * BASE_PX_PER_MM,
+                          }}
+                        />
+                      ))
+                    )}
                     {job.inks.map((ink) => {
                       const isOn = enabledPlates[ink.name] !== false;
                       if (!isOn) return null;
@@ -559,6 +597,7 @@ export const PreviewCanvas = React.memo(function PreviewCanvas({
                                 src={url}
                                 alt=""
                                 className="world-tile-img"
+                                decoding="async"
                                 draggable={false}
                                 style={{
                                   left: tile.x0 * BASE_PX_PER_MM - regTileHost.gx0,

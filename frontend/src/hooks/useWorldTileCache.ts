@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  buildWorldTileLayerUrl,
-  fetchJobProgress,
-  prepareWorldTiles,
-} from "../api";
+import { fetchJobProgress, fetchWorldTilesBundle } from "../api";
 import type { AppMode, JobSummary, PreviewMode, SimParams } from "../types";
 import { createPlatePairFromPngBytes, isWhiteLikeInk } from "../utils/platePng";
 
 export const BASE_PX_PER_MM = 4;
 export const WORLD_TILE_MM = 24.0;
-const MAX_BROWSER_WORLD_TILES = 64;
+const MAX_BROWSER_WORLD_TILES = 128;
+
+export type TileStatus = "loading" | "hd" | "overview" | "error";
 
 export interface CachedWorldTile {
   key: string;
@@ -19,6 +17,7 @@ export interface CachedWorldTile {
   y0: number;
   x1: number;
   y1: number;
+  beforeDpi: number;
   activePlates: string[];
   beforeColor: Record<string, string>;
   beforeMono: Record<string, string>;
@@ -37,6 +36,7 @@ export interface TileGridView {
   ty1: number;
   numTiles: number;
   isOverview: boolean;
+  targetBeforeDpi: 600 | 1200;
   gridKey: string;
 }
 
@@ -107,24 +107,42 @@ export function useWorldTileCache({
   const [worldTilesVer, setWorldTilesVer] = useState(0);
   const [tileLoading, setTileLoading] = useState(false);
   const [showTileToast, setShowTileToast] = useState(false);
+  const [tileStatus, setTileStatus] = useState<TileStatus>("overview");
+  const [activeTileDpi, setActiveTileDpi] = useState<number>(600);
   const [tileProgress, setTileProgress] = useState<{ percent: number; stage: string }>({
     percent: 100,
     stage: "done",
   });
   const [isOverviewSim, setIsOverviewSim] = useState(true);
+  const [forceHighRes, setForceHighRes] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const pendingForceBackendRef = useRef(false);
 
   const clearWorldTiles = useCallback(() => {
     for (const tile of worldTilesRef.current.values()) {
       revokeWorldTileUrls(tile);
     }
     worldTilesRef.current.clear();
+    setForceHighRes(false);
+    pendingForceBackendRef.current = false;
     setWorldTilesVer((v) => v + 1);
+  }, []);
+
+  const clearForceHighRes = useCallback(() => {
+    setForceHighRes(false);
   }, []);
 
   const resetTileStatus = useCallback(() => {
     setTileLoading(false);
     setShowTileToast(false);
+    setTileStatus("overview");
     setTileProgress({ percent: 100, stage: "done" });
+  }, []);
+
+  const forceReloadTiles = useCallback(() => {
+    pendingForceBackendRef.current = true;
+    setForceHighRes(true);
+    setReloadNonce((n) => n + 1);
   }, []);
 
   useEffect(() => {
@@ -161,11 +179,15 @@ export function useWorldTileCache({
     const ty1 = clamp(Math.floor(Math.max(visY1 - 1e-6, visY0) / WORLD_TILE_MM), ty0, maxTy);
     const numTiles = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
 
+    const isBeforeOrReg = previewMode === "before" || appMode === "registration";
     const hasSpotInks = job.inks.some((i) => i.kind === "spot");
-    const exactLimit = hasSpotInks ? 16 : 49;
+    // MuPDF C-native スーパータイル + 単一バイナリバンドルにより、中倍率(200%前後=25タイル等)も自動高精細化
+    const autoLimit = isBeforeOrReg ? 64 : hasSpotInks ? 25 : 49;
+    const manualLimit = isBeforeOrReg ? 100 : 64;
+    const exactLimit = forceHighRes ? manualLimit : autoLimit;
     let isOverview = numTiles > exactLimit;
 
-    if (!isOverview && (previewMode === "before" || appMode === "registration")) {
+    if (!isOverview && !forceHighRes && isBeforeOrReg) {
       const baseSize = job.base_plate_sizes?.[String(pageIdx)];
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
       const dispW = currentPage.width_mm * BASE_PX_PER_MM * view.scale * dpr;
@@ -175,6 +197,10 @@ export function useWorldTileCache({
       }
     }
 
+    const targetBeforeDpi: 600 | 1200 =
+      numTiles <= 16 || (forceHighRes && numTiles <= 36) ? 1200 : 600;
+    const dpiTag = isBeforeOrReg ? targetBeforeDpi : 2400;
+
     return {
       tx0,
       ty0,
@@ -182,9 +208,10 @@ export function useWorldTileCache({
       ty1,
       numTiles,
       isOverview,
-      gridKey: isOverview ? "overview" : `${tx0}_${ty0}_${tx1}_${ty1}`,
+      targetBeforeDpi,
+      gridKey: isOverview ? "overview" : `${tx0}_${ty0}_${tx1}_${ty1}_${dpiTag}`,
     };
-  }, [appMode, regPadMm, job, currentPage, pageIdx, stageRef, view, previewMode]);
+  }, [appMode, regPadMm, job, currentPage, pageIdx, stageRef, view, previewMode, forceHighRes]);
 
   const simConfigKey = useMemo(() => {
     const negStr = pageNegBoxes.map((b) => b.map((n) => n.toFixed(2)).join(":")).join("|");
@@ -223,15 +250,20 @@ export function useWorldTileCache({
     setIsOverviewSim(tileGridView?.isOverview ?? true);
   }, [tileGridView?.isOverview]);
 
-  // 固定 24mm ワールドタイルキャッシュ取得
+  // 固定 24mm ワールドタイルキャッシュ取得（単一バイナリバンドル通信で 100→1 リクエスト化）
   // - 1 回の単版 PNG 取得から PLTE 差し替えでカラー＆モノクロ両方を 0.01ms 生成（M キー切替 0ms）
+  // - 中倍率 (17〜64 タイル) は 600dpi スーパータイルで即座に鮮明化し、深拡大 (≤16 タイル) で 1200dpi へ無停止昇格
   // - 差分モードは既存 before 層 + 版別透過 diff_marks PNG を重ねる（版 ON/OFF・カラー/モノクロ切替 0ms）
   useEffect(() => {
     const gv = tileGridViewRef.current;
-    if (!job || !currentPage || !gv || gv.isOverview || isPanning) {
+    const isForceBackend = pendingForceBackendRef.current;
+    if (!job || !currentPage || !gv || gv.isOverview || (isPanning && !isForceBackend)) {
       if (gv?.isOverview) {
+        pendingForceBackendRef.current = false;
+        setForceHighRes(false);
         setTileLoading(false);
         setShowTileToast(false);
+        setTileStatus("overview");
         setTileProgress({ percent: 100, stage: "done" });
       }
       return;
@@ -245,6 +277,7 @@ export function useWorldTileCache({
     const curSimPlates = simPlateListRef.current;
     const simSet = new Set(curSimPlates);
     const curSimKey = simConfigKeyRef.current;
+    const desiredBeforeDpi = needAfter || needDiff ? 1200 : gv.targetBeforeDpi;
 
     const visibleKeys: string[] = [];
     const missingKeys: string[] = [];
@@ -256,23 +289,35 @@ export function useWorldTileCache({
     const hasAfterPlate = (tile: CachedWorldTile, pname: string) =>
       tile.afterKey === curSimKey && Boolean(tile.afterMono[pname] || tile.afterColor[pname]);
 
+    let minCachedDpi = 2400;
     for (let ty = gv.ty0; ty <= gv.ty1; ty++) {
       for (let tx = gv.tx0; tx <= gv.tx1; tx++) {
         const k = `${tx}_${ty}`;
         visibleKeys.push(k);
+        if (isForceBackend) {
+          missingKeys.push(k);
+          continue;
+        }
         const existing = cache.get(k);
         if (!existing) {
           missingKeys.push(k);
           continue;
         }
         existing.lastUsed = now;
+        if (existing.beforeDpi > 0) {
+          minCachedDpi = Math.min(minCachedDpi, existing.beforeDpi);
+        }
         let tileMissing = false;
 
         if (needBefore) {
-          for (const pname of existing.activePlates) {
-            if (!hasBeforePlate(existing, pname)) {
-              tileMissing = true;
-              break;
+          if (existing.beforeDpi < desiredBeforeDpi) {
+            tileMissing = true;
+          } else {
+            for (const pname of existing.activePlates) {
+              if (!hasBeforePlate(existing, pname)) {
+                tileMissing = true;
+                break;
+              }
             }
           }
         }
@@ -307,6 +352,8 @@ export function useWorldTileCache({
     if (missingKeys.length === 0) {
       setTileLoading(false);
       setShowTileToast(false);
+      setTileStatus("hd");
+      setActiveTileDpi(needAfter || needDiff ? 2400 : minCachedDpi);
       setTileProgress({ percent: 100, stage: "done" });
       return;
     }
@@ -315,23 +362,27 @@ export function useWorldTileCache({
     const ac = new AbortController();
     let pollTimer: number | null = null;
     let toastTimer: number | null = null;
+    const delayMs = isForceBackend ? 0 : 40;
 
     const debounceTimer = window.setTimeout(async () => {
       if (cancelled) return;
+      pendingForceBackendRef.current = false;
       const curParams = simParamsRef.current;
       const curNegBoxes = pageNegBoxesRef.current;
       const whites = whiteInkSetRef.current;
-      const prepMode: "before" | "after" | "diff_marks" = needDiff
-        ? "diff_marks"
-        : needAfter
-          ? "after"
-          : "before";
+
+      const reqLayers: ("before" | "after" | "diff_marks")[] = [];
+      if (needBefore) reqLayers.push("before");
+      if (needAfter) reqLayers.push("after");
+      if (needDiff) reqLayers.push("diff_marks");
+      if (reqLayers.length === 0) reqLayers.push("before");
 
       setTileLoading(true);
-      setTileProgress({ percent: 10, stage: "prepare" });
+      setTileStatus("loading");
+      setTileProgress({ percent: 12, stage: "prepare" });
       toastTimer = window.setTimeout(() => {
         if (!cancelled) setShowTileToast(true);
-      }, 280);
+      }, 260);
 
       pollTimer = window.setInterval(async () => {
         if (cancelled) return;
@@ -340,7 +391,7 @@ export function useWorldTileCache({
           if (cancelled) return;
           if (prog.tile.running) {
             setTileProgress((prev) => ({
-              percent: Math.max(prev.percent, Math.min(84, prog.tile.percent)),
+              percent: Math.max(prev.percent, Math.min(95, prog.tile.percent)),
               stage: prog.tile.stage || prev.stage,
             }));
           }
@@ -351,35 +402,20 @@ export function useWorldTileCache({
 
       const createdUrls: string[] = [];
 
-      const fetchPlatePair = async (
-        url: string,
-        isWhite: boolean
-      ): Promise<{ colorUrl: string; monoUrl: string }> => {
-        const resp = await fetch(url, { signal: ac.signal });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const buf = await resp.arrayBuffer();
-        const pair = createPlatePairFromPngBytes(buf, isWhite);
-        createdUrls.push(...pair.createdUrls);
-        return { colorUrl: pair.colorUrl, monoUrl: pair.monoUrl };
-      };
-
-      const fetchBlobUrl = async (url: string): Promise<string> => {
-        const resp = await fetch(url, { signal: ac.signal });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const blob = await resp.blob();
-        const u = URL.createObjectURL(blob);
-        createdUrls.push(u);
-        return u;
-      };
-
       try {
-        const prep = await prepareWorldTiles(
+        const bundle = await fetchWorldTilesBundle(
           job.job_id,
           pageIdx,
           missingKeys,
           curParams,
           curNegBoxes,
-          { mode: prepMode, simPlates: curSimPlates },
+          {
+            layers: reqLayers,
+            simPlates: curSimPlates,
+            beforeDpi: gv.targetBeforeDpi,
+            maxPx: 1536,
+            force: isForceBackend,
+          },
           ac.signal
         );
         if (pollTimer !== null) {
@@ -387,194 +423,111 @@ export function useWorldTileCache({
           pollTimer = null;
         }
         if (cancelled) return;
-        setTileProgress({ percent: 85, stage: "render" });
 
-        const tasks: Promise<void>[] = [];
-        let totalTasks = 0;
-        let doneTasks = 0;
-
-        const tileUpdates: {
-          key: string;
-          meta: { tx: number; ty: number; x0: number; y0: number; x1: number; y1: number; active_plates: string[] };
-          newBeforeColor: Record<string, string>;
-          newBeforeMono: Record<string, string>;
-          newAfterColor: Record<string, string>;
-          newAfterMono: Record<string, string>;
-          newDiffMarks: Record<string, string>;
-        }[] = [];
+        const commitTs = Date.now();
+        const urlsToRevokeLater: string[] = [];
+        let resultMinDpi = bundle.dpi || (needAfter || needDiff ? 2400 : gv.targetBeforeDpi);
 
         for (const k of missingKeys) {
-          const meta = prep.tiles[k];
-          if (!meta) continue;
-          const existing = cache.get(k);
-          const upd = {
+          const entry = bundle.tiles[k];
+          if (!entry) continue;
+          const prev = cache.get(k);
+          const keepAfter = Boolean(!isForceBackend && prev && prev.afterKey === curSimKey);
+          const keepDiff = Boolean(!isForceBackend && prev && prev.diffKey === curSimKey);
+          const gotFullBefore =
+            needBefore && (Object.keys(entry.before).length > 0 || entry.active_plates.length === 0);
+          const replaceAllBefore =
+            (gotFullBefore && (isForceBackend || !prev || entry.dpi > prev.beforeDpi)) ||
+            (isForceBackend && !needBefore);
+
+          const newBeforeColor: Record<string, string> =
+            prev && !replaceAllBefore ? { ...prev.beforeColor } : {};
+          const newBeforeMono: Record<string, string> =
+            prev && !replaceAllBefore ? { ...prev.beforeMono } : {};
+
+          if (prev) {
+            if (replaceAllBefore) {
+              for (const u of Object.values(prev.beforeColor)) if (u) urlsToRevokeLater.push(u);
+              for (const u of Object.values(prev.beforeMono)) if (u) urlsToRevokeLater.push(u);
+            } else {
+              for (const pname of Object.keys(entry.before)) {
+                if (prev.beforeColor[pname]) urlsToRevokeLater.push(prev.beforeColor[pname]);
+                if (prev.beforeMono[pname]) urlsToRevokeLater.push(prev.beforeMono[pname]);
+              }
+            }
+          }
+
+          for (const [pname, ab] of Object.entries(entry.before)) {
+            const pair = createPlatePairFromPngBytes(ab, whites.has(pname));
+            createdUrls.push(...pair.createdUrls);
+            if (pair.colorUrl) newBeforeColor[pname] = pair.colorUrl;
+            newBeforeMono[pname] = pair.monoUrl;
+          }
+
+          const newAfterColor: Record<string, string> = keepAfter && prev ? { ...prev.afterColor } : {};
+          const newAfterMono: Record<string, string> = keepAfter && prev ? { ...prev.afterMono } : {};
+          if (prev && (!keepAfter || isForceBackend) && (needAfter || needDiff)) {
+            for (const u of Object.values(prev.afterColor)) if (u) urlsToRevokeLater.push(u);
+            for (const u of Object.values(prev.afterMono)) if (u) urlsToRevokeLater.push(u);
+          }
+          for (const [pname, ab] of Object.entries(entry.after)) {
+            const pair = createPlatePairFromPngBytes(ab, whites.has(pname));
+            createdUrls.push(...pair.createdUrls);
+            if (pair.colorUrl) newAfterColor[pname] = pair.colorUrl;
+            newAfterMono[pname] = pair.monoUrl;
+          }
+
+          const newDiffMarks: Record<string, string> = keepDiff && prev ? { ...prev.diffMarks } : {};
+          if (prev && (!keepDiff || isForceBackend) && needDiff) {
+            for (const u of Object.values(prev.diffMarks)) if (u) urlsToRevokeLater.push(u);
+          }
+          for (const [pname, ab] of Object.entries(entry.diff_marks)) {
+            const blobUrl = URL.createObjectURL(new Blob([ab], { type: "image/png" }));
+            createdUrls.push(blobUrl);
+            newDiffMarks[pname] = blobUrl;
+          }
+
+          const nextBeforeDpi = gotFullBefore
+            ? Math.max(isForceBackend ? 0 : prev?.beforeDpi ?? 0, entry.dpi)
+            : isForceBackend
+              ? 0
+              : prev?.beforeDpi ?? 0;
+          if (nextBeforeDpi > 0) {
+            resultMinDpi = Math.min(resultMinDpi, nextBeforeDpi);
+          }
+
+          const tile: CachedWorldTile = {
             key: k,
-            meta,
-            newBeforeColor: {} as Record<string, string>,
-            newBeforeMono: {} as Record<string, string>,
-            newAfterColor: {} as Record<string, string>,
-            newAfterMono: {} as Record<string, string>,
-            newDiffMarks: {} as Record<string, string>,
+            tx: entry.tx,
+            ty: entry.ty,
+            x0: entry.x0,
+            y0: entry.y0,
+            x1: entry.x1,
+            y1: entry.y1,
+            beforeDpi: nextBeforeDpi,
+            activePlates: entry.active_plates,
+            beforeColor: newBeforeColor,
+            beforeMono: newBeforeMono,
+            afterKey: needAfter ? curSimKey : keepAfter && prev ? prev.afterKey : "",
+            afterColor: newAfterColor,
+            afterMono: newAfterMono,
+            diffKey: needDiff ? curSimKey : keepDiff && prev ? prev.diffKey : "",
+            diffMarks: newDiffMarks,
+            lastUsed: commitTs,
           };
-          tileUpdates.push(upd);
-
-          for (const pname of meta.active_plates) {
-            const isSim = simSet.has(pname);
-            const hasB = existing ? hasBeforePlate(existing, pname) : false;
-            const hasA = existing ? hasAfterPlate(existing, pname) : false;
-            const hasD = Boolean(existing && existing.diffKey === curSimKey && existing.diffMarks[pname]);
-
-            if ((needBefore || (needAfter && !isSim)) && !hasB) totalTasks += 1;
-            if (needAfter && isSim && !hasA) totalTasks += 1;
-            if (needDiff && isSim && !hasD) totalTasks += 1;
-          }
+          cache.set(k, tile);
         }
 
-        const markDone = () => {
-          if (cancelled || totalTasks <= 0) return;
-          doneTasks += 1;
-          const pct = Math.min(99, 85 + Math.round((doneTasks / totalTasks) * 14));
-          setTileProgress({ percent: pct, stage: "render" });
-        };
-
-        for (const upd of tileUpdates) {
-          const { tx, ty, active_plates } = upd.meta;
-          const existing = cache.get(upd.key);
-
-          for (const pname of active_plates) {
-            const isSim = simSet.has(pname);
-            const isWhite = whites.has(pname);
-            const hasB = existing ? hasBeforePlate(existing, pname) : false;
-            const hasA = existing ? hasAfterPlate(existing, pname) : false;
-            const hasD = Boolean(existing && existing.diffKey === curSimKey && existing.diffMarks[pname]);
-
-            if ((needBefore || (needAfter && !isSim)) && !hasB) {
-              // 白版は mono=true を 1 回取得、それ以外はカラー(8bit PLTE)を 1 回取得して 0.01ms でモノクロ派生
-              const uB = buildWorldTileLayerUrl(job.job_id, pageIdx, tx, ty, "before", curParams, curNegBoxes, {
-                plates: [pname],
-                simPlates: curSimPlates,
-                mono: isWhite,
-                maxPx: 1536,
-              });
-              tasks.push(
-                fetchPlatePair(uB, isWhite).then(({ colorUrl, monoUrl }) => {
-                  if (colorUrl) upd.newBeforeColor[pname] = colorUrl;
-                  upd.newBeforeMono[pname] = monoUrl;
-                  markDone();
-                })
-              );
-            }
-
-            if (needAfter && isSim && !hasA) {
-              const uA = buildWorldTileLayerUrl(job.job_id, pageIdx, tx, ty, "after", curParams, curNegBoxes, {
-                plates: [pname],
-                simPlates: curSimPlates,
-                mono: isWhite,
-                maxPx: 1536,
-              });
-              tasks.push(
-                fetchPlatePair(uA, isWhite).then(({ colorUrl, monoUrl }) => {
-                  if (colorUrl) upd.newAfterColor[pname] = colorUrl;
-                  upd.newAfterMono[pname] = monoUrl;
-                  markDone();
-                })
-              );
-            }
-
-            if (needDiff && isSim && !hasD) {
-              const uD = buildWorldTileLayerUrl(job.job_id, pageIdx, tx, ty, "diff_marks", curParams, curNegBoxes, {
-                plates: [pname],
-                simPlates: curSimPlates,
-                mono: false,
-                maxPx: 1536,
-              });
-              tasks.push(
-                fetchBlobUrl(uD).then((blobUrl) => {
-                  upd.newDiffMarks[pname] = blobUrl;
-                  markDone();
-                })
-              );
-            }
-          }
-        }
-
-        await Promise.all(tasks);
         if (cancelled) {
           for (const u of createdUrls) URL.revokeObjectURL(u);
           return;
         }
 
-        const commitTs = Date.now();
-        for (const upd of tileUpdates) {
-          const prev = cache.get(upd.key);
-          const keepAfter = Boolean(prev && prev.afterKey === curSimKey);
-          const keepDiff = Boolean(prev && prev.diffKey === curSimKey);
-
-          const tile: CachedWorldTile = prev
-            ? {
-                ...prev,
-                activePlates: upd.meta.active_plates,
-                beforeColor: { ...prev.beforeColor },
-                beforeMono: { ...prev.beforeMono },
-                afterKey: keepAfter ? prev.afterKey : "",
-                afterColor: keepAfter ? { ...prev.afterColor } : {},
-                afterMono: keepAfter ? { ...prev.afterMono } : {},
-                diffKey: keepDiff ? prev.diffKey : "",
-                diffMarks: keepDiff ? { ...prev.diffMarks } : {},
-                lastUsed: commitTs,
-              }
-            : {
-                key: upd.key,
-                tx: upd.meta.tx,
-                ty: upd.meta.ty,
-                x0: upd.meta.x0,
-                y0: upd.meta.y0,
-                x1: upd.meta.x1,
-                y1: upd.meta.y1,
-                activePlates: upd.meta.active_plates,
-                beforeColor: {},
-                beforeMono: {},
-                afterKey: "",
-                afterColor: {},
-                afterMono: {},
-                diffKey: "",
-                diffMarks: {},
-                lastUsed: commitTs,
-              };
-
-          if (prev && !keepAfter && (needAfter || needDiff)) {
-            const oldAfter = [
-              ...Object.values(prev.afterColor),
-              ...Object.values(prev.afterMono),
-            ].filter(Boolean);
-            if (oldAfter.length > 0) {
-              window.setTimeout(() => {
-                for (const u of new Set(oldAfter)) URL.revokeObjectURL(u);
-              }, 500);
-            }
-          }
-          if (prev && !keepDiff && needDiff) {
-            const oldDiffs = Object.values(prev.diffMarks).filter(Boolean);
-            if (oldDiffs.length > 0) {
-              window.setTimeout(() => {
-                for (const u of new Set(oldDiffs)) URL.revokeObjectURL(u);
-              }, 500);
-            }
-          }
-
-          Object.assign(tile.beforeColor, upd.newBeforeColor);
-          Object.assign(tile.beforeMono, upd.newBeforeMono);
-          if (needAfter) {
-            Object.assign(tile.afterColor, upd.newAfterColor);
-            Object.assign(tile.afterMono, upd.newAfterMono);
-            tile.afterKey = curSimKey;
-          }
-          if (needDiff) {
-            Object.assign(tile.diffMarks, upd.newDiffMarks);
-            tile.diffKey = curSimKey;
-          }
-
-          cache.set(upd.key, tile);
+        if (urlsToRevokeLater.length > 0) {
+          const uniqueOld = Array.from(new Set(urlsToRevokeLater));
+          window.setTimeout(() => {
+            for (const u of uniqueOld) URL.revokeObjectURL(u);
+          }, 500);
         }
 
         if (cache.size > MAX_BROWSER_WORLD_TILES) {
@@ -592,15 +545,19 @@ export function useWorldTileCache({
         }
 
         setWorldTilesVer((v) => v + 1);
+        setActiveTileDpi(needAfter || needDiff ? 2400 : resultMinDpi);
+        setTileStatus("hd");
         setTileProgress({ percent: 100, stage: "done" });
         setTileLoading(false);
         setShowTileToast(false);
-      } catch {
+      } catch (err) {
         for (const u of createdUrls) URL.revokeObjectURL(u);
-        if (!cancelled) {
+        const isAbort = err instanceof DOMException && err.name === "AbortError";
+        if (!cancelled && !isAbort) {
           setTileLoading(false);
           setShowTileToast(false);
-          setTileProgress({ percent: 100, stage: "done" });
+          setTileStatus("error");
+          setTileProgress({ percent: 0, stage: "error" });
         }
       } finally {
         if (pollTimer !== null) {
@@ -612,7 +569,7 @@ export function useWorldTileCache({
           toastTimer = null;
         }
       }
-    }, 100);
+    }, delayMs);
 
     return () => {
       cancelled = true;
@@ -630,6 +587,7 @@ export function useWorldTileCache({
     effectiveMode,
     splitRightMode,
     effectiveSimKey,
+    reloadNonce,
   ]);
 
   const renderedWorldTiles = useMemo(() => {
@@ -655,9 +613,13 @@ export function useWorldTileCache({
     simConfigKey,
     isOverviewSim,
     tileLoading,
+    tileStatus,
+    activeTileDpi,
     showTileToast,
     tileProgress,
     clearWorldTiles,
+    clearForceHighRes,
     resetTileStatus,
+    forceReloadTiles,
   };
 }

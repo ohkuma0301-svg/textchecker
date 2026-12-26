@@ -20,6 +20,7 @@ from .presets import (
 from .tile_renderer import (
     WORLD_TILE_MM,
     SimTileCache,
+    build_world_tiles_bundle,
     prepare_viewport_sim,
     prepare_world_tiles,
     render_base_sim_layer,
@@ -40,6 +41,7 @@ __all__ = [
     "SimResult",
     "SimTileCache",
     "WORLD_TILE_MM",
+    "build_world_tiles_bundle",
     "get_preset_store",
     "prepare_viewport_sim",
     "prepare_world_tiles",

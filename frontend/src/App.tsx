@@ -237,10 +237,14 @@ export function App() {
     simConfigKey,
     isOverviewSim,
     tileLoading,
+    tileStatus,
+    activeTileDpi,
     showTileToast,
     tileProgress,
     clearWorldTiles,
+    clearForceHighRes,
     resetTileStatus,
+    forceReloadTiles,
   } = useWorldTileCache({
     appMode,
     regPadMm: regStats.padMm,
@@ -256,6 +260,11 @@ export function App() {
     simPlateKey,
     pageNegBoxes,
   });
+
+  const handleFitViewReset = useCallback(() => {
+    clearForceHighRes();
+    handleFitView();
+  }, [clearForceHighRes, handleFitView]);
 
   const initJob = useCallback(
     (summary: JobSummary) => {
@@ -766,10 +775,13 @@ export function App() {
           regAnalyzing={regAnalyzing}
           isOverviewSim={isOverviewSim}
           tileLoading={tileLoading}
+          tileStatus={tileStatus}
+          activeTileDpi={activeTileDpi}
           tileProgress={tileProgress}
           onZoomOut={handleZoomOut}
           onZoomIn={handleZoomIn}
-          onFitView={handleFitView}
+          onFitView={handleFitViewReset}
+          onForceRefreshTiles={forceReloadTiles}
           onToggleRuler={toggleRulerMode}
           onClearRuler={clearRuler}
           onChangeMode={setPreviewMode}

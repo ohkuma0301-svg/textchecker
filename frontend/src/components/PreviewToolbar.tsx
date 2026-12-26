@@ -1,4 +1,5 @@
 import React from "react";
+import type { TileStatus } from "../hooks/useWorldTileCache";
 import type { Messages } from "../i18n";
 import type { AppMode, JobSummary, PreviewMode, RegViewMode } from "../types";
 
@@ -16,10 +17,13 @@ interface PreviewToolbarProps {
   regAnalyzing: boolean;
   isOverviewSim: boolean;
   tileLoading: boolean;
+  tileStatus: TileStatus;
+  activeTileDpi: number;
   tileProgress: { percent: number; stage: string };
   onZoomOut: () => void;
   onZoomIn: () => void;
   onFitView: () => void;
+  onForceRefreshTiles: () => void;
   onToggleRuler: () => void;
   onClearRuler: () => void;
   onChangeMode: (mode: PreviewMode) => void;
@@ -42,10 +46,13 @@ export const PreviewToolbar = React.memo(function PreviewToolbar({
   regAnalyzing,
   isOverviewSim,
   tileLoading,
+  tileStatus,
+  activeTileDpi,
   tileProgress,
   onZoomOut,
   onZoomIn,
   onFitView,
+  onForceRefreshTiles,
   onToggleRuler,
   onClearRuler,
   onChangeMode,
@@ -162,31 +169,46 @@ export const PreviewToolbar = React.memo(function PreviewToolbar({
         </>
       )}
 
-      {job &&
-        (tileLoading ? (
-          <span className="progress-pill busy">
-            <span>
-              {t.tileBusyBadge(
-                tileProgress.percent,
-                tileProgress.stage === "separate"
-                  ? t.tileStageSeparate
-                  : tileProgress.stage === "simulate"
-                    ? t.tileStageSimulate
-                    : tileProgress.stage === "render"
-                      ? t.tileStageRender
-                      : t.tileStagePrepare
-              )}
+      {job && (
+        <div className="tool-group">
+          {tileLoading || tileStatus === "loading" ? (
+            <span className="progress-pill busy">
+              <span>
+                {t.tileBusyBadge(
+                  tileProgress.percent,
+                  tileProgress.stage === "separate"
+                    ? t.tileStageSeparate
+                    : tileProgress.stage === "simulate"
+                      ? t.tileStageSimulate
+                      : tileProgress.stage === "render"
+                        ? t.tileStageRender
+                        : t.tileStagePrepare
+                )}
+              </span>
+              <span className="progress-mini-track">
+                <span
+                  className="progress-mini-fill"
+                  style={{ width: `${Math.max(4, tileProgress.percent)}%` }}
+                />
+              </span>
             </span>
-            <span className="progress-mini-track">
-              <span
-                className="progress-mini-fill"
-                style={{ width: `${Math.max(4, tileProgress.percent)}%` }}
-              />
-            </span>
-          </span>
-        ) : (
-          <span className="progress-pill done">{t.tileDoneBadge}</span>
-        ))}
+          ) : tileStatus === "error" ? (
+            <span className="progress-pill error">{t.tileErrorBadge}</span>
+          ) : tileStatus === "overview" ? (
+            <span className="progress-pill overview">{t.tileOverviewBadge}</span>
+          ) : (
+            <span className="progress-pill done">{t.tileHdDoneBadge(activeTileDpi)}</span>
+          )}
+          <button
+            className="btn btn-sm btn-recalc"
+            disabled={!job}
+            title={t.tileRecalcTip}
+            onClick={onForceRefreshTiles}
+          >
+            {t.tileRecalcBtn}
+          </button>
+        </div>
+      )}
 
       {job && job.pages.length > 1 && (
         <div className="tool-group">

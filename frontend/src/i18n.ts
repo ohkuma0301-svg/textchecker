@@ -125,6 +125,11 @@ export interface Messages {
   tileStageSimulate: string;
   tileStageRender: string;
   tileDoneBadge: string;
+  tileHdDoneBadge: (dpi: number) => string;
+  tileOverviewBadge: string;
+  tileErrorBadge: string;
+  tileRecalcBtn: string;
+  tileRecalcTip: string;
   tileBusyBadge: (pct: number, stage: string) => string;
   checkStageExtract: string;
   checkStageSimulate: string;
@@ -271,6 +276,16 @@ const MESSAGES: Record<Lang, Messages> = {
     tileStageSimulate: "シミュ計算中",
     tileStageRender: "画像描画中",
     tileDoneBadge: "✓ 表示完了 100%",
+    tileHdDoneBadge: (dpi) =>
+      dpi >= 2400
+        ? "✓ 高精細 2400dpi"
+        : dpi >= 1200
+          ? "✓ 高精細 1200dpi"
+          : "✓ 高精細 600dpi",
+    tileOverviewBadge: "全体表示（拡大・再計算で高精細化）",
+    tileErrorBadge: "⚠ 表示読込失敗",
+    tileRecalcBtn: "↻ 表示を再計算",
+    tileRecalcTip: "現在の表示範囲を高精細で強制的に再計算・再描画します",
     tileBusyBadge: (pct, stage) => `計算中 ${pct}%（${stage}）`,
     checkStageExtract: "文字領域抽出",
     checkStageSimulate: "物理シミュ比較",
@@ -415,6 +430,11 @@ const MESSAGES: Record<Lang, Messages> = {
     tileStageSimulate: "Simulating",
     tileStageRender: "Rendering",
     tileDoneBadge: "✓ Ready 100%",
+    tileHdDoneBadge: (dpi) => `✓ HD Ready ${dpi}dpi`,
+    tileOverviewBadge: "Overview (Zoom or Recalc for HD)",
+    tileErrorBadge: "⚠ Render Failed",
+    tileRecalcBtn: "↻ Recalculate",
+    tileRecalcTip: "Force HD recalculation & re-render of the current viewport",
     tileBusyBadge: (pct, stage) => `Computing ${pct}% (${stage})`,
     checkStageExtract: "Extracting text",
     checkStageSimulate: "Simulating",
@@ -559,6 +579,11 @@ const MESSAGES: Record<Lang, Messages> = {
     tileStageSimulate: "Mô phỏng",
     tileStageRender: "Tạo ảnh",
     tileDoneBadge: "✓ Hoàn tất 100%",
+    tileHdDoneBadge: (dpi) => `✓ Rõ nét ${dpi}dpi`,
+    tileOverviewBadge: "Tổng quan (Phóng to / Tính lại)",
+    tileErrorBadge: "⚠ Lỗi hiển thị",
+    tileRecalcBtn: "↻ Tính lại",
+    tileRecalcTip: "Bắt buộc tính toán và vẽ lại độ nét cao cho vùng đang xem",
     tileBusyBadge: (pct, stage) => `Đang tính ${pct}% (${stage})`,
     checkStageExtract: "Trích xuất chữ",
     checkStageSimulate: "Mô phỏng nét",

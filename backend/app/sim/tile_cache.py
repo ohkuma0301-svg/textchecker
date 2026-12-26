@@ -17,8 +17,9 @@ from .engine import compute_plate_haze, simulate_plate_coverage
 from .presets import SimParams
 
 WORLD_TILE_MM: float = 24.0
-# 元データ／見当ズレ表示専用タイル DPI（24mm = 1134px <= 1536px -> リサイズ不要＆余白不要で 5.1x 高速）
+# 元データ／見当ズレ表示専用タイル DPI（深拡大: 1200dpi=1134px / 中倍率: 600dpi=567px で超高速化）
 BEFORE_TILE_DPI: float = 1200.0
+BEFORE_TILE_MED_DPI: float = 600.0
 # 生分版タイルの固定余白（mm）。任意の太り量変更でも生分版キャッシュを破棄せず流用できる
 # （段ボール等の最大 0.25mm 線幅 + 0.15mm 太り = 0.40mm に対して安全マージン込みで 0.60mm）
 RAW_TILE_PAD_MM: float = 0.6
@@ -288,13 +289,13 @@ class SimTileCache:
     def __init__(self, max_tiles: int | None = None) -> None:
         desktop = _is_desktop_mode()
         if max_tiles is None:
-            max_tiles = 80 if desktop else 20
+            max_tiles = 120 if desktop else 32
         self._max_raw = max(8, max_tiles)
         self._max_sim = max(32, self._max_raw * 6)
         self._raw_cache: OrderedDict[tuple, RawMultiPlateTile] = OrderedDict()
         self._sim_cache: OrderedDict[tuple, PlateTileSlice | None] = OrderedDict()
         self._layer_png_cache: OrderedDict[tuple, bytes] = OrderedDict()
-        self._max_layer_png = 160
+        self._max_layer_png = 400 if desktop else 160
         self._active_tiles_cache: dict[tuple, list[tuple[int, int]]] = {}
         self._glyph_boxes_cache: OrderedDict[tuple, list[tuple[int, int, int, int]]] = OrderedDict()
         self._lock = threading.Lock()
@@ -307,6 +308,28 @@ class SimTileCache:
             self._layer_png_cache.clear()
             self._active_tiles_cache.clear()
             self._glyph_boxes_cache.clear()
+
+    def invalidate_tiles(self, page_idx: int, coords: list[tuple[int, int]]) -> None:
+        """手動再計算時に指定ページ・タイル座標群のキャッシュをピンポイント破棄する。"""
+        if not coords:
+            return
+        coord_set = {(int(tx), int(ty)) for tx, ty in coords}
+        with self._lock:
+            for tx, ty in coord_set:
+                self._raw_cache.pop(("raw_tile", page_idx, tx, ty), None)
+                self._raw_cache.pop(("before_tile", page_idx, tx, ty), None)
+                self._raw_cache.pop(("before_tile_600", page_idx, tx, ty), None)
+            raw_keys_to_drop = {("raw_tile", page_idx, tx, ty) for tx, ty in coord_set}
+            drop_sim = [k for k in self._sim_cache if k and k[0] in raw_keys_to_drop]
+            for k in drop_sim:
+                self._sim_cache.pop(k, None)
+            drop_png = [
+                k
+                for k in self._layer_png_cache
+                if len(k) >= 3 and k[0] == page_idx and (k[1], k[2]) in coord_set
+            ]
+            for k in drop_png:
+                self._layer_png_cache.pop(k, None)
 
     def get_layer_png(self, key: tuple) -> bytes | None:
         with self._lock:
