@@ -9,6 +9,7 @@ import time
 from fastapi.testclient import TestClient
 from PIL import Image
 import pikepdf
+import pytest
 
 from app.api.main import create_app
 from app.sim.presets import PresetStore
@@ -292,3 +293,40 @@ def test_devicen_cp932_spot_pdf_loads_cleanly(tmp_path: Path) -> None:
     assert res.status_code == 200, res.text
     ink_names = {ink["name"] for ink in res.json()["inks"]}
     assert "黒" in ink_names and "白" in ink_names
+
+
+def test_worker_pool_fork_bomb_guards(monkeypatch) -> None:
+    """子ワーカー環境や --multiprocessing-fork 引数下で再帰的にワーカープールが起動されないこと。"""
+    import subprocess
+    import sys
+
+    from app.sim.worker_pool import PrepressWorkerPool, is_worker_pool_enabled
+
+    monkeypatch.setenv("TC_IS_WORKER_PROCESS", "1")
+    assert is_worker_pool_enabled() is False
+    with pytest.raises(RuntimeError):
+        PrepressWorkerPool(num_workers=1)
+
+    monkeypatch.delenv("TC_IS_WORKER_PROCESS", raising=False)
+    monkeypatch.setattr(sys, "argv", ["TextChecker.exe", "--multiprocessing-fork", "parent_pid=1", "pipe_handle=1"])
+    assert is_worker_pool_enabled() is False
+
+    # desktop.py 先頭で uvicorn / app.api.main より前に freeze_support() が配置されていること
+    desktop_src = (Path(__file__).resolve().parents[1] / "app" / "desktop.py").read_text(encoding="utf-8")
+    assert desktop_src.index("multiprocessing.freeze_support()") < desktop_src.index("from app.api.main import create_app")
+
+    # TC_DESKTOP_MODE=1 で app.api.main を import してもワーカープールが起動されないこと
+    env = {**__import__("os").environ, "TC_DESKTOP_MODE": "1"}
+    env.pop("TC_DISABLE_WORKER_POOL", None)
+    env.pop("TC_IS_WORKER_PROCESS", None)
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import app.api.main, app.sim.worker_pool as wp; print('POOL_IS_NONE:', wp._POOL is None)",
+        ],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        env=env,
+        text=True,
+    )
+    assert "POOL_IS_NONE: True" in out

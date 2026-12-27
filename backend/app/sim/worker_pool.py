@@ -17,6 +17,7 @@ import multiprocessing
 from multiprocessing.connection import Connection
 import os
 from pathlib import Path
+import sys
 import threading
 import zlib
 from typing import Any
@@ -874,7 +875,87 @@ def _worker_handle_reg_shard(job: _WorkerJobState, req: dict[str, Any]) -> dict[
     }
 
 
+def _is_child_worker_process() -> bool:
+    """自身がワーカー子プロセス（または multiprocessing fork 子プロセス）かを厳密判定する。"""
+    if os.environ.get("TC_IS_WORKER_PROCESS") == "1":
+        return True
+    if "--multiprocessing-fork" in sys.argv:
+        return True
+    try:
+        if multiprocessing.current_process().name != "MainProcess":
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _total_ram_gb() -> float | None:
+    """OS 搭載物理メモリ総量（GB）を取得する（取得失敗時は None）。"""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return stat.ullTotalPhys / (1024.0 ** 3)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        return psutil.virtual_memory().total / (1024.0 ** 3)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _default_num_workers() -> int:
+    """CPU コア数と（frozen 実行ファイル時は）搭載 RAM に応じた安全なワーカー数を決定する。"""
+    env_max = os.environ.get("TC_MAX_WORKERS", "").strip()
+    if env_max:
+        try:
+            return max(1, min(12, int(env_max)))
+        except ValueError:
+            pass
+    cpu = os.cpu_count() or 4
+    if getattr(sys, "frozen", False):
+        ram_gb = _total_ram_gb()
+        if ram_gb is not None:
+            if ram_gb <= 10.0:
+                return min(6, max(2, cpu // 2))
+            if ram_gb <= 20.0:
+                return min(8, max(2, cpu))
+        return min(8, max(2, cpu))
+    return min(12, max(2, cpu))
+
+
 def _worker_main(conn: Connection) -> None:
+    # 子ワーカーから再帰的にプールが生成されることを OS 環境変数レベルでも完全遮断
+    os.environ["TC_IS_WORKER_PROCESS"] = "1"
+    os.environ["TC_DISABLE_WORKER_POOL"] = "1"
+    # PyInstaller --windowed 子プロセスでは stdout/stderr が None になるため devnull へ退避
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            _devnull = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+            if sys.stdout is None:
+                sys.stdout = _devnull
+            if sys.stderr is None:
+                sys.stderr = _devnull
+        except Exception:  # noqa: BLE001
+            pass
     cv2.setNumThreads(1)
     jobs: dict[str, _WorkerJobState] = {}
     try:
@@ -957,8 +1038,9 @@ def _worker_main(conn: Connection) -> None:
 
 class PrepressWorkerPool:
     def __init__(self, num_workers: int | None = None) -> None:
-        cpu = os.cpu_count() or 4
-        n = num_workers if num_workers is not None else min(12, max(2, cpu))
+        if _is_child_worker_process():
+            raise RuntimeError("Worker child process must not spawn a nested PrepressWorkerPool")
+        n = num_workers if num_workers is not None else _default_num_workers()
         self.num_workers = max(1, int(n))
         ctx = multiprocessing.get_context("spawn")
         self._conns: list[Connection] = []
@@ -968,16 +1050,38 @@ class PrepressWorkerPool:
         self._reg_lock = threading.Lock()
         self._closed = False
 
-        for i in range(self.num_workers):
-            parent_c, child_c = ctx.Pipe(duplex=True)
-            proc = ctx.Process(target=_worker_main, args=(child_c,), name=f"tc-worker-{i}", daemon=True)
-            proc.start()
-            child_c.close()
-            self._conns.append(parent_c)
-            self._procs.append(proc)
-            self._locks.append(threading.Lock())
+        # 子プロセス起動時のみ環境変数ガードを付与して OS 起動直後から再帰 spawn を物理的に遮断
+        prev_is_worker = os.environ.get("TC_IS_WORKER_PROCESS")
+        prev_disable = os.environ.get("TC_DISABLE_WORKER_POOL")
+        os.environ["TC_IS_WORKER_PROCESS"] = "1"
+        os.environ["TC_DISABLE_WORKER_POOL"] = "1"
+        try:
+            for i in range(self.num_workers):
+                parent_c, child_c = ctx.Pipe(duplex=True)
+                proc = ctx.Process(target=_worker_main, args=(child_c,), name=f"tc-worker-{i}", daemon=True)
+                proc.start()
+                child_c.close()
+                self._conns.append(parent_c)
+                self._procs.append(proc)
+                self._locks.append(threading.Lock())
+        except Exception:
+            self.shutdown()
+            raise
+        finally:
+            if prev_is_worker is None:
+                os.environ.pop("TC_IS_WORKER_PROCESS", None)
+            else:
+                os.environ["TC_IS_WORKER_PROCESS"] = prev_is_worker
+            if prev_disable is None:
+                os.environ.pop("TC_DISABLE_WORKER_POOL", None)
+            else:
+                os.environ["TC_DISABLE_WORKER_POOL"] = prev_disable
 
-        self._scatter_gather([("ping",) for _ in range(self.num_workers)], list(range(self.num_workers)))
+        try:
+            self._scatter_gather([("ping",) for _ in range(self.num_workers)], list(range(self.num_workers)))
+        except Exception:
+            self.shutdown()
+            raise
 
     def _call(self, idx: int, msg: tuple) -> Any:
         with self._locks[idx]:
@@ -1426,7 +1530,11 @@ _POOL_FAILED = False
 
 
 def is_worker_pool_enabled() -> bool:
-    return os.environ.get("TC_DISABLE_WORKER_POOL") != "1" and not _POOL_FAILED
+    return (
+        os.environ.get("TC_DISABLE_WORKER_POOL") != "1"
+        and not _POOL_FAILED
+        and not _is_child_worker_process()
+    )
 
 
 def get_worker_pool() -> PrepressWorkerPool | None:

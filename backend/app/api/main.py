@@ -64,6 +64,7 @@ def create_app(
     preset_store: PresetStore | None = None,
     max_jobs: int | None = None,
     job_ttl_seconds: float | None = None,
+    warm_workers: bool = True,
 ) -> FastAPI:
     app = FastAPI(title="印刷結果シミュレーター（textchecker）API", version="0.3.0")
     app.add_middleware(
@@ -125,8 +126,8 @@ def create_app(
 
     # テストや管理用途から参照できるようにアプリ状態へ公開
     app.state.job_store = jobs
-    # デスクトップモード時は 8 プロセス MuPDF/OpenCV ワーカープールを起動時に事前ウォームアップ
-    if os.environ.get("TC_DESKTOP_MODE") == "1" and os.environ.get("TC_DISABLE_WORKER_POOL") != "1":
+    # デスクトップモード時は MuPDF/OpenCV ワーカープールを事前ウォームアップ（import 時・子ワーカーでは起動禁止）
+    if warm_workers and os.environ.get("TC_DESKTOP_MODE") == "1" and is_worker_pool_enabled():
         get_worker_pool()
 
     def _create_job_from_file(
@@ -484,4 +485,4 @@ def create_app(
     return app
 
 
-app = create_app()
+app = create_app(warm_workers=False)
