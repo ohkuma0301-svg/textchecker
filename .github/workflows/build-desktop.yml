@@ -14,6 +14,8 @@ on:
 jobs:
   build-frontend:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -33,12 +35,26 @@ jobs:
         working-directory: frontend/dist
         run: zip -r ../../frontend-dist.zip .
 
-      - name: Upload frontend-dist.zip
+      - name: Upload frontend-dist.zip artifact
         uses: actions/upload-artifact@v4
         with:
           name: frontend-dist
           path: frontend-dist.zip
           retention-days: 30
+
+      - name: Publish frontend-dist.zip immediately to Release (latest-desktop)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest-desktop --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload latest-desktop frontend-dist.zip --clobber --repo "${{ github.repository }}"
+          else
+            gh release create latest-desktop frontend-dist.zip \
+              --target "${{ github.sha }}" \
+              --title "TextChecker Desktop (Latest)" \
+              --notes "Latest verified Windows & macOS desktop builds (commit \`${{ github.sha }}\`)." \
+              --repo "${{ github.repository }}"
+          fi
 
   build-windows:
     needs: build-frontend
@@ -54,10 +70,8 @@ jobs:
           path: .
 
       - name: Extract frontend/dist
-        shell: bash
-        run: |
-          mkdir -p frontend/dist
-          unzip -qo frontend-dist.zip -d frontend/dist
+        shell: pwsh
+        run: Expand-Archive -Force frontend-dist.zip frontend/dist
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
