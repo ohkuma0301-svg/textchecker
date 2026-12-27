@@ -16,12 +16,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: macos-15
+            artifact_name: TextChecker-macos-arm64
+            zip_glob: dist/TextChecker-macos-*.zip
+          - os: macos-15-intel
+            artifact_name: TextChecker-macos-x86_64
+            zip_glob: dist/TextChecker-macos-*.zip
           - os: windows-latest
             artifact_name: TextChecker-win64
             zip_glob: dist/TextChecker-win64.zip
-          - os: macos-latest
-            artifact_name: TextChecker-macos-arm64
-            zip_glob: dist/TextChecker-macos-*.zip
 
     runs-on: ${{ matrix.os }}
 
@@ -47,16 +50,6 @@ jobs:
         working-directory: backend
         run: uv sync --python 3.12 --group dev
 
-      - name: Pre-download Japanese RapidOCR model for offline bundle
-        working-directory: backend
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            .venv/Scripts/python.exe -c "from app.ocr import get_default_ocr; get_default_ocr()"
-          else
-            .venv/bin/python -c "from app.ocr import get_default_ocr; get_default_ocr()"
-          fi
-
       - name: Build Standalone Desktop App
         shell: bash
         run: |
@@ -66,9 +59,99 @@ jobs:
             backend/.venv/bin/python build_desktop.py
           fi
 
+      - name: Live Smoke Test (macOS .app bundle)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          backend/.venv/bin/python - <<'PY'
+          import json, os, signal, subprocess, time, urllib.request
+
+          exe = "dist/TextChecker.app/Contents/MacOS/TextChecker"
+          assert os.path.isfile(exe), f"Missing macOS executable: {exe}"
+          env = os.environ.copy()
+          env["TC_NO_BROWSER"] = "1"
+          proc = subprocess.Popen([exe], env=env)
+          try:
+              t0 = time.monotonic()
+              health = None
+              while time.monotonic() - t0 < 25.0:
+                  assert proc.poll() is None, f"App exited early with code {proc.poll()}"
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:8765/api/health", timeout=1.0) as r:
+                          if r.status == 200:
+                              health = json.loads(r.read().decode("utf-8"))
+                              break
+                  except Exception:
+                      time.sleep(0.3)
+              assert health and health.get("status") == "ok", f"Health check failed: {health}"
+              print(f"[PASS] macOS .app booted in {time.monotonic()-t0:.2f}s")
+
+              time.sleep(2.5)
+              ps_out = subprocess.check_output(["pgrep", "-f", "TextChecker.app/Contents/MacOS/TextChecker"], text=True)
+              pids = [p for p in ps_out.strip().splitlines() if p.strip()]
+              print(f"[PASS] Active TextChecker processes = {len(pids)} (pids={pids})")
+              assert 1 <= len(pids) <= 10, f"Unexpected process count (fork bomb?): {len(pids)}"
+
+              with urllib.request.urlopen("http://127.0.0.1:8765/", timeout=5.0) as r:
+                  html = r.read()
+                  assert r.status == 200 and b"index-" in html, "Frontend bundle missing!"
+              print("[PASS] Frontend UI served cleanly")
+
+              req = urllib.request.Request("http://127.0.0.1:8765/api/jobs/sample", data=b"", method="POST")
+              with urllib.request.urlopen(req, timeout=30.0) as r:
+                  sample = json.loads(r.read().decode("utf-8"))
+                  assert r.status == 200 and sample.get("job_id"), f"Sample job failed: {sample}"
+              print(f"[PASS] Sample PDF job created: {sample['job_id']} (inks={len(sample.get('inks', []))})")
+          finally:
+              proc.terminate()
+              try:
+                  proc.wait(timeout=8.0)
+              except subprocess.TimeoutExpired:
+                  proc.kill()
+              subprocess.run(["pkill", "-f", "TextChecker.app/Contents/MacOS/TextChecker"], check=False)
+          PY
+
       - name: Upload Desktop ZIP Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.zip_glob }}
           retention-days: 30
+
+  publish:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built desktop ZIPs
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish ZIPs to GitHub Release (latest-desktop)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh artifacts/ || true
+          shopt -s nullglob
+          files=(artifacts/*.zip)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No ZIP artifacts produced."
+            exit 1
+          fi
+          if gh release view latest-desktop --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload latest-desktop "${files[@]}" --clobber --repo "${{ github.repository }}"
+            gh release edit latest-desktop \
+              --title "TextChecker Desktop (Latest)" \
+              --notes "Latest verified Windows & macOS desktop builds (commit \`${{ github.sha }}\`)." \
+              --repo "${{ github.repository }}"
+          else
+            gh release create latest-desktop "${files[@]}" \
+              --target "${{ github.sha }}" \
+              --title "TextChecker Desktop (Latest)" \
+              --notes "Latest verified Windows & macOS desktop builds (commit \`${{ github.sha }}\`)." \
+              --repo "${{ github.repository }}"
+          fi

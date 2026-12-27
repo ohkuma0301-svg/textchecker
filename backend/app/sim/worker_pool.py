@@ -914,6 +914,14 @@ def _total_ram_gb() -> float | None:
                 return stat.ullTotalPhys / (1024.0 ** 3)
         except Exception:  # noqa: BLE001
             pass
+    else:
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            if page_size > 0 and phys_pages > 0:
+                return (page_size * phys_pages) / (1024.0 ** 3)
+        except Exception:  # noqa: BLE001
+            pass
     try:
         import psutil  # type: ignore[import-untyped]
 
