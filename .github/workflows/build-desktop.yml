@@ -8,26 +8,12 @@ on:
       - "backend/**"
       - "frontend/**"
       - "build_desktop.py"
+      - "build_mac.sh"
       - ".github/workflows/build-desktop.yml"
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            artifact_name: TextChecker-macos-arm64
-            zip_glob: dist/TextChecker-macos-*.zip
-          - os: macos-15-intel
-            artifact_name: TextChecker-macos-x86_64
-            zip_glob: dist/TextChecker-macos-*.zip
-          - os: windows-latest
-            artifact_name: TextChecker-win64
-            zip_glob: dist/TextChecker-win64.zip
-
-    runs-on: ${{ matrix.os }}
-
+  build-frontend:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,6 +29,36 @@ jobs:
           npm ci
           npm run build
 
+      - name: Package frontend-dist.zip
+        working-directory: frontend/dist
+        run: zip -r ../../frontend-dist.zip .
+
+      - name: Upload frontend-dist.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend-dist.zip
+          retention-days: 30
+
+  build-windows:
+    needs: build-frontend
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download frontend-dist.zip
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: .
+
+      - name: Extract frontend/dist
+        shell: bash
+        run: |
+          mkdir -p frontend/dist
+          unzip -qo frontend-dist.zip -d frontend/dist
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
@@ -50,21 +66,52 @@ jobs:
         working-directory: backend
         run: uv sync --python 3.12 --group dev
 
-      - name: Build Standalone Desktop App
+      - name: Build Standalone Windows App
+        shell: bash
+        run: backend/.venv/Scripts/python.exe build_desktop.py
+
+      - name: Upload Windows ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TextChecker-win64
+          path: dist/TextChecker-win64.zip
+          retention-days: 30
+
+  build-macos:
+    needs: build-frontend
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download frontend-dist.zip
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: .
+
+      - name: Extract frontend/dist
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            backend/.venv/Scripts/python.exe build_desktop.py
-          else
-            backend/.venv/bin/python build_desktop.py
-          fi
+          mkdir -p frontend/dist
+          unzip -qo frontend-dist.zip -d frontend/dist
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync Backend (Python 3.12 + dev tools)
+        working-directory: backend
+        run: uv sync --python 3.12 --group dev
+
+      - name: Build Standalone macOS App
+        shell: bash
+        run: backend/.venv/bin/python build_desktop.py
 
       - name: Live Smoke Test (macOS .app bundle)
-        if: runner.os == 'macOS'
         shell: bash
         run: |
           backend/.venv/bin/python - <<'PY'
-          import json, os, signal, subprocess, time, urllib.request
+          import json, os, subprocess, time, urllib.request
 
           exe = "dist/TextChecker.app/Contents/MacOS/TextChecker"
           assert os.path.isfile(exe), f"Missing macOS executable: {exe}"
@@ -111,21 +158,21 @@ jobs:
               subprocess.run(["pkill", "-f", "TextChecker.app/Contents/MacOS/TextChecker"], check=False)
           PY
 
-      - name: Upload Desktop ZIP Artifact
+      - name: Upload macOS ZIP Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.zip_glob }}
+          name: TextChecker-macos-arm64
+          path: dist/TextChecker-macos-*.zip
           retention-days: 30
 
   publish:
-    needs: build
+    needs: [build-frontend, build-windows, build-macos]
     if: always()
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download built desktop ZIPs
+      - name: Download all available artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
